@@ -1,0 +1,42 @@
+name: CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+
+jobs:
+  test-and-build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Check formatting
+        run: |
+          unformatted=$(gofmt -l .)
+          if [ -n "$unformatted" ]; then
+            echo "Unformatted files:"
+            echo "$unformatted"
+            exit 1
+          fi
+
+      - name: Vet
+        run: go vet ./...
+
+      - name: Unit tests (with race detector)
+        run: go test -v -race ./...
+
+      - name: Build Linux amd64 shared library
+        run: |
+          mkdir -p dist
+          CGO_ENABLED=1 GOARCH=amd64 GOAMD64=v1 CGO_CFLAGS="-march=x86-64" \
+            go build -buildmode=c-shared -o dist/client-guard-linux-amd64.so .
+          rm -f dist/client-guard-linux-amd64.h
+          ls -lh dist/

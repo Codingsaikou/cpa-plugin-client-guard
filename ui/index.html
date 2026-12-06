@@ -1,0 +1,1879 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Client Guard — 客户端与服务一致性检测控制台</title>
+  <style>
+    :root {
+      --bg: #f3f5f9;
+      --surface: #ffffff;
+      --surface-alt: #f8fafc;
+      --border: #e2e8f0;
+      --border-strong: #cbd5e1;
+      --text: #0f172a;
+      --text-secondary: #334155;
+      --text-muted: #64748b;
+      --primary: #2563eb;
+      --primary-hover: #1d4ed8;
+      --primary-soft: #eff6ff;
+      --success: #059669;
+      --success-soft: #ecfdf5;
+      --warn: #d97706;
+      --warn-soft: #fffbeb;
+      --danger: #dc2626;
+      --danger-soft: #fef2f2;
+      --purple: #7c3aed;
+      --purple-soft: #f5f3ff;
+      --radius: 12px;
+      --radius-sm: 8px;
+      --shadow: 0 1px 3px rgba(15, 23, 42, 0.05), 0 1px 2px rgba(15, 23, 42, 0.03);
+      --shadow-md: 0 8px 24px rgba(15, 23, 42, 0.08);
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: var(--sans);
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.5;
+      font-size: 14px;
+      -webkit-font-smoothing: antialiased;
+    }
+    .hidden { display: none !important; }
+
+    /* Topbar */
+    .topbar {
+      position: sticky;
+      top: 0;
+      z-index: 30;
+      background: rgba(255, 255, 255, 0.94);
+      backdrop-filter: blur(10px);
+      border-bottom: 1px solid var(--border);
+      padding: 12px 28px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      flex-wrap: wrap;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+    }
+    .brand-icon {
+      width: 36px;
+      height: 36px;
+      border-radius: 10px;
+      background: linear-gradient(135deg, #2563eb 0%, #4f46e5 100%);
+      color: #fff;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-weight: 800;
+      font-size: 14px;
+      letter-spacing: -0.02em;
+      box-shadow: 0 2px 8px rgba(37, 99, 235, 0.25);
+    }
+    .brand h1 {
+      margin: 0;
+      font-size: 16px;
+      font-weight: 700;
+      letter-spacing: -0.01em;
+    }
+    .brand-meta {
+      font-size: 12px;
+      color: var(--text-muted);
+      font-family: var(--mono);
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .status-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 4px 11px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 700;
+      border: 1px solid transparent;
+    }
+    .status-pill::before {
+      content: "";
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: currentColor;
+    }
+    .sp-audit { background: var(--warn-soft); color: var(--warn); border-color: #fde68a; }
+    .sp-enforce { background: var(--danger-soft); color: var(--danger); border-color: #fecaca; }
+    .sp-bypass { background: var(--success-soft); color: var(--success); border-color: #a7f3d0; }
+
+    .top-actions {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+    .dirty-pill {
+      padding: 4px 10px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 600;
+      background: var(--warn-soft);
+      color: var(--warn);
+      border: 1px solid #fde68a;
+    }
+
+    /* Container & Tabs */
+    .container {
+      max-width: 1320px;
+      margin: 0 auto;
+      padding: 20px 28px 56px;
+    }
+    .tabs {
+      display: flex;
+      gap: 6px;
+      background: var(--surface);
+      padding: 5px;
+      border-radius: 11px;
+      border: 1px solid var(--border);
+      box-shadow: var(--shadow);
+      margin-bottom: 20px;
+      overflow-x: auto;
+      width: fit-content;
+      max-width: 100%;
+    }
+    .tab-btn {
+      padding: 8px 18px;
+      border: none;
+      border-radius: 8px;
+      background: transparent;
+      color: var(--text-muted);
+      font-weight: 600;
+      font-size: 13px;
+      cursor: pointer;
+      white-space: nowrap;
+      transition: all 0.15s ease;
+    }
+    .tab-btn:hover { color: var(--text); background: var(--surface-alt); }
+    .tab-btn.active {
+      color: var(--primary);
+      background: var(--primary-soft);
+      box-shadow: inset 0 0 0 1px #bfdbfe;
+    }
+
+    /* Cards */
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      box-shadow: var(--shadow);
+      padding: 20px 22px;
+      margin-bottom: 18px;
+    }
+    .card-header {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 14px;
+      margin-bottom: 16px;
+      flex-wrap: wrap;
+    }
+    .card-title {
+      margin: 0;
+      font-size: 15px;
+      font-weight: 700;
+      color: var(--text);
+    }
+    .card-subtitle {
+      margin: 3px 0 0;
+      font-size: 12px;
+      color: var(--text-muted);
+    }
+
+    /* Info Banner */
+    .hint-banner {
+      display: flex;
+      gap: 12px;
+      flex-wrap: wrap;
+      background: #f8fafc;
+      border: 1px solid var(--border);
+      border-left: 3px solid var(--primary);
+      border-radius: 8px;
+      padding: 10px 14px;
+      margin-bottom: 14px;
+      font-size: 12px;
+      color: var(--text-secondary);
+    }
+    .hint-banner strong { color: var(--text); }
+
+    /* Buttons */
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      padding: 7px 14px;
+      border-radius: var(--radius-sm);
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+      border: 1px solid var(--border-strong);
+      background: var(--surface);
+      color: var(--text-secondary);
+      white-space: nowrap;
+      flex-shrink: 0;
+      transition: all 0.15s;
+    }
+    .btn:hover { background: var(--surface-alt); color: var(--text); border-color: #94a3b8; }
+    .btn-primary {
+      background: var(--primary);
+      color: #fff;
+      border-color: var(--primary);
+    }
+    .btn-primary:hover { background: var(--primary-hover); border-color: var(--primary-hover); color: #fff; }
+    .btn-danger {
+      color: var(--danger);
+      border-color: #fecaca;
+      background: var(--danger-soft);
+    }
+    .btn-danger:hover { background: #fee2e2; border-color: #fca5a5; color: #b91c1c; }
+    .btn-sm { padding: 5px 10px; font-size: 12px; border-radius: 6px; }
+    .btn-xs { padding: 3px 7px; font-size: 11px; border-radius: 5px; }
+    .btn:disabled { opacity: 0.5; cursor: not-allowed; }
+
+    /* Mode Switcher */
+    .mode-switcher {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 14px;
+    }
+    @media (max-width: 620px) {
+      .mode-switcher { grid-template-columns: 1fr; }
+    }
+    .mode-card {
+      position: relative;
+      border: 1.5px solid var(--border);
+      border-radius: var(--radius);
+      padding: 16px 18px;
+      cursor: pointer;
+      background: var(--surface);
+      transition: all 0.16s ease;
+      text-align: left;
+    }
+    .mode-card:hover { border-color: var(--border-strong); transform: translateY(-1px); box-shadow: var(--shadow); }
+    .mode-card.active-audit { border-color: var(--warn); background: var(--warn-soft); box-shadow: 0 0 0 3px rgba(217, 119, 6, 0.1); }
+    .mode-card.active-enforce { border-color: var(--danger); background: var(--danger-soft); box-shadow: 0 0 0 3px rgba(220, 38, 38, 0.1); }
+    .mode-card.active-bypass { border-color: var(--success); background: var(--success-soft); box-shadow: 0 0 0 3px rgba(5, 150, 105, 0.1); }
+    .mode-card-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 6px;
+    }
+    .mode-card-title { font-weight: 700; font-size: 14px; color: var(--text); }
+    .mode-tag {
+      font-size: 11px;
+      font-weight: 700;
+      padding: 2px 8px;
+      border-radius: 999px;
+      background: rgba(15, 23, 42, 0.06);
+      color: var(--text-muted);
+    }
+    .mode-card.active-audit .mode-tag { background: #fde68a; color: #92400e; }
+    .mode-card.active-enforce .mode-tag { background: #fecaca; color: #991b1b; }
+    .mode-card.active-bypass .mode-tag { background: #a7f3d0; color: #065f46; }
+    .mode-card-desc { font-size: 12px; color: var(--text-secondary); line-height: 1.5; }
+
+    /* KPI Cards */
+    .kpi-grid {
+      display: grid;
+      grid-template-columns: repeat(5, 1fr);
+      gap: 14px;
+      margin-bottom: 18px;
+    }
+    @media (max-width: 620px) {
+      .kpi-grid { grid-template-columns: repeat(2, 1fr); }
+    }
+    .kpi {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 13px 14px;
+      box-shadow: var(--shadow);
+      position: relative;
+      overflow: hidden;
+    }
+    .kpi::after {
+      content: "";
+      position: absolute;
+      left: 0;
+      top: 0;
+      bottom: 0;
+      width: 4px;
+      background: var(--border-strong);
+    }
+    .kpi.k-total::after { background: var(--primary); }
+    .kpi.k-allow::after { background: var(--success); }
+    .kpi.k-audit::after { background: var(--warn); }
+    .kpi.k-reject::after { background: var(--danger); }
+    .kpi.k-fallback::after { background: var(--purple); }
+    .kpi-label { font-size: 12px; font-weight: 600; color: var(--text-muted); margin-bottom: 6px; }
+    .kpi-val { font-size: 28px; font-weight: 800; font-family: var(--mono); letter-spacing: -0.02em; }
+    .kpi-sub { font-size: 11px; color: var(--text-muted); margin-top: 2px; }
+    .kpi-allow { color: var(--success); }
+    .kpi-audit { color: var(--warn); }
+    .kpi-reject { color: var(--danger); }
+    .kpi-fallback { color: var(--purple); }
+
+    .grid-2 {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 16px;
+    }
+    @media (max-width: 660px) {
+      .grid-2 { grid-template-columns: 1fr; }
+    }
+
+    /* Form controls */
+    .form-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+      gap: 14px;
+    }
+    .field label {
+      display: block;
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--text-secondary);
+      margin-bottom: 6px;
+    }
+    input[type="text"], input[type="password"], input[type="number"], select, textarea {
+      width: 100%;
+      padding: 7px 10px;
+      border: 1px solid var(--border-strong);
+      border-radius: 7px;
+      font-size: 13px;
+      font-family: inherit;
+      background: #fff;
+      color: var(--text);
+      transition: border-color 0.15s, box-shadow 0.15s;
+    }
+    textarea { font-family: var(--mono); font-size: 12px; resize: vertical; line-height: 1.45; }
+    input:focus, select:focus, textarea:focus {
+      outline: none;
+      border-color: var(--primary);
+      box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.12);
+    }
+
+    /* Tooltip icon */
+    .help-tip {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 15px;
+      height: 15px;
+      border-radius: 50%;
+      background: #e2e8f0;
+      color: #475569;
+      font-size: 10px;
+      font-weight: 700;
+      margin-left: 4px;
+      cursor: help;
+      position: relative;
+      vertical-align: middle;
+    }
+    .help-tip:hover::after {
+      content: attr(data-tip);
+      position: absolute;
+      bottom: calc(100% + 6px);
+      left: 50%;
+      transform: translateX(-50%);
+      width: 240px;
+      padding: 8px 10px;
+      border-radius: 7px;
+      background: #0f172a;
+      color: #f8fafc;
+      font-size: 11px;
+      font-weight: 500;
+      line-height: 1.45;
+      white-space: normal;
+      z-index: 60;
+      box-shadow: var(--shadow-md);
+      pointer-events: none;
+    }
+
+    /* Tables */
+    .table-wrap {
+      overflow-x: auto;
+      border: 1px solid var(--border);
+      border-radius: var(--radius-sm);
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 13px;
+      background: #fff;
+    }
+    th, td {
+      padding: 10px 12px;
+      border-bottom: 1px solid var(--border);
+      text-align: left;
+      vertical-align: middle;
+    }
+    tbody tr:last-child td { border-bottom: none; }
+    tbody tr:hover { background: #f8fafc; }
+    th {
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--text-muted);
+      background: var(--surface-alt);
+      white-space: nowrap;
+    }
+    .table-wrap select { min-width: 92px; white-space: nowrap; }
+    .mono { font-family: var(--mono); font-size: 12px; }
+
+    /* Key input with eye toggle */
+    .key-cell {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .key-cell input { min-width: 110px; }
+
+    /* Badges */
+    .badge {
+      display: inline-block;
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 700;
+      font-family: var(--mono);
+    }
+    .b-allow { background: var(--success-soft); color: var(--success); border: 1px solid #a7f3d0; }
+    .b-audit { background: var(--warn-soft); color: var(--warn); border: 1px solid #fde68a; }
+    .b-reject { background: var(--danger-soft); color: var(--danger); border: 1px solid #fecaca; }
+    .b-fallback { background: var(--purple-soft); color: var(--purple); border: 1px solid #ddd6fe; }
+    .b-bypass { background: #f1f5f9; color: #475569; border: 1px solid #cbd5e1; }
+    .b-oauth { background: #fef3c7; color: #92400e; border: 1px solid #fde68a; }
+    .b-apikey { background: #e0f2fe; color: #075985; border: 1px solid #bae6fd; }
+
+    /* Client checkboxes */
+    .client-checks {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+    }
+    .chip-check {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 4px 9px;
+      border: 1px solid var(--border-strong);
+      border-radius: 6px;
+      font-size: 12px;
+      cursor: pointer;
+      user-select: none;
+      background: #fff;
+      color: var(--text-secondary);
+      transition: all 0.12s;
+    }
+    .chip-check:hover { border-color: var(--primary); }
+    .chip-check input { width: auto; margin: 0; accent-color: var(--primary); }
+    .chip-check.checked {
+      background: var(--primary-soft);
+      border-color: var(--primary);
+      color: var(--primary);
+      font-weight: 600;
+    }
+
+    /* Login Gate */
+    .auth-gate {
+      max-width: 440px;
+      margin: 96px auto;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      box-shadow: var(--shadow-md);
+      padding: 32px;
+    }
+    .auth-gate h2 { margin: 0 0 6px; font-size: 19px; }
+    .auth-gate p { margin: 0 0 20px; color: var(--text-muted); font-size: 13px; line-height: 1.6; }
+
+    /* Toast */
+    .toast {
+      position: fixed;
+      right: 22px;
+      bottom: 22px;
+      padding: 11px 18px;
+      border-radius: 9px;
+      color: #fff;
+      font-size: 13px;
+      font-weight: 600;
+      box-shadow: 0 10px 28px rgba(0, 0, 0, 0.18);
+      z-index: 100;
+      max-width: 440px;
+    }
+    .toast-ok { background: #065f46; }
+    .toast-err { background: #991b1b; }
+
+    /* Simulator Summary Card */
+    .preset-row { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 14px; }
+    .sim-summary {
+      border: 1px solid var(--border);
+      border-radius: var(--radius-sm);
+      background: var(--surface-alt);
+      padding: 14px 16px;
+      margin-bottom: 12px;
+    }
+    .sim-summary-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      margin-bottom: 10px;
+      flex-wrap: wrap;
+    }
+    .sim-kv {
+      display: grid;
+      grid-template-columns: 110px 1fr;
+      gap: 6px 10px;
+      font-size: 12px;
+    }
+    .sim-kv dt { color: var(--text-muted); font-weight: 600; margin: 0; }
+    .sim-kv dd { margin: 0; color: var(--text); font-family: var(--mono); word-break: break-word; }
+    .sim-result {
+      background: #0f172a;
+      color: #e2e8f0;
+      border-radius: 8px;
+      padding: 12px 14px;
+      font-family: var(--mono);
+      font-size: 11.5px;
+      white-space: pre-wrap;
+      word-break: break-word;
+      max-height: 290px;
+      overflow: auto;
+    }
+    details summary {
+      cursor: pointer;
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--text-muted);
+      margin-bottom: 8px;
+      user-select: none;
+    }
+
+    /* Distribution Bars */
+    .bar-row { display: flex; align-items: center; gap: 12px; margin-bottom: 10px; }
+    .bar-label { width: 120px; font-size: 12px; font-family: var(--mono); font-weight: 600; color: var(--text-secondary); overflow: hidden; text-overflow: ellipsis; }
+    .bar-track { flex: 1; height: 10px; background: var(--surface-alt); border-radius: 99px; overflow: hidden; border: 1px solid var(--border); }
+    .bar-fill { height: 100%; background: linear-gradient(90deg, #3b82f6, #2563eb); border-radius: 99px; transition: width 0.3s ease; }
+    .bar-num { width: 64px; text-align: right; font-family: var(--mono); font-size: 12px; color: var(--text-muted); }
+
+    .detail-box {
+      background: var(--surface-alt);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 7px 10px;
+      font-size: 11.5px;
+      margin-top: 6px;
+      color: var(--text-secondary);
+    }
+    .empty-state {
+      padding: 28px;
+      text-align: center;
+      color: var(--text-muted);
+      font-size: 13px;
+    }
+    .toolbar {
+      display: flex;
+      gap: 8px;
+      align-items: center;
+      flex-wrap: wrap;
+    }
+  </style>
+</head>
+<body>
+
+  <!-- Login Gate -->
+  <div id="authGate" class="auth-gate">
+    <div style="display:flex; align-items:center; gap:10px; margin-bottom:14px;">
+      <div class="brand-icon">CG</div>
+      <div>
+        <h2 style="margin:0;">Client Guard 管理控制台</h2>
+        <div class="mono" style="color:var(--text-muted); font-size:11px;">CLIProxyAPI v8 一致性检测插件</div>
+      </div>
+    </div>
+    <p>请输入 CPA 主配置文件 <code>config.yaml</code> 中 <code>management.secret-key</code> 配置的管理密钥。密钥仅保存在当前标签页 <code>sessionStorage</code>，所有策略保存后将直接写回 <code>config.yaml</code> 并秒级热生效。</p>
+    <div class="field" style="margin-bottom: 14px;">
+      <label for="mgmtKeyInput">Management Key（<code>management.secret-key</code>）</label>
+      <input id="mgmtKeyInput" type="password" placeholder="输入 CPA 管理密钥" autocomplete="off" />
+    </div>
+    <div id="authErr" style="color: var(--danger); font-size: 12px; margin-bottom: 12px;" class="hidden"></div>
+    <button id="loginBtn" class="btn btn-primary" style="width: 100%; padding: 9px 14px;">验证并进入控制台</button>
+  </div>
+
+  <!-- Main App -->
+  <div id="app" class="hidden">
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-icon">CG</div>
+        <div>
+          <h1>Client Guard · 客户端与服务一致性检测控制台</h1>
+          <div class="brand-meta">
+            <span id="brandMeta">plugin: client-guard</span>
+            <span id="modePill" class="status-pill sp-audit">仅审计观察</span>
+          </div>
+        </div>
+      </div>
+      <div class="top-actions">
+        <span id="dirtyBadge" class="dirty-pill hidden">有未保存更改</span>
+        <button id="refreshBtn" class="btn">刷新状态</button>
+        <button id="saveBtn" class="btn btn-primary">保存并热生效</button>
+        <button id="logoutBtn" class="btn btn-sm">退出</button>
+      </div>
+    </header>
+
+    <main class="container">
+      <nav class="tabs">
+        <button class="tab-btn active" data-tab="overview">总览与总开关</button>
+        <button class="tab-btn" data-tab="keys">API Key 绑定管理</button>
+        <button class="tab-btn" data-tab="upstreams">上游保护规则</button>
+        <button class="tab-btn" data-tab="audit">审计日志与模拟器</button>
+      </nav>
+
+      <!-- TAB 1: Overview -->
+      <section id="tab-overview" class="tab-panel">
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h2 class="card-title">全局运行总开关（Global Mode）</h2>
+              <p class="card-subtitle">控制插件的全局生效级别；切换后点击右上角「保存并热生效」即刻同步至 CPA 运行态，无需重启服务。</p>
+            </div>
+          </div>
+          <div class="mode-switcher" id="modeSwitcher">
+            <button type="button" class="mode-card" data-mode="audit">
+              <div class="mode-card-head">
+                <span class="mode-card-title">仅审计观察（audit）</span>
+                <span class="mode-tag">灰度推荐</span>
+              </div>
+              <div class="mode-card-desc">放行所有请求，但把全部不一致风险记录到审计日志，适合新上线阶段核对零误杀。</div>
+            </button>
+            <button type="button" class="mode-card" data-mode="enforce">
+              <div class="mode-card-head">
+                <span class="mode-card-title">强制执行（enforce）</span>
+                <span class="mode-tag">生产防护</span>
+              </div>
+              <div class="mode-card-desc">严格按照各 API Key 绑定与上游规则执行 403 硬拦截或 OAuth 凭证避让（fallback）。</div>
+            </button>
+            <button type="button" class="mode-card" data-mode="bypass">
+              <div class="mode-card-head">
+                <span class="mode-card-title">紧急全放行（bypass）</span>
+                <span class="mode-tag">应急旁路</span>
+              </div>
+              <div class="mode-card-desc">一键旁路跳过全部客户端识别与一致性校验，用于线上紧急排障与应急恢复。</div>
+            </button>
+          </div>
+        </div>
+
+        <div class="kpi-grid">
+          <div class="kpi k-total"><div class="kpi-label">总检测次数</div><div class="kpi-val" id="kpiTotal">0</div><div class="kpi-sub">累计策略判定总数</div></div>
+          <div class="kpi k-allow"><div class="kpi-label">正常放行 (allow)</div><div class="kpi-val kpi-allow" id="kpiAllow">0</div><div class="kpi-sub">客户端与服务一致</div></div>
+          <div class="kpi k-audit"><div class="kpi-label">审计告警 (audit)</div><div class="kpi-val kpi-audit" id="kpiAudit">0</div><div class="kpi-sub">仅告警记录、已放行</div></div>
+          <div class="kpi k-reject"><div class="kpi-label">硬拦截 (reject 403)</div><div class="kpi-val kpi-reject" id="kpiReject">0</div><div class="kpi-sub">已阻断，零上游消耗</div></div>
+          <div class="kpi k-fallback"><div class="kpi-label">凭证避让 (fallback)</div><div class="kpi-val kpi-fallback" id="kpiFallback">0</div><div class="kpi-sub">跳过 OAuth 换 API Key</div></div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h2 class="card-title">全局默认检测与响应参数</h2>
+              <p class="card-subtitle">作为所有未单独覆写的规则默认值生效。</p>
+            </div>
+          </div>
+          <div class="form-grid">
+            <div class="field">
+              <label>默认客户端识别严格度 <span class="help-tip" data-tip="loose: 仅查协议+UA/核心头；standard: 多维强信号校验且兼容官方辅助请求；strict: 额外扫描 Body 中异构提示词/工具集以识破伪造头。">?</span></label>
+              <select id="cfgDetectionLevel">
+                <option value="loose">loose（宽松：协议 + UA/核心头）</option>
+                <option value="standard">standard（标准：多信号强校验，推荐）</option>
+                <option value="strict">strict（严格：叠加 Body 异构冲突扫描）</option>
+              </select>
+            </div>
+            <div class="field">
+              <label>403 拒绝信息详细程度 <span class="help-tip" data-tip="detailed 会告诉客户端具体不匹配原因便于自查；generic 返回统一模糊提示，防止外部探测检测规则。">?</span></label>
+              <select id="cfgErrorDetailMode">
+                <option value="detailed">detailed（返回具体不匹配原因，便于排查）</option>
+                <option value="generic">generic（返回统一模糊拒绝提示，防探测）</option>
+              </select>
+            </div>
+            <div class="field">
+              <label>拒绝 HTTP 状态码</label>
+              <input id="cfgRejectStatus" type="number" min="400" max="599" />
+            </div>
+            <div class="field">
+              <label>内存审计日志条数上限</label>
+              <input id="cfgAuditBuffer" type="number" min="10" max="5000" />
+            </div>
+          </div>
+        </div>
+
+        <div class="grid-2">
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <h2 class="card-title">入站客户端流量分布</h2>
+                <p class="card-subtitle">按真实识别出的下游客户端类型统计请求占比。</p>
+              </div>
+            </div>
+            <div id="clientDist"></div>
+          </div>
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <h2 class="card-title">当前 CPA 凭证池风控概览</h2>
+                <p class="card-subtitle">实时汇总各上游 Provider 下的高风控 OAuth 账号与常规 API Key 数量。</p>
+              </div>
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr><th>Provider</th><th>OAuth 订阅号</th><th>API Key</th><th>总计</th><th>当前保护范围</th></tr>
+                </thead>
+                <tbody id="credSummaryBody"></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 2: API Key Policies -->
+      <section id="tab-keys" class="tab-panel hidden">
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h2 class="card-title">CPA 已下发 API Key（同步自 <code>access.api-keys</code>）</h2>
+              <p class="card-subtitle">自动拉取 CPA 网关当前生效的下游密钥列表，支持脱敏展示与一键快捷绑定。</p>
+            </div>
+            <div class="toolbar">
+              <input id="cpaKeySearch" type="text" placeholder="搜索脱敏 Key / 状态..." style="width:180px;" />
+              <button id="reloadCpaKeysBtn" class="btn btn-sm">重新同步 CPA Key</button>
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr><th>脱敏 Key</th><th>当前绑定状态</th><th>快捷策略绑定</th></tr>
+              </thead>
+              <tbody id="cpaKeysBody"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h2 class="card-title">单个 API Key 精确绑定规则（优先级最高）</h2>
+              <p class="card-subtitle">在 <code>BeforeAuth</code> 入口阶段直接校验“某把下发的 API Key 是否只能由指定客户端使用”。</p>
+            </div>
+            <button id="addKeyRuleBtn" class="btn btn-primary btn-sm">+ 新增单 Key 规则</button>
+          </div>
+          <div class="hint-banner">
+            <div><strong>上游覆盖</strong>：仅对该 Key 生效的出口特例动作（如上游默认 <code>reject</code>，但给 VIP Key 设为 <code>fallback</code> 自动避让 OAuth 换 API Key 渠道）；选「继承上游」则走上游规则默认动作。</div>
+            <div><strong>跳过上游</strong>：勾选后该 Key 彻底免检第二道“客户端↔上游一致性校验”（常用于内部测试白名单 Key）。</div>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th style="min-width:175px;">API Key（默认隐藏）</th>
+                  <th style="min-width:135px;">备注标签</th>
+                  <th style="min-width:210px;">允许客户端（空=不限）</th>
+                  <th style="min-width:104px;">严格度</th>
+                  <th style="min-width:96px;">入口动作</th>
+                  <th style="min-width:110px;">上游覆盖 <span class="help-tip" data-tip="覆写该 Key 在第二阶段（出口上游规则）的不匹配动作。例如普通 Key 拦截(reject)，VIP Key 可覆盖为 fallback 换通道或 allow 放行。">?</span></th>
+                  <th style="text-align:center; min-width:86px;">跳过上游 <span class="help-tip" data-tip="勾选后免除第二阶段（AfterAuth）的上游一致性检查，适合做超级白名单 Key。">?</span></th>
+                  <th style="min-width:68px;">操作</th>
+                </tr>
+              </thead>
+              <tbody id="keyRulesBody"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h2 class="card-title">API Key 前缀 / 分组模板规则</h2>
+              <p class="card-subtitle">批量管理同类 Key（例如所有 <code>sk-cc-</code> 前缀密钥统一绑定仅允许 <code>claude-code</code>），优先级低于精确单 Key 规则。</p>
+            </div>
+            <button id="addGroupRuleBtn" class="btn btn-sm">+ 新增前缀分组</button>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>分组名称</th>
+                  <th>前缀（逗号分隔）</th>
+                  <th style="min-width:220px;">允许客户端</th>
+                  <th>严格度</th>
+                  <th>入口动作</th>
+                  <th style="text-align:center;">跳过上游</th>
+                  <th>操作</th>
+                </tr>
+              </thead>
+              <tbody id="groupRulesBody"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h2 class="card-title">未匹配 Key 默认兜底策略（<code>defaults.key_policy</code>）</h2>
+              <p class="card-subtitle">未命中精确单 Key 或前缀组时的默认入口校验策略。</p>
+            </div>
+          </div>
+          <div class="form-grid">
+            <div class="field">
+              <label>默认允许客户端（空=入口不限，交由上游规则校验）</label>
+              <div id="defaultKeyClients" class="client-checks"></div>
+            </div>
+            <div class="field">
+              <label>默认入口处置动作</label>
+              <select id="defaultKeyAction">
+                <option value="allow">allow（放行）</option>
+                <option value="audit">audit（仅审计）</option>
+                <option value="reject">reject（硬拦截 403）</option>
+              </select>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 3: Upstream Policies -->
+      <section id="tab-upstreams" class="tab-panel hidden">
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h2 class="card-title">上游渠道一致性保护规则（<code>AfterAuth</code> 阶段生效）</h2>
+              <p class="card-subtitle">CPA 选定具体上游 Provider 与凭证后，校验实际入站客户端是否与该渠道匹配；支持仅保护 OAuth 账号或通过 <code>fallback</code> 自动避让。</p>
+            </div>
+            <div class="toolbar">
+              <input id="newUpstreamProvider" type="text" placeholder="输入 provider，如 antigravity" style="width:210px;" />
+              <button id="addUpstreamBtn" class="btn btn-primary btn-sm">+ 添加上游规则</button>
+            </div>
+          </div>
+          <div class="hint-banner">
+            <div><strong>保护范围</strong>：<code>all</code> 覆盖该上游全部凭证；<code>oauth_only</code> 仅保护高风控 OAuth 订阅号，常规 API Key 渠道放行；<code>off</code> 关闭该上游检查。</div>
+            <div><strong>fallback 动作</strong>：利用 CPA 原生 <code>TerminateScope: "credential"</code> 仅跳过当前 OAuth 凭证（不冷却、不计失败），自动换池内 API Key 渠道。</div>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>上游 Provider</th>
+                  <th>保护范围 <span class="help-tip" data-tip="all=全部凭证均检查；oauth_only=仅高风控 OAuth 订阅号检查；off=关闭该上游检查。">?</span></th>
+                  <th style="min-width:230px;">允许接入客户端</th>
+                  <th>严格度 <span class="help-tip" data-tip="每个上游可独立设定 loose/standard/strict，无需牺牲其他渠道。">?</span></th>
+                  <th>不匹配处置动作</th>
+                  <th>操作</th>
+                </tr>
+              </thead>
+              <tbody id="upstreamRulesBody"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h2 class="card-title">自定义客户端扩展规则（<code>custom_clients</code>）</h2>
+              <p class="card-subtitle">按需通过 User-Agent 正则将第三方编程工具（如 Cursor / OpenCode / Cline）识别为独立客户端类型，供上述规则精细绑定或放行。</p>
+            </div>
+            <button id="addCustomClientBtn" class="btn btn-sm">+ 新增自定义客户端</button>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>客户端类型名</th>
+                  <th>User-Agent 正则</th>
+                  <th>入口协议（逗号分隔，可空）</th>
+                  <th>操作</th>
+                </tr>
+              </thead>
+              <tbody id="customClientsBody"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 4: Audit & Simulator -->
+      <section id="tab-audit" class="tab-panel hidden">
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h2 class="card-title">在线规则模拟器（Dry-Run 测试台）</h2>
+              <p class="card-subtitle">无需发起真实上游请求，实时演练客户端指纹识别与双阶段规则判定，支持直接验证未保存草稿。</p>
+            </div>
+            <label class="chip-check checked">
+              <input id="simUseDraft" type="checkbox" checked /> 使用当前页面草稿配置测试
+            </label>
+          </div>
+          <div class="preset-row">
+            <button type="button" class="btn btn-sm" data-preset="claude_ok">预设：真 Claude Code → Claude OAuth</button>
+            <button type="button" class="btn btn-sm" data-preset="codex_to_claude">预设：Codex 客户端 → Claude OAuth（跨端混用）</button>
+            <button type="button" class="btn btn-sm" data-preset="spoofed_claude">预设：伪造 Claude 头 + Codex 提示词（Strict 防伪）</button>
+            <button type="button" class="btn btn-sm" data-preset="codex_ok">预设：真 Codex → Codex OAuth</button>
+          </div>
+          <div class="grid-2">
+            <div>
+              <div class="form-grid" style="margin-bottom:10px;">
+                <div class="field"><label>下发 API Key</label><input id="simApiKey" type="text" placeholder="如 sk-shared-demo-3003" /></div>
+                <div class="field">
+                  <label>入站协议 (SourceFormat)</label>
+                  <select id="simSourceFormat">
+                    <option value="claude">claude (/v1/messages)</option>
+                    <option value="openai-response">openai-response (/v1/responses)</option>
+                    <option value="openai">openai (/v1/chat/completions)</option>
+                    <option value="gemini">gemini (/v1beta/models)</option>
+                  </select>
+                </div>
+                <div class="field"><label>请求路径</label><input id="simPath" type="text" value="/v1/messages" /></div>
+                <div class="field"><label>目标上游 Provider</label><input id="simTargetProvider" type="text" value="claude" /></div>
+                <div class="field">
+                  <label>目标凭证类型</label>
+                  <select id="simTargetAuthType">
+                    <option value="oauth">oauth（高风控订阅号）</option>
+                    <option value="api_key">api_key（API Key / 中转）</option>
+                  </select>
+                </div>
+              </div>
+              <div class="field" style="margin-bottom:10px;">
+                <label>模拟 Headers（JSON 对象）</label>
+                <textarea id="simHeaders" rows="5"></textarea>
+              </div>
+              <div class="field" style="margin-bottom:12px;">
+                <label>模拟 Body（JSON）</label>
+                <textarea id="simBody" rows="5"></textarea>
+              </div>
+              <button id="runSimBtn" class="btn btn-primary">运行模拟判定</button>
+            </div>
+            <div>
+              <div class="field">
+                <label>判定结论摘要</label>
+                <div id="simSummaryCard" class="sim-summary">
+                  <div style="color:var(--text-muted); font-size:12px;">点击左侧「运行模拟判定」查看可视化判定结果与 403 响应体预览。</div>
+                </div>
+              </div>
+              <details id="simRawDetails">
+                <summary>展开完整模拟 JSON 响应</summary>
+                <div id="simOutput" class="sim-result">暂无结果</div>
+              </details>
+            </div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h2 class="card-title">审计与拦截事件日志</h2>
+              <p class="card-subtitle">实时展示违规、审计告警、硬拦截与 OAuth 避让明细（API Key 自动脱敏，不留存任何用户对话正文）。</p>
+            </div>
+            <div class="toolbar">
+              <select id="filterAction" style="width:120px;">
+                <option value="">全部动作</option>
+                <option value="audit">audit</option>
+                <option value="reject">reject</option>
+                <option value="fallback">fallback</option>
+              </select>
+              <select id="filterClient" style="width:130px;">
+                <option value="">全部客户端</option>
+                <option value="claude-code">claude-code</option>
+                <option value="codex">codex</option>
+                <option value="gemini-cli">gemini-cli</option>
+                <option value="generic">generic</option>
+              </select>
+              <input id="filterProvider" type="text" placeholder="筛选 Provider" style="width:125px;" />
+              <input id="filterKey" type="text" placeholder="筛选 Key 标签/指纹" style="width:155px;" />
+              <button id="reloadEventsBtn" class="btn btn-sm">查询</button>
+              <button id="clearEventsBtn" class="btn btn-danger btn-sm">清空日志</button>
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>时间</th>
+                  <th>阶段</th>
+                  <th>处置动作</th>
+                  <th>API Key</th>
+                  <th>识别客户端</th>
+                  <th>目标上游 / 凭证</th>
+                  <th>命中规则、原因与指纹信号</th>
+                </tr>
+              </thead>
+              <tbody id="eventsBody"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <div id="toast" class="toast hidden"></div>
+
+  <script>
+    (function () {
+      const STORAGE_KEY = 'cg_mgmt_key';
+      const pathMatch = window.location.pathname.match(/\/v0\/resource\/plugins\/([^/]+)\//);
+      const pluginID = pathMatch ? decodeURIComponent(pathMatch[1]) : 'client-guard';
+      const mgmtBase = '/v0/management/plugins/' + encodeURIComponent(pluginID);
+      const v8PluginConfigURL = '/v8/management/config/plugins/configs/' + encodeURIComponent(pluginID);
+      const v8AccessKeysURL = '/v8/management/config/access/api-keys';
+      const v8ProviderAPIKeysURL = '/v8/management/config/api-keys';
+
+      const builtinClients = ['claude-code', 'codex', 'gemini-cli', 'generic'];
+      const modeLabels = { audit: '仅审计观察', enforce: '强制执行', bypass: '紧急全放行' };
+
+      let mgmtKey = sessionStorage.getItem(STORAGE_KEY) || '';
+      let currentConfig = null;
+      let currentStatus = null;
+      let cpaKeys = [];
+      let credSummary = {};
+      let dirty = false;
+      const revealedKeyRows = new Set();
+
+      const $ = (id) => document.getElementById(id);
+
+      function showToast(msg, isErr) {
+        const el = $('toast');
+        el.textContent = msg;
+        el.className = 'toast ' + (isErr ? 'toast-err' : 'toast-ok');
+        clearTimeout(showToast._t);
+        showToast._t = setTimeout(() => el.classList.add('hidden'), 3200);
+      }
+
+      function setDirty(flag) {
+        dirty = flag;
+        $('dirtyBadge').classList.toggle('hidden', !dirty);
+      }
+
+      function maskKey(k) {
+        if (!k) return '(空)';
+        if (k.length <= 8) return k.slice(0, 1) + '****';
+        return k.slice(0, 4) + '****' + k.slice(-4);
+      }
+
+      function esc(s) {
+        return String(s == null ? '' : s)
+          .replace(/&/g, '&amp;')
+          .replace(/</g, '&lt;')
+          .replace(/>/g, '&gt;')
+          .replace(/"/g, '&quot;');
+      }
+
+      function allClientOptions() {
+        const set = new Set(builtinClients);
+        if (currentConfig && Array.isArray(currentConfig.custom_clients)) {
+          currentConfig.custom_clients.forEach((c) => {
+            if (c && c.client_type) set.add(c.client_type.trim().toLowerCase());
+          });
+        }
+        return Array.from(set);
+      }
+
+      async function apiFetch(url, options) {
+        const opts = Object.assign({ method: 'GET', headers: {} }, options || {});
+        opts.headers = Object.assign({
+          'Authorization': 'Bearer ' + mgmtKey,
+          'X-Management-Key': mgmtKey,
+        }, opts.headers);
+        const res = await fetch(url, opts);
+        const text = await res.text();
+        let data = null;
+        try { data = text ? JSON.parse(text) : null; } catch (_) { data = text; }
+        if (!res.ok) {
+          const errMsg = (data && data.error) ? (typeof data.error === 'string' ? data.error : JSON.stringify(data.error)) : ('HTTP ' + res.status);
+          const err = new Error(errMsg);
+          err.status = res.status;
+          throw err;
+        }
+        return data;
+      }
+
+      function normalizeLoadedConfig(cfg) {
+        const c = Object.assign({
+          enabled: true,
+          priority: 100,
+          global_mode: 'audit',
+          detection_level: 'standard',
+          error_detail_mode: 'detailed',
+          reject_status_code: 403,
+          audit_buffer_size: 500,
+          defaults: {
+            key_policy: { allowed_clients: [], action: 'allow' },
+            upstream_policy: { credential_scope: 'oauth_only', allowed_clients: [], action: 'audit' }
+          },
+          key_groups: [],
+          api_key_rules: [],
+          upstream_rules: {},
+          custom_clients: [],
+          custom_conflicts: []
+        }, cfg || {});
+        c.defaults = Object.assign({
+          key_policy: { allowed_clients: [], action: 'allow' },
+          upstream_policy: { credential_scope: 'oauth_only', allowed_clients: [], action: 'audit' }
+        }, c.defaults || {});
+        c.defaults.key_policy = Object.assign({ allowed_clients: [], action: 'allow' }, c.defaults.key_policy || {});
+        c.defaults.upstream_policy = Object.assign({ credential_scope: 'oauth_only', allowed_clients: [], action: 'audit' }, c.defaults.upstream_policy || {});
+        if (!Array.isArray(c.key_groups)) c.key_groups = [];
+        if (!Array.isArray(c.api_key_rules)) c.api_key_rules = [];
+        if (!c.upstream_rules || typeof c.upstream_rules !== 'object') c.upstream_rules = {};
+        if (!Array.isArray(c.custom_clients)) c.custom_clients = [];
+        return c;
+      }
+
+      function mergeConfigAPIKeySummary(baseSummary, cfgApiKeys) {
+        const out = {};
+        Object.keys(baseSummary || {}).forEach((p) => {
+          out[p] = Object.assign({ oauth: 0, api_key: 0, other: 0, total: 0 }, baseSummary[p]);
+        });
+        if (cfgApiKeys && typeof cfgApiKeys === 'object') {
+          Object.entries(cfgApiKeys).forEach(([provider, groups]) => {
+            if (!Array.isArray(groups)) return;
+            let count = 0;
+            groups.forEach((g) => {
+              if (!g || g.disabled) return;
+              if (Array.isArray(g.keys)) count += g.keys.length;
+              else if (Array.isArray(g['api-key-entries'])) count += g['api-key-entries'].length;
+              else if (g['api-key']) count += 1;
+            });
+            if (count > 0) {
+              const p = provider.toLowerCase();
+              if (!out[p]) out[p] = { oauth: 0, api_key: 0, other: 0, total: 0 };
+              out[p].api_key = Math.max(out[p].api_key, count);
+              out[p].total = out[p].oauth + out[p].api_key + out[p].other;
+            }
+          });
+        }
+        return out;
+      }
+
+      async function loadAll(preserveDraft) {
+        const [status, liveCfg, creds, cfgApiKeys] = await Promise.all([
+          apiFetch(mgmtBase + '/status'),
+          apiFetch(mgmtBase + '/config'),
+          apiFetch(mgmtBase + '/credentials').catch(() => ({ credentials: [], summary: {} })),
+          apiFetch(v8ProviderAPIKeysURL).catch(() => null),
+        ]);
+        currentStatus = status;
+        credSummary = mergeConfigAPIKeySummary((creds && creds.summary) || {}, cfgApiKeys);
+        if (!preserveDraft || !currentConfig) {
+          currentConfig = normalizeLoadedConfig(liveCfg);
+          setDirty(false);
+        }
+        await loadCpaAccessKeys();
+        renderAll();
+        await loadEvents();
+      }
+
+      async function loadCpaAccessKeys() {
+        try {
+          const list = await apiFetch(v8AccessKeysURL);
+          cpaKeys = Array.isArray(list) ? list : [];
+        } catch (_) {
+          cpaKeys = [];
+        }
+      }
+
+      async function loadEvents() {
+        const q = new URLSearchParams();
+        if ($('filterAction').value) q.set('action', $('filterAction').value);
+        if ($('filterClient').value) q.set('client', $('filterClient').value);
+        if ($('filterProvider').value.trim()) q.set('provider', $('filterProvider').value.trim());
+        if ($('filterKey').value.trim()) q.set('key_fp', $('filterKey').value.trim());
+        q.set('limit', '150');
+        const data = await apiFetch(mgmtBase + '/events?' + q.toString());
+        renderEvents((data && data.events) || []);
+      }
+
+      async function saveConfig() {
+        $('saveBtn').disabled = true;
+        try {
+          await apiFetch(v8PluginConfigURL, {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(currentConfig),
+          });
+          setDirty(false);
+          showToast('配置已写入 config.yaml 并热生效！');
+          await loadAll(false);
+        } catch (err) {
+          showToast('保存失败：' + err.message, true);
+        } finally {
+          $('saveBtn').disabled = false;
+        }
+      }
+
+      function renderAll() {
+        $('brandMeta').textContent = 'plugin: ' + pluginID + ' · v' + (currentStatus ? currentStatus.version : '1.0.0');
+        renderOverview();
+        renderCpaKeys();
+        renderKeyRules();
+        renderGroupRules();
+        renderDefaultKeyPolicy();
+        renderUpstreamRules();
+        renderCustomClients();
+      }
+
+      function renderOverview() {
+        const mode = currentConfig.global_mode || 'audit';
+        const pill = $('modePill');
+        pill.className = 'status-pill sp-' + mode;
+        pill.textContent = modeLabels[mode] || mode;
+
+        document.querySelectorAll('#modeSwitcher .mode-card').forEach((card) => {
+          const m = card.getAttribute('data-mode');
+          card.className = 'mode-card' + (m === mode ? (' active-' + m) : '');
+        });
+
+        $('cfgDetectionLevel').value = currentConfig.detection_level || 'standard';
+        $('cfgErrorDetailMode').value = currentConfig.error_detail_mode || 'detailed';
+        $('cfgRejectStatus').value = currentConfig.reject_status_code || 403;
+        $('cfgAuditBuffer').value = currentConfig.audit_buffer_size || 500;
+
+        const c = (currentStatus && currentStatus.counters) || {};
+        $('kpiTotal').textContent = c.total || 0;
+        $('kpiAllow').textContent = c.allowed || 0;
+        $('kpiAudit').textContent = c.audited || 0;
+        $('kpiReject').textContent = c.rejected || 0;
+        $('kpiFallback').textContent = c.fallback || 0;
+
+        const byClient = (currentStatus && currentStatus.by_client) || {};
+        const entries = Object.entries(byClient).sort((a, b) => b[1] - a[1]);
+        const sumVal = entries.reduce((acc, e) => acc + e[1], 0) || 1;
+        const maxVal = entries.length ? Math.max(...entries.map((e) => e[1]), 1) : 1;
+        $('clientDist').innerHTML = entries.length === 0
+          ? '<div class="empty-state">暂无请求流量记录</div>'
+          : entries.map(([name, cnt]) => {
+            const pct = Math.round((cnt / sumVal) * 100);
+            return '<div class="bar-row">' +
+              '<div class="bar-label">' + esc(name) + '</div>' +
+              '<div class="bar-track"><div class="bar-fill" style="width:' + Math.round((cnt / maxVal) * 100) + '%"></div></div>' +
+              '<div class="bar-num">' + cnt + ' (' + pct + '%)</div>' +
+            '</div>';
+          }).join('');
+
+        const providers = Object.keys(credSummary).sort();
+        $('credSummaryBody').innerHTML = providers.length === 0
+          ? '<tr><td colspan="5" class="empty-state">暂无凭证或凭证查询不可用</td></tr>'
+          : providers.map((p) => {
+            const s = credSummary[p];
+            const rule = currentConfig.upstream_rules[p];
+            const scope = rule ? rule.credential_scope : (currentConfig.defaults.upstream_policy.credential_scope + ' (默认)');
+            return '<tr>' +
+              '<td class="mono" style="font-weight:700;">' + esc(p) + '</td>' +
+              '<td><span class="badge b-oauth">' + (s.oauth || 0) + '</span></td>' +
+              '<td><span class="badge b-apikey">' + (s.api_key || 0) + '</span></td>' +
+              '<td class="mono">' + (s.total || 0) + '</td>' +
+              '<td class="mono">' + esc(scope) + '</td>' +
+            '</tr>';
+          }).join('');
+      }
+
+      function renderClientChips(selected, onToggleAttr) {
+        const selSet = new Set(selected || []);
+        return allClientOptions().map((ct) => {
+          const isOn = selSet.has(ct);
+          return '<label class="chip-check ' + (isOn ? 'checked' : '') + '">' +
+            '<input type="checkbox" ' + (isOn ? 'checked' : '') + ' ' + onToggleAttr + ' data-client="' + esc(ct) + '" />' +
+            esc(ct) +
+          '</label>';
+        }).join('');
+      }
+
+      function renderCpaKeys() {
+        const boundMap = new Map();
+        currentConfig.api_key_rules.forEach((r) => boundMap.set(r.api_key, r));
+        const kw = ($('cpaKeySearch') ? $('cpaKeySearch').value.trim().toLowerCase() : '');
+        const rows = cpaKeys.map((k, idx) => ({ k, idx, rule: boundMap.get(k) })).filter((item) => {
+          if (!kw) return true;
+          const m = maskKey(item.k).toLowerCase();
+          const lbl = (item.rule && item.rule.label ? item.rule.label : '').toLowerCase();
+          return m.includes(kw) || lbl.includes(kw) || item.k.toLowerCase().includes(kw);
+        });
+        $('cpaKeysBody').innerHTML = rows.length === 0
+          ? '<tr><td colspan="3" class="empty-state">暂无匹配的 CPA 下发 Key，你仍可在下方手动新增单 Key 规则。</td></tr>'
+          : rows.map(({ k, idx, rule }) => {
+            const statusHTML = rule
+              ? '<span class="badge b-allow">已绑定: ' + esc((rule.allowed_clients || []).join(', ') || '不限') + ' · ' + esc(rule.action) + '</span>' +
+                (rule.label ? ' <span style="color:var(--text-muted); font-size:12px;">(' + esc(rule.label) + ')</span>' : '')
+              : '<span class="badge b-bypass">未单独绑定（走分组/默认）</span>';
+            return '<tr>' +
+              '<td class="mono" style="font-weight:600;">' + esc(maskKey(k)) + '</td>' +
+              '<td>' + statusHTML + '</td>' +
+              '<td style="display:flex; gap:6px; flex-wrap:wrap;">' +
+                '<button class="btn btn-sm" data-quick-bind="' + idx + '" data-tpl="claude-code">绑定 Claude Code</button>' +
+                '<button class="btn btn-sm" data-quick-bind="' + idx + '" data-tpl="codex">绑定 Codex</button>' +
+                '<button class="btn btn-sm" data-quick-bind="' + idx + '" data-tpl="whitelist">设超级白名单</button>' +
+              '</td>' +
+            '</tr>';
+          }).join('');
+      }
+
+      function renderKeyRules() {
+        const rows = currentConfig.api_key_rules;
+        $('keyRulesBody').innerHTML = rows.length === 0
+          ? '<tr><td colspan="8" class="empty-state">暂无单个 API Key 绑定规则，点击上方快捷绑定或「+ 新增单 Key 规则」开始。</td></tr>'
+          : rows.map((r, i) => {
+            const shown = revealedKeyRows.has(i) || !r.api_key;
+            return '<tr>' +
+              '<td><div class="key-cell">' +
+                '<input type="' + (shown ? 'text' : 'password') + '" class="mono" value="' + esc(r.api_key) + '" data-kr="' + i + '" data-field="api_key" placeholder="sk-..." />' +
+                '<button type="button" class="btn btn-xs" data-toggle-key="' + i + '" title="显示/隐藏明文">' + (shown ? '隐藏' : '查看') + '</button>' +
+              '</div></td>' +
+              '<td><input type="text" value="' + esc(r.label || '') + '" data-kr="' + i + '" data-field="label" placeholder="备注名" /></td>' +
+              '<td><div class="client-checks">' + renderClientChips(r.allowed_clients, 'data-kr-client="' + i + '"') + '</div></td>' +
+              '<td>' + levelSelect(r.detection_level || currentConfig.detection_level, 'data-kr="' + i + '" data-field="detection_level"') + '</td>' +
+              '<td>' + keyActionSelect(r.action || 'reject', 'data-kr="' + i + '" data-field="action"') + '</td>' +
+              '<td>' + upstreamOverrideSelect(r.upstream_action_override || '', 'data-kr="' + i + '" data-field="upstream_action_override"') + '</td>' +
+              '<td style="text-align:center;"><input type="checkbox" style="width:auto; accent-color:var(--primary);" ' + (r.bypass_upstream_check ? 'checked' : '') + ' data-kr-bool="' + i + '" data-field="bypass_upstream_check" /></td>' +
+              '<td><button class="btn btn-danger btn-sm" data-del-kr="' + i + '">删除</button></td>' +
+            '</tr>';
+          }).join('');
+      }
+
+      function renderGroupRules() {
+        const rows = currentConfig.key_groups;
+        $('groupRulesBody').innerHTML = rows.length === 0
+          ? '<tr><td colspan="7" class="empty-state">暂无前缀分组规则。</td></tr>'
+          : rows.map((g, i) => (
+            '<tr>' +
+              '<td><input type="text" value="' + esc(g.name || '') + '" data-gr="' + i + '" data-field="name" placeholder="如 claude-code-only" /></td>' +
+              '<td><input type="text" class="mono" value="' + esc((g.prefixes || []).join(', ')) + '" data-gr-prefixes="' + i + '" placeholder="sk-cc-, sk-claude-" /></td>' +
+              '<td><div class="client-checks">' + renderClientChips(g.allowed_clients, 'data-gr-client="' + i + '"') + '</div></td>' +
+              '<td>' + levelSelect(g.detection_level || currentConfig.detection_level, 'data-gr="' + i + '" data-field="detection_level"') + '</td>' +
+              '<td>' + keyActionSelect(g.action || 'reject', 'data-gr="' + i + '" data-field="action"') + '</td>' +
+              '<td style="text-align:center;"><input type="checkbox" style="width:auto; accent-color:var(--primary);" ' + (g.bypass_upstream_check ? 'checked' : '') + ' data-gr-bool="' + i + '" data-field="bypass_upstream_check" /></td>' +
+              '<td><button class="btn btn-danger btn-sm" data-del-gr="' + i + '">删除</button></td>' +
+            '</tr>'
+          )).join('');
+      }
+
+      function renderDefaultKeyPolicy() {
+        const kp = currentConfig.defaults.key_policy;
+        $('defaultKeyClients').innerHTML = renderClientChips(kp.allowed_clients, 'data-dk-client="1"');
+        $('defaultKeyAction').value = kp.action || 'allow';
+      }
+
+      function renderUpstreamRules() {
+        const keys = Object.keys(currentConfig.upstream_rules).sort();
+        $('upstreamRulesBody').innerHTML = keys.length === 0
+          ? '<tr><td colspan="6" class="empty-state">暂无上游保护规则。</td></tr>'
+          : keys.map((p) => {
+            const r = currentConfig.upstream_rules[p];
+            return '<tr>' +
+              '<td class="mono" style="font-weight:700;">' + esc(p) + '</td>' +
+              '<td>' + scopeSelect(r.credential_scope || 'oauth_only', 'data-ur="' + esc(p) + '" data-field="credential_scope"') + '</td>' +
+              '<td><div class="client-checks">' + renderClientChips(r.allowed_clients, 'data-ur-client="' + esc(p) + '"') + '</div></td>' +
+              '<td>' + levelSelect(r.detection_level || currentConfig.detection_level, 'data-ur="' + esc(p) + '" data-field="detection_level"') + '</td>' +
+              '<td>' + upstreamActionSelect(r.action || 'reject', 'data-ur="' + esc(p) + '" data-field="action"') + '</td>' +
+              '<td><button class="btn btn-danger btn-sm" data-del-ur="' + esc(p) + '">删除</button></td>' +
+            '</tr>';
+          }).join('');
+      }
+
+      function renderCustomClients() {
+        const rows = currentConfig.custom_clients || [];
+        $('customClientsBody').innerHTML = rows.length === 0
+          ? '<tr><td colspan="4" class="empty-state">暂无自定义客户端规则，可按需添加（如 Cursor / OpenCode / Cline）。</td></tr>'
+          : rows.map((c, i) => (
+            '<tr>' +
+              '<td><input type="text" class="mono" value="' + esc(c.client_type || '') + '" data-cc="' + i + '" data-field="client_type" placeholder="如 cursor" /></td>' +
+              '<td><input type="text" class="mono" value="' + esc(c.user_agent_pattern || '') + '" data-cc="' + i + '" data-field="user_agent_pattern" placeholder="(?i)cursor/" /></td>' +
+              '<td><input type="text" class="mono" value="' + esc((c.entry_protocols || []).join(', ')) + '" data-cc-protos="' + i + '" placeholder="openai, claude" /></td>' +
+              '<td><button class="btn btn-danger btn-sm" data-del-cc="' + i + '">删除</button></td>' +
+            '</tr>'
+          )).join('');
+      }
+
+      function renderEvents(events) {
+        $('eventsBody').innerHTML = events.length === 0
+          ? '<tr><td colspan="7" class="empty-state">暂无匹配的审计或拦截事件。</td></tr>'
+          : events.map((ev) => {
+            const ts = ev.timestamp ? new Date(ev.timestamp).toLocaleString() : '-';
+            const badgeCls = 'b-' + (ev.effective_action || 'allow');
+            const authBadge = ev.target_auth_type === 'oauth'
+              ? '<span class="badge b-oauth">oauth</span>'
+              : (ev.target_auth_type === 'api_key' ? '<span class="badge b-apikey">api_key</span>' : '<span class="badge b-bypass">' + esc(ev.target_auth_type || '-') + '</span>');
+            const signals = (ev.matched_signals || []).join(', ');
+            const conflicts = (ev.conflict_signals || []).join(', ');
+            return '<tr>' +
+              '<td class="mono" style="white-space:nowrap;">' + esc(ts) + '</td>' +
+              '<td class="mono">' + esc(ev.phase) + '</td>' +
+              '<td><span class="badge ' + badgeCls + '">' + esc(ev.effective_action) + '</span></td>' +
+              '<td class="mono">' + esc(ev.key_mask) + (ev.key_label ? '<br><span style="color:var(--text-muted); font-family:var(--sans);">' + esc(ev.key_label) + '</span>' : '') + '</td>' +
+              '<td class="mono"><strong>' + esc(ev.detected_client) + '</strong> (' + esc(ev.confidence) + ')' +
+                (ev.claimed_client && ev.claimed_client !== ev.detected_client ? '<br><span style="color:var(--danger); font-weight:700;">伪造声明: ' + esc(ev.claimed_client) + '</span>' : '') +
+              '</td>' +
+              '<td class="mono">' + esc(ev.target_provider || '-') + ' ' + authBadge + '</td>' +
+              '<td><div class="mono" style="font-weight:600;">' + esc(ev.matched_rule) + '</div><div style="margin-top:2px;">' + esc(ev.reason || '') + '</div>' +
+                (signals || conflicts ? '<div class="detail-box mono">signals: ' + esc(signals || '-') + (conflicts ? '<br><span style="color:var(--danger); font-weight:600;">conflicts: ' + esc(conflicts) + '</span>' : '') + '</div>' : '') +
+              '</td>' +
+            '</tr>';
+          }).join('');
+      }
+
+      function renderSimSummary(res) {
+        const action = res.final_action || 'allow';
+        const badgeCls = 'b-' + action;
+        const p = res.client_profile || {};
+        const lastEvt = res.after_auth || res.before_auth || {};
+        const statusText = res.terminated
+          ? ('已阻断 · HTTP ' + (res.status_code || 403) + (res.terminate_scope ? ' · scope=' + res.terminate_scope : ''))
+          : '已放行（可继续发往上游）';
+        const spoofNote = (p.claimed_client && p.claimed_client !== p.client_type)
+          ? ' <span style="color:var(--danger); font-weight:700;">[伪造 ' + esc(p.claimed_client) + ' 已识破降级]</span>'
+          : '';
+        $('simSummaryCard').innerHTML =
+          '<div class="sim-summary-head">' +
+            '<span class="badge ' + badgeCls + '" style="font-size:12px; padding:4px 10px;">最终动作: ' + esc(action) + '</span>' +
+            '<span class="mono" style="font-weight:700; color:' + (res.terminated ? 'var(--danger)' : 'var(--success)') + ';">' + esc(statusText) + '</span>' +
+          '</div>' +
+          '<dl class="sim-kv">' +
+            '<dt>识别客户端</dt><dd>' + esc(p.client_type || '-') + ' (' + esc(p.confidence || '-') + ')' + spoofNote + '</dd>' +
+            '<dt>命中规则</dt><dd>' + esc(lastEvt.matched_rule || '-') + ' (' + esc(lastEvt.phase || '-') + ')</dd>' +
+            '<dt>判定原因</dt><dd style="font-family:var(--sans);">' + esc(lastEvt.reason || '-') + '</dd>' +
+            '<dt>正向特征</dt><dd>' + esc((p.matched_signals || []).join(', ') || '-') + '</dd>' +
+            (p.conflict_signals && p.conflict_signals.length ? '<dt>冲突特征</dt><dd style="color:var(--danger); font-weight:600;">' + esc(p.conflict_signals.join(', ')) + '</dd>' : '') +
+            (res.error_body_sample ? '<dt>返回错误体</dt><dd>' + esc(res.error_body_sample) + '</dd>' : '') +
+          '</dl>';
+      }
+
+      function levelSelect(val, attrs) {
+        return '<select ' + attrs + '>' +
+          ['loose', 'standard', 'strict'].map((v) => '<option value="' + v + '"' + (v === val ? ' selected' : '') + '>' + v + '</option>').join('') +
+        '</select>';
+      }
+      function keyActionSelect(val, attrs) {
+        return '<select ' + attrs + '>' +
+          ['reject', 'audit', 'allow'].map((v) => '<option value="' + v + '"' + (v === val ? ' selected' : '') + '>' + v + '</option>').join('') +
+        '</select>';
+      }
+      function upstreamOverrideSelect(val, attrs) {
+        return '<select ' + attrs + '>' +
+          [['', '继承上游'], ['allow', 'allow'], ['audit', 'audit'], ['reject', 'reject'], ['fallback', 'fallback']]
+            .map(([v, label]) => '<option value="' + v + '"' + (v === val ? ' selected' : '') + '>' + label + '</option>').join('') +
+        '</select>';
+      }
+      function upstreamActionSelect(val, attrs) {
+        return '<select ' + attrs + '>' +
+          [['reject', 'reject (403 拦截)'], ['fallback', 'fallback (避开 OAuth 换通道)'], ['audit', 'audit (仅审计)'], ['allow', 'allow (放开)']]
+            .map(([v, label]) => '<option value="' + v + '"' + (v === val ? ' selected' : '') + '>' + label + '</option>').join('') +
+        '</select>';
+      }
+      function scopeSelect(val, attrs) {
+        return '<select ' + attrs + '>' +
+          [['all', 'all (全部凭证)'], ['oauth_only', 'oauth_only (仅 OAuth)'], ['off', 'off (关闭)']]
+            .map(([v, label]) => '<option value="' + v + '"' + (v === val ? ' selected' : '') + '>' + label + '</option>').join('') +
+        '</select>';
+      }
+
+      function toggleListItem(arr, val, checked) {
+        const set = new Set(arr || []);
+        if (checked) set.add(val); else set.delete(val);
+        return Array.from(set);
+      }
+
+      document.addEventListener('input', (e) => {
+        if (e.target.id === 'cpaKeySearch') renderCpaKeys();
+      });
+
+      document.addEventListener('change', (e) => {
+        const t = e.target;
+        if (!currentConfig) return;
+
+        if (t.id === 'cfgDetectionLevel') { currentConfig.detection_level = t.value; setDirty(true); return; }
+        if (t.id === 'cfgErrorDetailMode') { currentConfig.error_detail_mode = t.value; setDirty(true); return; }
+        if (t.id === 'cfgRejectStatus') { currentConfig.reject_status_code = parseInt(t.value, 10) || 403; setDirty(true); return; }
+        if (t.id === 'cfgAuditBuffer') { currentConfig.audit_buffer_size = parseInt(t.value, 10) || 500; setDirty(true); return; }
+        if (t.id === 'defaultKeyAction') { currentConfig.defaults.key_policy.action = t.value; setDirty(true); return; }
+
+        if (t.dataset.dkClient) {
+          currentConfig.defaults.key_policy.allowed_clients = toggleListItem(currentConfig.defaults.key_policy.allowed_clients, t.dataset.client, t.checked);
+          t.closest('.chip-check').classList.toggle('checked', t.checked);
+          setDirty(true);
+          return;
+        }
+        if (t.dataset.kr !== undefined) {
+          currentConfig.api_key_rules[Number(t.dataset.kr)][t.dataset.field] = t.value;
+          setDirty(true);
+          if (t.dataset.field === 'api_key' || t.dataset.field === 'label') renderCpaKeys();
+          return;
+        }
+        if (t.dataset.krBool !== undefined) {
+          currentConfig.api_key_rules[Number(t.dataset.krBool)][t.dataset.field] = t.checked;
+          setDirty(true);
+          return;
+        }
+        if (t.dataset.krClient !== undefined) {
+          const idx = Number(t.dataset.krClient);
+          currentConfig.api_key_rules[idx].allowed_clients = toggleListItem(currentConfig.api_key_rules[idx].allowed_clients, t.dataset.client, t.checked);
+          t.closest('.chip-check').classList.toggle('checked', t.checked);
+          setDirty(true);
+          renderCpaKeys();
+          return;
+        }
+        if (t.dataset.gr !== undefined) {
+          currentConfig.key_groups[Number(t.dataset.gr)][t.dataset.field] = t.value;
+          setDirty(true);
+          return;
+        }
+        if (t.dataset.grPrefixes !== undefined) {
+          currentConfig.key_groups[Number(t.dataset.grPrefixes)].prefixes = t.value.split(',').map((s) => s.trim()).filter(Boolean);
+          setDirty(true);
+          return;
+        }
+        if (t.dataset.grBool !== undefined) {
+          currentConfig.key_groups[Number(t.dataset.grBool)][t.dataset.field] = t.checked;
+          setDirty(true);
+          return;
+        }
+        if (t.dataset.grClient !== undefined) {
+          const idx = Number(t.dataset.grClient);
+          currentConfig.key_groups[idx].allowed_clients = toggleListItem(currentConfig.key_groups[idx].allowed_clients, t.dataset.client, t.checked);
+          t.closest('.chip-check').classList.toggle('checked', t.checked);
+          setDirty(true);
+          return;
+        }
+        if (t.dataset.ur !== undefined) {
+          currentConfig.upstream_rules[t.dataset.ur][t.dataset.field] = t.value;
+          setDirty(true);
+          renderOverview();
+          return;
+        }
+        if (t.dataset.urClient !== undefined) {
+          const p = t.dataset.urClient;
+          currentConfig.upstream_rules[p].allowed_clients = toggleListItem(currentConfig.upstream_rules[p].allowed_clients, t.dataset.client, t.checked);
+          t.closest('.chip-check').classList.toggle('checked', t.checked);
+          setDirty(true);
+          return;
+        }
+        if (t.dataset.cc !== undefined) {
+          currentConfig.custom_clients[Number(t.dataset.cc)][t.dataset.field] = t.value;
+          setDirty(true);
+          renderKeyRules(); renderGroupRules(); renderUpstreamRules(); renderDefaultKeyPolicy();
+          return;
+        }
+        if (t.dataset.ccProtos !== undefined) {
+          currentConfig.custom_clients[Number(t.dataset.ccProtos)].entry_protocols = t.value.split(',').map((s) => s.trim()).filter(Boolean);
+          setDirty(true);
+        }
+      });
+
+      document.addEventListener('click', (e) => {
+        const t = e.target;
+        if (t.closest('.mode-card')) {
+          const m = t.closest('.mode-card').getAttribute('data-mode');
+          currentConfig.global_mode = m;
+          setDirty(true);
+          renderOverview();
+          return;
+        }
+        if (t.dataset.tab) {
+          document.querySelectorAll('.tab-btn').forEach((b) => b.classList.toggle('active', b === t));
+          document.querySelectorAll('.tab-panel').forEach((p) => p.classList.toggle('hidden', p.id !== 'tab-' + t.dataset.tab));
+          if (t.dataset.tab === 'audit') loadEvents().catch(() => {});
+          return;
+        }
+        if (t.dataset.toggleKey !== undefined) {
+          const idx = Number(t.dataset.toggleKey);
+          if (revealedKeyRows.has(idx)) revealedKeyRows.delete(idx); else revealedKeyRows.add(idx);
+          renderKeyRules();
+          return;
+        }
+        if (t.dataset.quickBind !== undefined) {
+          const key = cpaKeys[Number(t.dataset.quickBind)];
+          const tpl = t.dataset.tpl;
+          if (!key) return;
+          let existing = currentConfig.api_key_rules.find((r) => r.api_key === key);
+          if (!existing) {
+            existing = { api_key: key, label: '', allowed_clients: [], detection_level: currentConfig.detection_level, action: 'reject', upstream_action_override: '', bypass_upstream_check: false };
+            currentConfig.api_key_rules.push(existing);
+          }
+          if (tpl === 'whitelist') {
+            existing.allowed_clients = [];
+            existing.action = 'allow';
+            existing.bypass_upstream_check = true;
+            existing.label = existing.label || '内部白名单';
+          } else {
+            existing.allowed_clients = [tpl];
+            existing.action = 'reject';
+            existing.bypass_upstream_check = false;
+            existing.label = existing.label || (tpl + '-专用');
+          }
+          setDirty(true);
+          renderCpaKeys();
+          renderKeyRules();
+          showToast('已更新绑定草稿，点击右上角「保存并热生效」即可生效');
+          return;
+        }
+        if (t.dataset.delKr !== undefined) {
+          currentConfig.api_key_rules.splice(Number(t.dataset.delKr), 1);
+          revealedKeyRows.clear();
+          setDirty(true); renderCpaKeys(); renderKeyRules(); return;
+        }
+        if (t.dataset.delGr !== undefined) {
+          currentConfig.key_groups.splice(Number(t.dataset.delGr), 1);
+          setDirty(true); renderGroupRules(); return;
+        }
+        if (t.dataset.delUr !== undefined) {
+          delete currentConfig.upstream_rules[t.dataset.delUr];
+          setDirty(true); renderUpstreamRules(); renderOverview(); return;
+        }
+        if (t.dataset.delCc !== undefined) {
+          currentConfig.custom_clients.splice(Number(t.dataset.delCc), 1);
+          setDirty(true); renderCustomClients(); return;
+        }
+        if (t.dataset.preset) {
+          applySimPreset(t.dataset.preset);
+        }
+      });
+
+      $('addKeyRuleBtn').onclick = () => {
+        const newIdx = currentConfig.api_key_rules.length;
+        currentConfig.api_key_rules.push({
+          api_key: '',
+          label: '',
+          allowed_clients: ['claude-code'],
+          detection_level: currentConfig.detection_level,
+          action: 'reject',
+          upstream_action_override: '',
+          bypass_upstream_check: false,
+        });
+        revealedKeyRows.add(newIdx);
+        setDirty(true);
+        renderKeyRules();
+      };
+
+      $('addGroupRuleBtn').onclick = () => {
+        currentConfig.key_groups.push({
+          name: 'group-' + (currentConfig.key_groups.length + 1),
+          prefixes: ['sk-cc-'],
+          allowed_clients: ['claude-code'],
+          detection_level: currentConfig.detection_level,
+          action: 'reject',
+          bypass_upstream_check: false,
+        });
+        setDirty(true);
+        renderGroupRules();
+      };
+
+      $('addUpstreamBtn').onclick = () => {
+        const p = $('newUpstreamProvider').value.trim().toLowerCase();
+        if (!p) { showToast('请输入 Provider 名称', true); return; }
+        if (currentConfig.upstream_rules[p]) { showToast('该 Provider 规则已存在', true); return; }
+        currentConfig.upstream_rules[p] = {
+          credential_scope: 'oauth_only',
+          allowed_clients: [],
+          detection_level: currentConfig.detection_level,
+          action: 'audit',
+        };
+        $('newUpstreamProvider').value = '';
+        setDirty(true);
+        renderUpstreamRules();
+        renderOverview();
+      };
+
+      $('addCustomClientBtn').onclick = () => {
+        currentConfig.custom_clients.push({
+          client_type: 'cursor',
+          user_agent_pattern: '(?i)cursor/',
+          entry_protocols: [],
+        });
+        setDirty(true);
+        renderCustomClients();
+      };
+
+      $('saveBtn').onclick = saveConfig;
+      $('refreshBtn').onclick = () => loadAll(dirty).then(() => showToast('状态已刷新')).catch((e) => showToast(e.message, true));
+      $('reloadCpaKeysBtn').onclick = () => loadCpaAccessKeys().then(() => { renderCpaKeys(); showToast('已同步 CPA API Key 列表'); });
+      $('reloadEventsBtn').onclick = () => loadEvents().catch((e) => showToast(e.message, true));
+      ['filterProvider', 'filterKey'].forEach((id) => {
+        $(id).addEventListener('keydown', (e) => { if (e.key === 'Enter') loadEvents().catch(() => {}); });
+      });
+      $('clearEventsBtn').onclick = async () => {
+        if (!confirm('确认清空内存中的所有审计事件与统计计数吗？')) return;
+        try {
+          await apiFetch(mgmtBase + '/events/clear', { method: 'POST' });
+          await loadAll(dirty);
+          showToast('日志与计数已清空');
+        } catch (err) {
+          showToast(err.message, true);
+        }
+      };
+
+      function applySimPreset(name) {
+        const validDevice = 'a'.repeat(64);
+        const validUID = JSON.stringify({
+          device_id: validDevice,
+          account_uuid: '11111111-2222-3333-4444-555555555555',
+          session_id: '66666666-7777-8888-9999-aaaaaaaaaaaa'
+        });
+        if (name === 'claude_ok') {
+          $('simApiKey').value = 'sk-cc-demo-1001';
+          $('simSourceFormat').value = 'claude';
+          $('simPath').value = '/v1/messages';
+          $('simTargetProvider').value = 'claude';
+          $('simTargetAuthType').value = 'oauth';
+          $('simHeaders').value = JSON.stringify({
+            'User-Agent': 'claude-cli/2.1.321 (external, cli)',
+            'X-App': 'cli',
+            'Anthropic-Version': '2023-06-01',
+            'Anthropic-Beta': 'claude-code-20250219,oauth-2025-04-20'
+          }, null, 2);
+          $('simBody').value = JSON.stringify({
+            model: 'claude-sonnet-5-5',
+            metadata: { user_id: validUID },
+            system: [{ type: 'text', text: "You are Claude Code, Anthropic's official CLI for Claude." }],
+            messages: [{ role: 'user', content: 'hi' }]
+          }, null, 2);
+        } else if (name === 'codex_to_claude') {
+          $('simApiKey').value = 'sk-shared-demo-3003';
+          $('simSourceFormat').value = 'openai-response';
+          $('simPath').value = '/v1/responses';
+          $('simTargetProvider').value = 'claude';
+          $('simTargetAuthType').value = 'oauth';
+          $('simHeaders').value = JSON.stringify({
+            'User-Agent': 'codex-tui/0.154.0 (Mac OS 26.5.2; arm64)',
+            'Originator': 'codex-tui',
+            'Session-Id': '66666666-7777-8888-9999-aaaaaaaaaaaa'
+          }, null, 2);
+          $('simBody').value = JSON.stringify({
+            model: 'claude-sonnet-5-5',
+            instructions: 'You are Codex, based on GPT-6. Use apply_patch to edit files.',
+            input: [{ role: 'user', content: 'fix bug' }]
+          }, null, 2);
+        } else if (name === 'spoofed_claude') {
+          $('simApiKey').value = 'sk-shared-demo-3003';
+          $('simSourceFormat').value = 'claude';
+          $('simPath').value = '/v1/messages';
+          $('simTargetProvider').value = 'claude';
+          $('simTargetAuthType').value = 'oauth';
+          $('simHeaders').value = JSON.stringify({
+            'User-Agent': 'claude-cli/2.1.321 (external, cli)',
+            'X-App': 'cli',
+            'Anthropic-Beta': 'claude-code-20250219'
+          }, null, 2);
+          $('simBody').value = JSON.stringify({
+            model: 'claude-sonnet-5-5',
+            metadata: { user_id: validUID },
+            system: [{ type: 'text', text: 'You are Codex, based on GPT-6.' }],
+            tools: [{ name: 'apply_patch' }, { name: 'shell_command' }],
+            messages: [{ role: 'user', content: 'hi' }]
+          }, null, 2);
+        } else if (name === 'codex_ok') {
+          $('simApiKey').value = 'sk-codex-demo-2002';
+          $('simSourceFormat').value = 'openai-response';
+          $('simPath').value = '/v1/responses';
+          $('simTargetProvider').value = 'codex';
+          $('simTargetAuthType').value = 'oauth';
+          $('simHeaders').value = JSON.stringify({
+            'User-Agent': 'codex-tui/0.154.0 (Mac OS 26.5.2; arm64)',
+            'Originator': 'codex-tui',
+            'Version': '0.154.0'
+          }, null, 2);
+          $('simBody').value = JSON.stringify({
+            model: 'gpt-6-astra',
+            instructions: 'You are Codex.',
+            input: [{ role: 'user', content: 'hello' }]
+          }, null, 2);
+        }
+      }
+
+      $('runSimBtn').onclick = async () => {
+        let headersObj = {};
+        try {
+          headersObj = $('simHeaders').value.trim() ? JSON.parse($('simHeaders').value) : {};
+        } catch (err) {
+          showToast('Headers JSON 格式错误: ' + err.message, true);
+          return;
+        }
+        const payload = {
+          api_key: $('simApiKey').value.trim(),
+          source_format: $('simSourceFormat').value,
+          request_path: $('simPath').value.trim(),
+          headers: headersObj,
+          body: $('simBody').value,
+          target_provider: $('simTargetProvider').value.trim(),
+          target_auth_type: $('simTargetAuthType').value,
+        };
+        if ($('simUseDraft').checked && currentConfig) {
+          payload.draft_config = currentConfig;
+        }
+        try {
+          const result = await apiFetch(mgmtBase + '/simulate', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload),
+          });
+          renderSimSummary(result);
+          $('simOutput').textContent = JSON.stringify(result, null, 2);
+        } catch (err) {
+          $('simSummaryCard').innerHTML = '<div style="color:var(--danger); font-size:12px;">模拟失败: ' + esc(err.message) + '</div>';
+          $('simOutput').textContent = '模拟失败: ' + err.message;
+        }
+      };
+
+      async function attemptLogin(key) {
+        mgmtKey = (key || '').trim();
+        if (!mgmtKey) {
+          $('authErr').textContent = '请输入 Management Key';
+          $('authErr').classList.remove('hidden');
+          return;
+        }
+        $('loginBtn').disabled = true;
+        $('authErr').classList.add('hidden');
+        try {
+          await loadAll(false);
+          sessionStorage.setItem(STORAGE_KEY, mgmtKey);
+          $('authGate').classList.add('hidden');
+          $('app').classList.remove('hidden');
+          applySimPreset('spoofed_claude');
+        } catch (err) {
+          mgmtKey = '';
+          sessionStorage.removeItem(STORAGE_KEY);
+          $('authErr').textContent = '认证失败：' + err.message;
+          $('authErr').classList.remove('hidden');
+        } finally {
+          $('loginBtn').disabled = false;
+        }
+      }
+
+      $('loginBtn').onclick = () => attemptLogin($('mgmtKeyInput').value);
+      $('mgmtKeyInput').addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') attemptLogin($('mgmtKeyInput').value);
+      });
+      $('logoutBtn').onclick = () => {
+        sessionStorage.removeItem(STORAGE_KEY);
+        mgmtKey = '';
+        currentConfig = null;
+        $('app').classList.add('hidden');
+        $('authGate').classList.remove('hidden');
+        $('mgmtKeyInput').value = '';
+      };
+
+      if (mgmtKey) {
+        attemptLogin(mgmtKey);
+      }
+    })();
+  </script>
+</body>
+</html>
