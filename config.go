@@ -13,7 +13,7 @@ import (
 
 const (
 	pluginDisplayName = "client-guard"
-	pluginVersion     = "2.0.1"
+	pluginVersion     = "2.1.0"
 
 	GlobalModeAudit   = "audit"
 	GlobalModeEnforce = "enforce"
