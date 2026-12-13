@@ -1,6 +1,12 @@
 # `client-guard` — Client & Upstream Consistency Guard Plugin for CLIProxyAPI v8
 
-A native C ABI plugin for CLIProxyAPI v8 (`SchemaVersion = 10`) that detects downstream client identity and enforces consistency policies across issued client API keys and upstream provider credentials (such as Claude Code OAuth and Codex OAuth), complete with an embedded management console UI and dry-run rule simulator.
+A native C ABI plugin (`v2.2.0`) for CLIProxyAPI v8 (`v8.0.80+`, `SchemaVersion = 10`) that detects downstream client identity, enforces client-to-key and client-to-upstream consistency policies (such as Claude Code OAuth and Codex OAuth), and provides behavioral risk control, persistent SQLite/MySQL storage, and an embedded 12-page management console with a dry-run rule simulator.
+
+## Documentation
+
+- 📖 **[Usage Guide (中文)](./docs/USAGE_GUIDE.md)** — Architecture overview, plain-language glossary, L1–L3 tiered guides, 12-page Web console walkthrough, and complete `v2.2.0` YAML configuration reference.
+- 🚀 **[Deployment & Rollout Guide (中文)](./docs/DEPLOYMENT_GUIDE.md)** — Production installation, must-configure checklist, 3-phase progressive rollout (`audit` → `enforce` → cluster), single-node SQLite to multi-CPA MySQL migration, verification, and rollback SOP.
+- 🔀 **[Proxy & Header Passthrough Guide (中文)](./docs/PROXY_PASSTHROUGH_GUIDE.md)** — Nginx & NewAPI header passthrough guide (real IP, caller ID, native client headers) with code-verified proof on outbound header isolation for Claude Code and Codex.
 
 ## Features
 
@@ -8,19 +14,23 @@ A native C ABI plugin for CLIProxyAPI v8 (`SchemaVersion = 10`) that detects dow
   - **Rule A (`BeforeAuth`)**: Enforces per-API-key and prefix-group client bindings before credential selection.
   - **Rule B (`AfterAuth`)**: Enforces client-to-upstream consistency after CPA selects the target provider and credential (`oauth` vs `api_key`), using `request_interceptor_omit_body_after: true` so large request bodies are never copied twice across the C ABI.
 - **Multi-Dimensional Client Detection**:
-  - Built-in detectors for `claude-code`, `codex`, `gemini-cli`, and `generic`, plus configurable `custom_clients`.
-  - Three strictness levels: `loose`, `standard` (aligned with CPA's native client detection including `/v1/messages/count_tokens` and Haiku helper requests), and `strict` (adds bounded cross-client prompt/tool conflict scanning to catch spoofed headers).
-- **Four Enforcement Actions**: `allow`, `audit` (observe-only logging), `reject` (protocol-adaptive HTTP `403`), and `fallback` (`TerminateScope: "credential"` to skip high-risk OAuth credentials without cooling them down).
+  - Built-in detectors for `claude-code`, `codex`, `gemini-cli`, and `generic`, plus configurable `custom_clients` and `custom_conflicts`.
+  - Three strictness levels: `loose`, `standard` (aligned with CPA's native client detection including `/v1/messages/count_tokens` and Haiku helper requests), and `strict` (adds bounded 64 KB cross-client prompt/tool conflict scanning to catch spoofed headers).
+- **Four Consistency Enforcement Actions**: `allow`, `audit` (observe-only logging), `reject` (protocol-adaptive HTTP `403`), and `fallback` (`TerminateScope: "credential"` to skip high-risk OAuth credentials without cooling them down).
 - **v2 Behavioral Risk Control Engine (`behavior_guard`)**:
   - **Concurrency & Rate Limiting**: Per-caller in-flight concurrency slots, sliding RPM / 10s burst caps (HTTP `429` + `Retry-After`), and per-OAuth credential concurrency caps (`TerminateScope: "credential"` smooth fallback) with leak-safe lease reaping.
   - **Multi-IP Concurrent Sharing Detection**: Tracks overlapping `/24` (IPv4) and `/48` (IPv6) subnets within a sliding window so normal serial roaming is never false-positived while concurrent multi-user sharing is caught immediately.
-  - **Sub-Proxy / Reselling Detection**: Detects `device_id` explosions (`metadata.user_id`), UA/client-type drift, downstream proxy headers (`Via`, `Forwarded`, `CF-Worker`, multi-hop public `X-Forwarded-For`), and configurable datacenter CIDRs.
+  - **Sub-Proxy / Reselling Detection**: Detects `device_id` explosions (`metadata.user_id`), UA/client-type drift, downstream proxy headers (`Via`, `Forwarded`, `CF-Worker`, `X-New-Api-Channel`, `X-One-Api-Channel`, multi-hop public `X-Forwarded-For`), and configurable datacenter CIDRs.
   - **Passive Anti-Distillation Scoring via `UsagePlugin`**: Uses CPA's native `usage.handle` hook (zero stream parsing overhead) to score low prompt cache hit ratios, high single-turn ratios, low tool usage, robotic request cadence, and output/input token inversion into a unified 0–100 risk score with tiered `warn` / `degrade` (evict off OAuth) / `block` + auto-ban actions.
   - **Async Webhook Alerting**: Supports Feishu/Lark interactive cards (auto-detected) and generic JSON webhooks with per-caller cooldown deduplication.
-- **Embedded 5-Tab Management Console**:
-  - Static UI shell served at `/v0/resource/plugins/client-guard/ui` (zero secrets in unauthenticated HTML).
-  - Authenticated runtime APIs under `/v0/management/plugins/client-guard/*` (`status`, `config`, `events`, `events/clear`, `credentials`, `simulate`, `risk/callers`, `risk/action`, `alert/test`).
-  - Persists configuration directly to CPA's `config.yaml` via `/v8/management/config/plugins/configs/client-guard` with instant hot reload.
+- **Persistent Storage & Multi-CPA Cluster Sync (`storage`)**:
+  - **Single-Node SQLite (Default)**: Zero-config WAL-mode persistence (`./logs/client-guard.db`) retaining audit logs, node counters, and active bans across restarts, with automatic retention cleanup (`retention_days: 30`).
+  - **Multi-CPA Shared MySQL**: Zero-restart hot switching from SQLite to MySQL, unified multi-node audit querying (`node_id`), and incremental cross-node ban/unban sync (`sync_interval_seconds: 3`).
+  - **Non-Blocking Resilience**: Async batched writes with automatic fallback to in-memory buffering (`memory`) if storage is temporarily unavailable, ensuring proxy forwarding is never blocked.
+- **Embedded 12-Page Management Console**:
+  - Static UI shell served at `/v0/resource/plugins/client-guard/ui` organized into 4 sidebar groups and 12 pages (**Monitoring**: Dashboard, Risk Callers; **Protection Policies**: Global Policy, Key Bindings, Upstream Protection, Behavior Guard; **Audit Tools**: Intercept Logs with CSV/JSONL export up to 5,000 rows, Rule Simulator; **System Settings**: Data Storage, Alerting, Access & Recognition, Basic Settings) — zero secrets in unauthenticated HTML.
+  - Authenticated runtime APIs under `/v0/management/plugins/client-guard/*`: `status`, `config`, `events`, `events/export`, `events/clear`, `credentials`, `simulate`, `risk/callers`, `risk/action`, `alert/test`, `storage/status`, `storage/test`, `storage/sync-bans`.
+  - Persists configuration directly to CPA's `config.yaml` via `PUT /v8/management/config/plugins/configs/client-guard` with instant hot reload.
 
 ## Build & Test
 
@@ -32,7 +42,7 @@ make install CPA_PLUGINS_DIR=/path/to/CLIProxyAPI/plugins
 
 ## Multi-Platform Releases (GitHub Actions)
 
-Tagging a release (e.g. `git tag v1.0.0 && git push origin v1.0.0`) automatically runs tests and publishes prebuilt shared libraries to GitHub Releases:
+Tagging a release (e.g. `git tag v2.2.0 && git push origin v2.2.0`) automatically runs tests and publishes prebuilt shared libraries to GitHub Releases:
 
 - `client-guard-linux-amd64.so`
 - `client-guard-linux-arm64.so`
@@ -49,7 +59,7 @@ plugins:
   dir: "plugins"
   configs:
     client-guard:
-      enabled: true
+      enabled: true                  # Required: CPA host defaults omitted plugins to false
       priority: 100
       global_mode: "audit"           # audit | enforce | bypass
       detection_level: "standard"    # loose | standard | strict
@@ -71,4 +81,11 @@ plugins:
           credential_scope: "all"
           allowed_clients: ["codex"]
           action: "reject"
+      storage:
+        driver: "sqlite"                # sqlite | mysql | memory
+        sqlite_path: "./logs/client-guard.db"
+        retention_days: 30
+        sync_interval_seconds: 3
 ```
+
+For the full `v2.2.0` YAML configuration reference (including `behavior_guard`, `alerting`, and `storage.mysql`), see [docs/USAGE_GUIDE.md](./docs/USAGE_GUIDE.md).
