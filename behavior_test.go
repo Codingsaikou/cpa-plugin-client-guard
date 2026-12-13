@@ -492,3 +492,68 @@ func TestAlertDispatcherFeishuCardAndCooldown(t *testing.T) {
 		t.Fatalf("expected Feishu interactive card payload, got %d payloads: %s", len(sentBodies), string(sentBodies[0]))
 	}
 }
+
+func TestBehaviorUsageCorrelatesViaTraceIDForHeaderCaller(t *testing.T) {
+	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+	eng := newGuardEngine(nil)
+	defer eng.Shutdown()
+	eng.nowFunc = func() time.Time { return now }
+
+	compiled, err := parseAndCompileConfig([]byte(`
+global_mode: enforce
+behavior_guard:
+  enabled: true
+  mode: enforce
+  caller_id_headers: ["X-Guard-Caller-Id"]
+  anti_distill:
+    enabled: true
+    min_samples: 10
+    window_size: 20
+`))
+	if err != nil {
+		t.Fatalf("compile config: %v", err)
+	}
+	eng.applyCompiledConfig(compiled)
+
+	hdr := claudeHeadersWithIP("sk-shared-newapi-key", "203.0.113.10")
+	hdr.Set("X-Guard-Caller-Id", "newapi-user-42")
+	out := eng.evaluateBeforeAuth(rpcInterceptRequest{
+		RequestInterceptRequest: pluginapi.RequestInterceptRequest{
+			RequestID:    "interceptor-uuid-1",
+			TraceID:      "trace-9f8e7d6c",
+			SourceFormat: "claude",
+			Headers:      hdr,
+			Body:         claudeBodyWithDevice(strings.Repeat("a", 64), true, false),
+		},
+	}, false)
+	if out.Terminate {
+		t.Fatalf("unexpected terminate on first request: %+v", out)
+	}
+	eng.behavior.ReleaseRequestLeases("interceptor-uuid-1")
+
+	// CPA executor publishes UsageRecord with a distinct attempt RequestID but the same TraceID.
+	_, errUsage := eng.HandleRPC(pluginabi.MethodUsageHandle, mustJSON(t, pluginapi.UsageRecord{
+		RequestID: "executor-attempt-uuid-999",
+		TraceID:   "trace-9f8e7d6c",
+		APIKey:    "sk-shared-newapi-key",
+		Detail: pluginapi.UsageDetail{
+			InputTokens:     400,
+			OutputTokens:    800,
+			CacheReadTokens: 100,
+		},
+	}))
+	if errUsage != nil {
+		t.Fatalf("usage.handle failed: %v", errUsage)
+	}
+
+	callers := eng.behavior.ListCallerRisks(compiled, "", "", 10)
+	if len(callers) != 1 || callers[0].CallerID != "hdr:newapi-user-42" {
+		t.Fatalf("expected single header caller hdr:newapi-user-42, got %+v", callers)
+	}
+	if callers[0].UsageSampleCount != 1 {
+		t.Fatalf("expected UsageSampleCount=1 correlated via TraceID, got %d (caller=%+v)", callers[0].UsageSampleCount, callers[0])
+	}
+	if callers[0].OutputInputRatio < 1.99 || callers[0].OutputInputRatio > 2.01 {
+		t.Fatalf("expected OutputInputRatio=2.0, got %v", callers[0].OutputInputRatio)
+	}
+}

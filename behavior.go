@@ -177,6 +177,7 @@ type behaviorTracker struct {
 	activeCallerLeases map[string]map[string]time.Time // callerID -> requestID -> expiresAt
 	activeAuthLeases   map[string]map[string]time.Time // authID   -> requestID -> expiresAt
 	requestRefs        map[string]requestCallerRef     // requestID -> caller/auth link
+	traceRefs          map[string]requestCallerRef     // traceID -> caller link (correlates UsageRecord across attempt UUIDs)
 	lastGC             time.Time
 }
 
@@ -190,6 +191,7 @@ func newBehaviorTracker(nowFunc func() time.Time) *behaviorTracker {
 		activeCallerLeases: make(map[string]map[string]time.Time),
 		activeAuthLeases:   make(map[string]map[string]time.Time),
 		requestRefs:        make(map[string]requestCallerRef),
+		traceRefs:          make(map[string]requestCallerRef),
 	}
 }
 
@@ -207,6 +209,7 @@ func (b *behaviorTracker) ClearAll() {
 	b.activeCallerLeases = make(map[string]map[string]time.Time)
 	b.activeAuthLeases = make(map[string]map[string]time.Time)
 	b.requestRefs = make(map[string]requestCallerRef)
+	b.traceRefs = make(map[string]requestCallerRef)
 }
 
 func (b *behaviorTracker) SummaryCounts(cfg *compiledConfig) (inFlight, tracked, highRisk, banned int) {
@@ -441,6 +444,10 @@ func (b *behaviorTracker) EvaluateBeforeAuth(
 		// Track request->caller mapping even when concurrency cap is disabled so UsagePlugin correlates.
 		b.recordRequestRefLocked(req.RequestID, callerID, "", now)
 	}
+	if req.TraceID != "" {
+		// CPA executors mint a distinct attempt RequestID on UsageRecord while preserving TraceID.
+		b.recordTraceRefLocked(req.TraceID, callerID, now)
+	}
 
 	// 5. Decide tiered risk action (normal / warn / degrade / block).
 	ruleAction, effAction, degradeOAuth, terminate, statusCode, reason := decideRiskOutcome(score, level, tags, effectiveMode, cfg.raw.RejectStatus)
@@ -572,6 +579,11 @@ func (b *behaviorTracker) HandleUsage(cfg *compiledConfig, rec pluginapi.UsageRe
 	callerID := ""
 	if rec.RequestID != "" {
 		if ref, ok := b.requestRefs[rec.RequestID]; ok {
+			callerID = ref.callerID
+		}
+	}
+	if callerID == "" && rec.TraceID != "" {
+		if ref, ok := b.traceRefs[rec.TraceID]; ok {
 			callerID = ref.callerID
 		}
 	}
@@ -1377,6 +1389,17 @@ func (b *behaviorTracker) recordRequestRefLocked(requestID, callerID, authID str
 	b.requestRefs[requestID] = ref
 }
 
+func (b *behaviorTracker) recordTraceRefLocked(traceID, callerID string, now time.Time) {
+	traceID = strings.TrimSpace(traceID)
+	if traceID == "" || callerID == "" {
+		return
+	}
+	b.traceRefs[traceID] = requestCallerRef{
+		callerID: callerID,
+		ts:       now,
+	}
+}
+
 func (b *behaviorTracker) releaseCallerLeaseLocked(requestID string) {
 	ref, ok := b.requestRefs[requestID]
 	if !ok || ref.callerID == "" {
@@ -1429,7 +1452,7 @@ func (b *behaviorTracker) reapExpiredLeasesLocked(now time.Time) {
 }
 
 func (b *behaviorTracker) maybeGCLocked(now time.Time, maxTracked int) {
-	if now.Sub(b.lastGC) < time.Minute && len(b.requestRefs) < maxRequestCallerRefs {
+	if now.Sub(b.lastGC) < time.Minute && len(b.requestRefs) < maxRequestCallerRefs && len(b.traceRefs) < maxRequestCallerRefs {
 		return
 	}
 	b.lastGC = now
@@ -1437,6 +1460,11 @@ func (b *behaviorTracker) maybeGCLocked(now time.Time, maxTracked int) {
 	for reqID, ref := range b.requestRefs {
 		if ref.ts.Before(refCutoff) {
 			delete(b.requestRefs, reqID)
+		}
+	}
+	for traceID, ref := range b.traceRefs {
+		if ref.ts.Before(refCutoff) {
+			delete(b.traceRefs, traceID)
 		}
 	}
 	idleCutoff := now.Add(-callerProfileIdleTTL)
