@@ -215,3 +215,67 @@ func TestBuildMySQLDSNAndMasking(t *testing.T) {
 		t.Fatal("expected invalid table_prefix to be rejected")
 	}
 }
+
+func TestBuildPostgresDSNRebindAndAliases(t *testing.T) {
+	t.Setenv("TEST_CG_PG_PASS", "pg-secret-pw")
+
+	// 1. Structured fields with PasswordEnv + Schema + SSLMode
+	dsn, target, err := buildPostgresDSN(PostgresStoreConfig{
+		Host:        "100.111.106.46",
+		Port:        5432,
+		User:        "client_guard",
+		PasswordEnv: "TEST_CG_PG_PASS",
+		Database:    "client_guard",
+		Schema:      "guard_schema",
+		SSLMode:     "disable",
+	})
+	if err != nil {
+		t.Fatalf("buildPostgresDSN failed: %v", err)
+	}
+	if !strings.Contains(dsn, "pg-secret-pw") || !strings.Contains(dsn, "sslmode=disable") || !strings.Contains(dsn, "search_path=guard_schema") {
+		t.Fatalf("unexpected postgres dsn: %s", dsn)
+	}
+	if strings.Contains(target, "pg-secret-pw") || target != "client_guard@100.111.106.46:5432/client_guard (guard_schema)" {
+		t.Fatalf("masked target leaked password or unexpected format: %q", target)
+	}
+
+	// 2. URI DSN with env placeholder
+	uriDSN, uriTarget, errURI := buildPostgresDSN(PostgresStoreConfig{
+		DSN: "postgres://cg:${TEST_CG_PG_PASS}@127.0.0.1:5432/app?sslmode=require",
+	})
+	if errURI != nil {
+		t.Fatalf("buildPostgresDSN URI failed: %v", errURI)
+	}
+	if !strings.Contains(uriDSN, "pg-secret-pw") || !strings.Contains(uriDSN, "connect_timeout=5") {
+		t.Fatalf("unexpected uri dsn: %s", uriDSN)
+	}
+	if strings.Contains(uriTarget, "pg-secret-pw") || uriTarget != "cg@127.0.0.1:5432/app" {
+		t.Fatalf("unexpected uri target: %q", uriTarget)
+	}
+
+	// 3. Rebind placeholders for Postgres vs SQLite/MySQL
+	pgStore := &persistentStore{driver: StorageDriverPostgres}
+	got := pgStore.rebind("SELECT * FROM cg_audit_events WHERE node_id = ? AND created_at >= ? LIMIT ?")
+	want := "SELECT * FROM cg_audit_events WHERE node_id = $1 AND created_at >= $2 LIMIT $3"
+	if got != want {
+		t.Fatalf("rebind mismatch: got %q, want %q", got, want)
+	}
+	sqStore := &persistentStore{driver: StorageDriverSQLite}
+	if sqStore.rebind("SELECT ?") != "SELECT ?" {
+		t.Fatal("sqlite query should not be rebound")
+	}
+
+	// 4. Driver aliases (pgsql / postgresql / pg -> postgres) and validation
+	for _, alias := range []string{"postgres", "postgresql", "pgsql", "pg"} {
+		compiled, errCfg := parseAndCompileConfig([]byte("storage:\n  driver: " + alias + "\n  postgres:\n    host: 127.0.0.1\n    user: cg\n    database: client_guard\n"))
+		if errCfg != nil {
+			t.Fatalf("alias %q failed: %v", alias, errCfg)
+		}
+		if compiled.raw.Storage.Driver != StorageDriverPostgres {
+			t.Fatalf("alias %q normalized to %q, want postgres", alias, compiled.raw.Storage.Driver)
+		}
+	}
+	if _, errBad := parseAndCompileConfig([]byte("storage:\n  driver: postgres\n  postgres:\n    host: 127.0.0.1\n    user: cg\n    database: client_guard\n    schema: 'bad;drop'\n")); errBad == nil {
+		t.Fatal("expected invalid postgres schema to be rejected")
+	}
+}

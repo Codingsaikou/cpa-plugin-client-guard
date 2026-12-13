@@ -25,7 +25,7 @@ A native C ABI plugin (`v2.2.0`) for CLIProxyAPI v8 (`v8.0.80+`, `SchemaVersion 
   - **Async Webhook Alerting**: Supports Feishu/Lark interactive cards (auto-detected) and generic JSON webhooks with per-caller cooldown deduplication.
 - **Persistent Storage & Multi-CPA Cluster Sync (`storage`)**:
   - **Single-Node SQLite (Default)**: Zero-config WAL-mode persistence (`./logs/client-guard.db`) retaining audit logs, node counters, and active bans across restarts, with automatic retention cleanup (`retention_days: 30`).
-  - **Multi-CPA Shared MySQL**: Zero-restart hot switching from SQLite to MySQL, unified multi-node audit querying (`node_id`), and incremental cross-node ban/unban sync (`sync_interval_seconds: 3`).
+  - **Multi-CPA Shared PostgreSQL & MySQL**: Zero-restart hot switching across SQLite, PostgreSQL (`postgres`), and MySQL (`mysql`), unified multi-node audit querying (`node_id`), and incremental cross-node ban/unban sync (`sync_interval_seconds: 3`).
   - **Non-Blocking Resilience**: Async batched writes with automatic fallback to in-memory buffering (`memory`) if storage is temporarily unavailable, ensuring proxy forwarding is never blocked.
 - **Embedded 12-Page Management Console**:
   - Static UI shell served at `/v0/resource/plugins/client-guard/ui` organized into 4 sidebar groups and 12 pages (**Monitoring**: Dashboard, Risk Callers; **Protection Policies**: Global Policy, Key Bindings, Upstream Protection, Behavior Guard; **Audit Tools**: Intercept Logs with CSV/JSONL export up to 5,000 rows, Rule Simulator; **System Settings**: Data Storage, Alerting, Access & Recognition, Basic Settings) — zero secrets in unauthenticated HTML.

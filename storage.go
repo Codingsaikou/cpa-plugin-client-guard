@@ -18,6 +18,7 @@ import (
 
 	"github.com/MoeForge/moego/json"
 	mysqldrv "github.com/go-sql-driver/mysql"
+	_ "github.com/lib/pq"
 	_ "modernc.org/sqlite"
 )
 
@@ -93,7 +94,7 @@ type AuditQueryResult struct {
 }
 
 // persistentStore provides asynchronous batched audit logging, cluster ban sync,
-// and restart-resilient counters backed by SQLite (single-node) or MySQL (multi-CPA).
+// and restart-resilient counters backed by SQLite (single-node), PostgreSQL, or MySQL (multi-CPA).
 type persistentStore struct {
 	driver        string
 	nodeID        string
@@ -155,10 +156,7 @@ func openPersistentStore(
 		return nil, errOpen
 	}
 
-	prefix := cfg.MySQL.TablePrefix
-	if cfg.Driver == StorageDriverSQLite {
-		prefix = "cg_"
-	}
+	prefix := storageTablePrefix(cfg)
 
 	s := &persistentStore{
 		driver:        cfg.Driver,
@@ -224,6 +222,26 @@ func openSQLDatabase(cfg StorageConfig) (*sql.DB, string, error) {
 			return nil, path, fmt.Errorf("ping sqlite %s: %w", path, errPing)
 		}
 		return db, path, nil
+
+	case StorageDriverPostgres:
+		dsn, target, errDSN := buildPostgresDSN(cfg.Postgres)
+		if errDSN != nil {
+			return nil, target, errDSN
+		}
+		db, errOpen := sql.Open("postgres", dsn)
+		if errOpen != nil {
+			return nil, target, fmt.Errorf("open postgres: %w", errOpen)
+		}
+		db.SetMaxOpenConns(cfg.Postgres.MaxOpenConns)
+		db.SetMaxIdleConns(cfg.Postgres.MaxIdleConns)
+		db.SetConnMaxLifetime(time.Duration(cfg.Postgres.ConnMaxLifeSecs) * time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), storeOpTimeout)
+		defer cancel()
+		if errPing := db.PingContext(ctx); errPing != nil {
+			_ = db.Close()
+			return nil, target, fmt.Errorf("ping postgres (%s): %w", target, errPing)
+		}
+		return db, target, nil
 
 	case StorageDriverMySQL:
 		dsn, target, errDSN := buildMySQLDSN(cfg.MySQL)
@@ -311,6 +329,157 @@ func buildMySQLDSN(m MySQLStoreConfig) (dsn string, maskedTarget string, err err
 	return mc.FormatDSN(), target, nil
 }
 
+func storageTablePrefix(cfg StorageConfig) string {
+	switch cfg.Driver {
+	case StorageDriverPostgres:
+		if strings.TrimSpace(cfg.Postgres.TablePrefix) != "" {
+			return strings.TrimSpace(cfg.Postgres.TablePrefix)
+		}
+		return "cg_"
+	case StorageDriverMySQL:
+		if strings.TrimSpace(cfg.MySQL.TablePrefix) != "" {
+			return strings.TrimSpace(cfg.MySQL.TablePrefix)
+		}
+		return "cg_"
+	default:
+		return "cg_"
+	}
+}
+
+func buildPostgresDSN(p PostgresStoreConfig) (dsn string, maskedTarget string, err error) {
+	if strings.TrimSpace(p.DSN) != "" {
+		raw := expandEnvPlaceholders(strings.TrimSpace(p.DSN))
+		if strings.HasPrefix(raw, "postgres://") || strings.HasPrefix(raw, "postgresql://") {
+			u, errParse := url.Parse(raw)
+			if errParse != nil {
+				return "", "(custom dsn)", fmt.Errorf("invalid postgres dsn: %w", errParse)
+			}
+			q := u.Query()
+			if q.Get("connect_timeout") == "" {
+				q.Set("connect_timeout", "5")
+			}
+			if q.Get("sslmode") == "" && p.SSLMode != "" {
+				q.Set("sslmode", p.SSLMode)
+			}
+			if q.Get("search_path") == "" && p.Schema != "" {
+				q.Set("search_path", p.Schema)
+			}
+			u.RawQuery = q.Encode()
+			user := ""
+			if u.User != nil {
+				user = u.User.Username()
+			}
+			dbName := strings.TrimPrefix(u.Path, "/")
+			target := fmt.Sprintf("%s@%s/%s", user, u.Host, dbName)
+			if user == "" {
+				target = fmt.Sprintf("%s/%s", u.Host, dbName)
+			}
+			return u.String(), target, nil
+		}
+		// Keyword/value libpq DSN format; mask password if present.
+		return raw, maskLibpqDSN(raw), nil
+	}
+
+	if p.Host == "" || p.User == "" || p.Database == "" {
+		return "", "", fmt.Errorf("postgres requires host, user, and database")
+	}
+	passwd := p.Password
+	if passwd == "" && p.PasswordEnv != "" {
+		passwd = os.Getenv(p.PasswordEnv)
+	}
+	port := p.Port
+	if port <= 0 {
+		port = 5432
+	}
+	sslMode := p.SSLMode
+	if sslMode == "" {
+		sslMode = "disable"
+	}
+
+	q := url.Values{}
+	q.Set("sslmode", sslMode)
+	q.Set("connect_timeout", "5")
+	if p.Schema != "" {
+		q.Set("search_path", p.Schema)
+	}
+	if p.Params != "" {
+		if parsedQ, errQ := url.ParseQuery(strings.TrimPrefix(p.Params, "?")); errQ == nil {
+			for k, vals := range parsedQ {
+				if len(vals) > 0 && strings.TrimSpace(k) != "" {
+					q.Set(k, vals[0])
+				}
+			}
+		}
+	}
+
+	u := &url.URL{
+		Scheme:   "postgres",
+		Host:     fmt.Sprintf("%s:%d", p.Host, port),
+		Path:     "/" + p.Database,
+		RawQuery: q.Encode(),
+	}
+	if passwd != "" {
+		u.User = url.UserPassword(p.User, passwd)
+	} else {
+		u.User = url.User(p.User)
+	}
+	target := fmt.Sprintf("%s@%s:%d/%s", p.User, p.Host, port, p.Database)
+	if p.Schema != "" {
+		target += " (" + p.Schema + ")"
+	}
+	return u.String(), target, nil
+}
+
+func maskLibpqDSN(raw string) string {
+	var host, port, user, dbname string
+	for _, tok := range strings.Fields(raw) {
+		k, v, ok := strings.Cut(tok, "=")
+		if !ok {
+			continue
+		}
+		v = strings.Trim(v, "'\"")
+		switch strings.ToLower(strings.TrimSpace(k)) {
+		case "host":
+			host = v
+		case "port":
+			port = v
+		case "user":
+			user = v
+		case "dbname":
+			dbname = v
+		}
+	}
+	if host == "" {
+		return "(custom postgres dsn)"
+	}
+	if port == "" {
+		port = "5432"
+	}
+	if user != "" {
+		return fmt.Sprintf("%s@%s:%s/%s", user, host, port, dbname)
+	}
+	return fmt.Sprintf("%s:%s/%s", host, port, dbname)
+}
+
+func (s *persistentStore) rebind(query string) string {
+	if s == nil || s.driver != StorageDriverPostgres {
+		return query
+	}
+	var b strings.Builder
+	b.Grow(len(query) + 16)
+	idx := 1
+	for i := 0; i < len(query); i++ {
+		if query[i] == '?' {
+			b.WriteByte('$')
+			b.WriteString(strconv.Itoa(idx))
+			idx++
+		} else {
+			b.WriteByte(query[i])
+		}
+	}
+	return b.String()
+}
+
 func expandEnvPlaceholders(s string) string {
 	return os.Expand(s, func(name string) string {
 		return os.Getenv(name)
@@ -322,6 +491,75 @@ func (s *persistentStore) tableBans() string   { return s.tablePrefix + "caller_
 func (s *persistentStore) tableStats() string  { return s.tablePrefix + "node_stats" }
 
 func (s *persistentStore) initSchema(ctx context.Context) error {
+	if s.driver == StorageDriverPostgres {
+		stmts := []string{
+			fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s (
+				id BIGSERIAL PRIMARY KEY,
+				node_id TEXT NOT NULL DEFAULT '',
+				created_at BIGINT NOT NULL,
+				request_id TEXT NOT NULL DEFAULT '',
+				trace_id TEXT NOT NULL DEFAULT '',
+				phase TEXT NOT NULL DEFAULT '',
+				global_mode TEXT NOT NULL DEFAULT '',
+				key_mask TEXT NOT NULL DEFAULT '',
+				key_fingerprint TEXT NOT NULL DEFAULT '',
+				key_label TEXT NOT NULL DEFAULT '',
+				entry_protocol TEXT NOT NULL DEFAULT '',
+				requested_model TEXT NOT NULL DEFAULT '',
+				upstream_model TEXT NOT NULL DEFAULT '',
+				detected_client TEXT NOT NULL DEFAULT '',
+				claimed_client TEXT NOT NULL DEFAULT '',
+				subclient TEXT NOT NULL DEFAULT '',
+				confidence TEXT NOT NULL DEFAULT '',
+				matched_signals_json TEXT,
+				conflict_signals_json TEXT,
+				target_provider TEXT NOT NULL DEFAULT '',
+				target_auth_id TEXT NOT NULL DEFAULT '',
+				target_auth_type TEXT NOT NULL DEFAULT '',
+				matched_rule TEXT NOT NULL DEFAULT '',
+				rule_action TEXT NOT NULL DEFAULT '',
+				effective_action TEXT NOT NULL DEFAULT '',
+				reason TEXT,
+				caller_id TEXT NOT NULL DEFAULT '',
+				client_ip TEXT NOT NULL DEFAULT '',
+				device_id TEXT NOT NULL DEFAULT '',
+				risk_score INTEGER NOT NULL DEFAULT 0,
+				risk_level TEXT NOT NULL DEFAULT '',
+				risk_tags_json TEXT
+			)`, s.tableEvents()),
+			fmt.Sprintf(`CREATE INDEX IF NOT EXISTS idx_%s_created ON %s(created_at DESC)`, s.tableEvents(), s.tableEvents()),
+			fmt.Sprintf(`CREATE INDEX IF NOT EXISTS idx_%s_action ON %s(effective_action, created_at DESC)`, s.tableEvents(), s.tableEvents()),
+			fmt.Sprintf(`CREATE INDEX IF NOT EXISTS idx_%s_client ON %s(detected_client, created_at DESC)`, s.tableEvents(), s.tableEvents()),
+			fmt.Sprintf(`CREATE INDEX IF NOT EXISTS idx_%s_node ON %s(node_id, created_at DESC)`, s.tableEvents(), s.tableEvents()),
+			fmt.Sprintf(`CREATE INDEX IF NOT EXISTS idx_%s_caller ON %s(caller_id, created_at DESC)`, s.tableEvents(), s.tableEvents()),
+			fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s (
+				caller_id TEXT PRIMARY KEY,
+				caller_display TEXT NOT NULL DEFAULT '',
+				key_label TEXT NOT NULL DEFAULT '',
+				banned SMALLINT NOT NULL DEFAULT 1,
+				banned_until BIGINT NOT NULL DEFAULT 0,
+				ban_reason TEXT,
+				manual_ban SMALLINT NOT NULL DEFAULT 0,
+				updated_by_node TEXT NOT NULL DEFAULT '',
+				updated_at BIGINT NOT NULL
+			)`, s.tableBans()),
+			fmt.Sprintf(`CREATE INDEX IF NOT EXISTS idx_%s_updated ON %s(updated_at)`, s.tableBans(), s.tableBans()),
+			fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s (
+				node_id TEXT PRIMARY KEY,
+				counters_json TEXT NOT NULL,
+				by_client_json TEXT NOT NULL,
+				by_provider_json TEXT NOT NULL,
+				updated_at BIGINT NOT NULL
+			)`, s.tableStats()),
+		}
+		for _, stmt := range stmts {
+			if _, errExec := s.db.ExecContext(ctx, stmt); errExec != nil {
+				return errExec
+			}
+		}
+		return nil
+	}
+
 	if s.driver == StorageDriverMySQL {
 		stmts := []string{
 			fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s (
@@ -593,7 +831,7 @@ func (s *persistentStore) insertEventsBatch(batch []AuditEvent) error {
 		reason, caller_id, client_ip, device_id, risk_score, risk_level, risk_tags_json
 	) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, s.tableEvents())
 
-	stmt, errPrep := tx.PrepareContext(ctx, query)
+	stmt, errPrep := tx.PrepareContext(ctx, s.rebind(query))
 	if errPrep != nil {
 		return errPrep
 	}
@@ -685,7 +923,7 @@ func (s *persistentStore) UpsertCallerBan(rec CallerBanRecord) error {
 			updated_at = excluded.updated_at`, s.tableBans())
 	}
 
-	_, errExec := s.db.ExecContext(ctx, q,
+	_, errExec := s.db.ExecContext(ctx, s.rebind(q),
 		rec.CallerID, rec.CallerDisplay, rec.KeyLabel, bannedInt, untilMS, rec.BanReason, manualInt, node, updatedMS,
 	)
 	s.recordError(errExec)
@@ -702,7 +940,7 @@ func (s *persistentStore) LoadActiveBans(now time.Time) ([]CallerBanRecord, erro
 
 	q := fmt.Sprintf(`SELECT caller_id, caller_display, key_label, banned, banned_until, ban_reason, manual_ban, updated_by_node, updated_at
 		FROM %s WHERE banned = 1 AND banned_until > ?`, s.tableBans())
-	rows, errQ := s.db.QueryContext(ctx, q, now.UTC().UnixMilli())
+	rows, errQ := s.db.QueryContext(ctx, s.rebind(q), now.UTC().UnixMilli())
 	if errQ != nil {
 		s.recordError(errQ)
 		return nil, errQ
@@ -748,7 +986,7 @@ func (s *persistentStore) syncRemoteBans() {
 
 	q := fmt.Sprintf(`SELECT caller_id, caller_display, key_label, banned, banned_until, ban_reason, manual_ban, updated_by_node, updated_at
 		FROM %s WHERE updated_at > ? ORDER BY updated_at ASC LIMIT 500`, s.tableBans())
-	rows, errQ := s.db.QueryContext(ctx, q, sinceMS)
+	rows, errQ := s.db.QueryContext(ctx, s.rebind(q), sinceMS)
 	if errQ != nil {
 		s.recordError(errQ)
 		return
@@ -850,7 +1088,7 @@ func (s *persistentStore) SaveNodeStats(snap PersistedNodeStats) error {
 				by_provider_json = excluded.by_provider_json,
 				updated_at = excluded.updated_at`, s.tableStats())
 	}
-	_, errExec := s.db.ExecContext(ctx, q, snap.NodeID, string(cBytes), string(clBytes), string(prBytes), updatedMS)
+	_, errExec := s.db.ExecContext(ctx, s.rebind(q), snap.NodeID, string(cBytes), string(clBytes), string(prBytes), updatedMS)
 	return errExec
 }
 
@@ -865,7 +1103,7 @@ func (s *persistentStore) LoadNodeStats() (*PersistedNodeStats, error) {
 	q := fmt.Sprintf(`SELECT counters_json, by_client_json, by_provider_json, updated_at FROM %s WHERE node_id = ?`, s.tableStats())
 	var cJSON, clJSON, prJSON string
 	var updatedMS int64
-	errRow := s.db.QueryRowContext(ctx, q, s.nodeID).Scan(&cJSON, &clJSON, &prJSON, &updatedMS)
+	errRow := s.db.QueryRowContext(ctx, s.rebind(q), s.nodeID).Scan(&cJSON, &clJSON, &prJSON, &updatedMS)
 	if errRow == sql.ErrNoRows {
 		return nil, nil
 	}
@@ -944,7 +1182,7 @@ func (s *persistentStore) QueryEvents(filter auditQueryFilter) (AuditQueryResult
 
 	var total int64
 	countQ := fmt.Sprintf("SELECT COUNT(*) FROM %s%s", s.tableEvents(), whereSQL)
-	if errCount := s.db.QueryRowContext(ctx, countQ, args...).Scan(&total); errCount != nil {
+	if errCount := s.db.QueryRowContext(ctx, s.rebind(countQ), args...).Scan(&total); errCount != nil {
 		s.recordError(errCount)
 		return AuditQueryResult{}, errCount
 	}
@@ -958,7 +1196,7 @@ func (s *persistentStore) QueryEvents(filter auditQueryFilter) (AuditQueryResult
 	FROM %s%s ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?`, s.tableEvents(), whereSQL)
 
 	listArgs := append(append([]any{}, args...), limit, offset)
-	rows, errList := s.db.QueryContext(ctx, listQ, listArgs...)
+	rows, errList := s.db.QueryContext(ctx, s.rebind(listQ), listArgs...)
 	if errList != nil {
 		s.recordError(errList)
 		return AuditQueryResult{}, errList
@@ -1041,7 +1279,7 @@ func (s *persistentStore) ClearEvents() error {
 		s.recordError(errDel)
 		return errDel
 	}
-	_, _ = s.db.ExecContext(ctx, fmt.Sprintf("DELETE FROM %s WHERE node_id = ?", s.tableStats()), s.nodeID)
+	_, _ = s.db.ExecContext(ctx, s.rebind(fmt.Sprintf("DELETE FROM %s WHERE node_id = ?", s.tableStats())), s.nodeID)
 	s.recordError(nil)
 	return nil
 }
@@ -1053,7 +1291,7 @@ func (s *persistentStore) cleanupExpiredEvents() {
 	cutoff := time.Now().UTC().AddDate(0, 0, -s.retentionDays).UnixMilli()
 	ctx, cancel := context.WithTimeout(context.Background(), storeOpTimeout)
 	defer cancel()
-	_, errDel := s.db.ExecContext(ctx, fmt.Sprintf("DELETE FROM %s WHERE created_at < ?", s.tableEvents()), cutoff)
+	_, errDel := s.db.ExecContext(ctx, s.rebind(fmt.Sprintf("DELETE FROM %s WHERE created_at < ?", s.tableEvents())), cutoff)
 	if errDel != nil {
 		s.recordError(errDel)
 	}
@@ -1092,7 +1330,7 @@ func (s *persistentStore) StatusSnapshot(configuredDriver string) StorageStatusS
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
 		_ = s.db.QueryRowContext(ctx, fmt.Sprintf("SELECT COUNT(*) FROM %s", s.tableEvents())).Scan(&snap.PersistedEvents)
-		_ = s.db.QueryRowContext(ctx, fmt.Sprintf("SELECT COUNT(*) FROM %s WHERE banned = 1 AND banned_until > ?", s.tableBans()), time.Now().UTC().UnixMilli()).Scan(&snap.ActiveBans)
+		_ = s.db.QueryRowContext(ctx, s.rebind(fmt.Sprintf("SELECT COUNT(*) FROM %s WHERE banned = 1 AND banned_until > ?", s.tableBans())), time.Now().UTC().UnixMilli()).Scan(&snap.ActiveBans)
 		snap.ClusterNodes, _ = s.listDistinctNodes(ctx)
 	}
 	return snap
@@ -1120,10 +1358,7 @@ func testStorageConnection(cfg StorageConfig) StorageTestResult {
 	}
 	defer func() { _ = db.Close() }()
 
-	prefix := cfg.MySQL.TablePrefix
-	if cfg.Driver == StorageDriverSQLite {
-		prefix = "cg_"
-	}
+	prefix := storageTablePrefix(cfg)
 	tmp := &persistentStore{driver: cfg.Driver, tablePrefix: prefix, db: db}
 	ctx, cancel := context.WithTimeout(context.Background(), storeOpTimeout)
 	defer cancel()

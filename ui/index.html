@@ -1698,14 +1698,18 @@
               </div>
             </div>
             <div class="card-body">
-              <div class="mode-grid" id="stDriverGrid" style="margin-bottom:18px;">
+              <div class="mode-grid" id="stDriverGrid" style="margin-bottom:18px;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));">
                 <button type="button" class="mode-opt" data-sdriver="sqlite">
                   <div class="mode-opt-head"><span class="mode-opt-title">本地 SQLite</span><span class="badge b-ok">单机默认</span></div>
                   <p class="mode-opt-desc">零配置单文件落盘，重启保留全部日志、计数与封禁名单</p>
                 </button>
+                <button type="button" class="mode-opt" data-sdriver="postgres">
+                  <div class="mode-opt-head"><span class="mode-opt-title">PostgreSQL</span><span class="badge b-primary">推荐集群</span></div>
+                  <p class="mode-opt-desc">多台 CPA 共享 PostgreSQL 审计日志、按节点筛选与 3 秒封禁同步</p>
+                </button>
                 <button type="button" class="mode-opt" data-sdriver="mysql">
                   <div class="mode-opt-head"><span class="mode-opt-title">MySQL 数据库</span><span class="badge b-primary">多台 CPA 集群</span></div>
-                  <p class="mode-opt-desc">多台 CPA 共享全集群审计日志、按节点筛选与 3 秒封禁同步</p>
+                  <p class="mode-opt-desc">多台 CPA 共享 MySQL 审计日志、按节点筛选与 3 秒封禁同步</p>
                 </button>
                 <button type="button" class="mode-opt" data-sdriver="memory">
                   <div class="mode-opt-head"><span class="mode-opt-title">纯内存</span><span class="badge b-muted">不落盘</span></div>
@@ -1715,7 +1719,7 @@
 
               <div class="form-grid" style="margin-bottom:14px;">
                 <div class="field">
-                  <label>节点标识 (Node ID) <span class="tip" data-tip="多台 CPA 接入同一 MySQL 时用于区分来源，例如 cpa-1 / cpa-2；留空默认取主机名">?</span></label>
+                  <label>节点标识 (Node ID) <span class="tip" data-tip="多台 CPA 接入同一 PostgreSQL / MySQL 时用于区分来源，例如 cpa-a / cpa-b；留空默认取主机名">?</span></label>
                   <input id="stNodeID" type="text" class="mono" placeholder="留空自动使用服务器主机名" />
                 </div>
                 <div class="field">
@@ -1729,6 +1733,37 @@
                   <label>SQLite 文件路径</label>
                   <input id="stSQLitePath" type="text" class="mono" placeholder="./logs/client-guard.db" />
                 </div>
+              </div>
+
+              <div id="stPgPanel" class="form-stack hidden">
+                <div class="form-grid">
+                  <div class="field"><label>PostgreSQL 主机地址</label><input id="stPgHost" type="text" class="mono" placeholder="如 127.0.0.1 或 100.111.106.46" /></div>
+                  <div class="field"><label>端口</label><input id="stPgPort" type="number" min="1" max="65535" placeholder="5432" /></div>
+                  <div class="field"><label>数据库名</label><input id="stPgDB" type="text" class="mono" placeholder="如 client_guard（请先建好空库）" /></div>
+                  <div class="field"><label>用户名</label><input id="stPgUser" type="text" class="mono" placeholder="client_guard" /></div>
+                  <div class="field"><label>密码</label><input id="stPgPass" type="password" placeholder="直接填写或留空改用环境变量" /></div>
+                  <div class="field"><label>密码环境变量名（可选） <span class="tip" data-tip="填环境变量名如 CG_PG_PASSWORD，可避免密码明文写入 config.yaml">?</span></label><input id="stPgPassEnv" type="text" class="mono" placeholder="如 CG_PG_PASSWORD" /></div>
+                  <div class="field">
+                    <label>SSL 模式</label>
+                    <select id="stPgSSLMode">
+                      <option value="disable">disable（本机 / Tailscale 内网推荐）</option>
+                      <option value="prefer">prefer（优先 TLS）</option>
+                      <option value="require">require（强制 TLS）</option>
+                      <option value="verify-ca">verify-ca</option>
+                      <option value="verify-full">verify-full</option>
+                    </select>
+                  </div>
+                  <div class="field"><label>表前缀</label><input id="stPgPrefix" type="text" class="mono" placeholder="cg_" /></div>
+                  <div class="field"><label>Schema（可选，留空默认 public）</label><input id="stPgSchema" type="text" class="mono" placeholder="如 public 或 client_guard" /></div>
+                  <div class="field"><label>多节点封禁同步间隔（秒）</label><input id="stPgSyncSec" type="number" min="1" max="300" /></div>
+                </div>
+                <details class="adv-details">
+                  <summary>高级连接选项（可选参数 / 自定义 DSN）</summary>
+                  <div class="form-grid">
+                    <div class="field"><label>附加连接参数</label><input id="stPgParams" type="text" class="mono" placeholder="如 connect_timeout=5" /></div>
+                    <div class="field"><label>自定义完整 DSN（留空按上方字段拼装）</label><input id="stPgDSN" type="password" class="mono" placeholder="postgres://user:pass@host:5432/db?sslmode=disable" /></div>
+                  </div>
+                </details>
               </div>
 
               <div id="stMySQLPanel" class="form-stack hidden">
@@ -1752,7 +1787,7 @@
               </div>
 
               <div class="drawer-intro" style="margin:16px 0 0;">
-                配置保存在 CPA 的 <code>config.yaml</code> 中永久生效，支持在 SQLite 与 MySQL 之间免重启热切换（旧数据安全保留在原库，不会覆盖；MySQL 临时中断时自动降级内存运行，绝不阻塞代理转发）。
+                配置保存在 CPA 的 <code>config.yaml</code> 中永久生效，支持在 SQLite / PostgreSQL / MySQL 之间免重启热切换（旧数据安全保留在原库，不会覆盖；外部数据库临时中断时自动降级内存运行，绝不阻塞代理转发）。
               </div>
             </div>
           </div>
@@ -1994,7 +2029,7 @@
         access: ['系统设置', '接入识别'],
         settings: ['系统设置', '基础设置'],
       };
-      const DRIVER_LABELS = { sqlite: '本地 SQLite', mysql: 'MySQL 集群', memory: '纯内存' };
+      const DRIVER_LABELS = { sqlite: '本地 SQLite', postgres: 'PostgreSQL 集群', mysql: 'MySQL 集群', memory: '纯内存' };
       const POLICY_PAGES = new Set(['global', 'keys', 'upstreams', 'behavior']);
 
       let mgmtKey = sessionStorage.getItem(STORAGE_KEY) || '';
@@ -2160,6 +2195,7 @@
           alerting: { enabled: false, webhook_url: '', min_level: 'degrade', cooldown_seconds: 300 },
           storage: {
             driver: 'sqlite', node_id: '', sqlite_path: './logs/client-guard.db', retention_days: 30, sync_interval_seconds: 3,
+            postgres: { dsn: '', host: '', port: 5432, user: '', password: '', password_env: '', database: '', schema: '', ssl_mode: 'disable', table_prefix: 'cg_', max_open_conns: 10, max_idle_conns: 4, conn_max_life_seconds: 300, params: '' },
             mysql: { dsn: '', host: '', port: 3306, user: '', password: '', password_env: '', database: '', table_prefix: 'cg_', max_open_conns: 10, max_idle_conns: 4, conn_max_life_seconds: 300, params: '' },
           },
         };
@@ -2184,6 +2220,7 @@
         c.behavior_guard.thresholds = Object.assign({}, d.behavior_guard.thresholds, c.behavior_guard.thresholds || {});
         c.alerting = Object.assign({}, d.alerting, c.alerting || {});
         c.storage = Object.assign({}, d.storage, c.storage || {});
+        c.storage.postgres = Object.assign({}, d.storage.postgres, c.storage.postgres || {});
         c.storage.mysql = Object.assign({}, d.storage.mysql, c.storage.mysql || {});
         return c;
       }
@@ -3004,7 +3041,7 @@
       /* --- Page 7: Logs --- */
       function renderLogs() {
         const badge = $('logStorageBadge');
-        badge.className = 'badge ' + (lastEventsDriver === 'mysql' ? 'b-primary' : (lastEventsDriver === 'sqlite' ? 'b-ok' : 'b-muted'));
+        badge.className = 'badge ' + ((lastEventsDriver === 'postgres' || lastEventsDriver === 'mysql') ? 'b-primary' : (lastEventsDriver === 'sqlite' ? 'b-ok' : 'b-muted'));
         badge.textContent = DRIVER_LABELS[lastEventsDriver] || lastEventsDriver;
 
         const nodeSel = $('logFilterNode');
@@ -3123,6 +3160,7 @@
       function renderStoragePage() {
         const st = (currentStatus && currentStatus.storage) || {};
         const sc = currentConfig.storage;
+        const p = sc.postgres || {};
         const m = sc.mysql || {};
 
         const activeDrv = st.active_driver || 'memory';
@@ -3151,14 +3189,27 @@
         const drv = sc.driver || 'sqlite';
         document.querySelectorAll('#stDriverGrid .mode-opt').forEach((btn) => {
           const d = btn.dataset.sdriver;
-          btn.className = 'mode-opt' + (d === drv ? (d === 'sqlite' ? ' selected-enforce' : (d === 'mysql' ? ' selected-audit' : ' selected-bypass')) : '');
+          btn.className = 'mode-opt' + (d === drv ? (d === 'sqlite' ? ' selected-enforce' : ((d === 'postgres' || d === 'mysql') ? ' selected-audit' : ' selected-bypass')) : '');
         });
         $('stSQLitePanel').classList.toggle('hidden', drv !== 'sqlite');
+        $('stPgPanel').classList.toggle('hidden', drv !== 'postgres');
         $('stMySQLPanel').classList.toggle('hidden', drv !== 'mysql');
 
         $('stNodeID').value = sc.node_id || '';
         $('stRetentionDays').value = sc.retention_days != null ? sc.retention_days : 30;
         $('stSQLitePath').value = sc.sqlite_path || './logs/client-guard.db';
+        $('stPgHost').value = p.host || '';
+        $('stPgPort').value = p.port || 5432;
+        $('stPgDB').value = p.database || '';
+        $('stPgUser').value = p.user || '';
+        $('stPgPass').value = p.password || '';
+        $('stPgPassEnv').value = p.password_env || '';
+        $('stPgSSLMode').value = p.ssl_mode || 'disable';
+        $('stPgPrefix').value = p.table_prefix || 'cg_';
+        $('stPgSchema').value = p.schema || '';
+        $('stPgSyncSec').value = sc.sync_interval_seconds || 3;
+        $('stPgParams').value = p.params || '';
+        $('stPgDSN').value = p.dsn || '';
         $('stMyHost').value = m.host || '';
         $('stMyPort').value = m.port || 3306;
         $('stMyDB').value = m.database || '';
@@ -3685,6 +3736,18 @@
         if (t.id === 'stNodeID') { sc.node_id = t.value.trim(); setDirty(true); return; }
         if (t.id === 'stRetentionDays') { sc.retention_days = Math.max(0, parseInt(t.value, 10) || 0); setDirty(true); return; }
         if (t.id === 'stSQLitePath') { sc.sqlite_path = t.value.trim(); setDirty(true); return; }
+        if (t.id === 'stPgHost') { sc.postgres.host = t.value.trim(); setDirty(true); return; }
+        if (t.id === 'stPgPort') { sc.postgres.port = parseInt(t.value, 10) || 5432; setDirty(true); return; }
+        if (t.id === 'stPgDB') { sc.postgres.database = t.value.trim(); setDirty(true); return; }
+        if (t.id === 'stPgUser') { sc.postgres.user = t.value.trim(); setDirty(true); return; }
+        if (t.id === 'stPgPass') { sc.postgres.password = t.value; setDirty(true); return; }
+        if (t.id === 'stPgPassEnv') { sc.postgres.password_env = t.value.trim(); setDirty(true); return; }
+        if (t.id === 'stPgSSLMode') { sc.postgres.ssl_mode = t.value; setDirty(true); return; }
+        if (t.id === 'stPgPrefix') { sc.postgres.table_prefix = t.value.trim() || 'cg_'; setDirty(true); return; }
+        if (t.id === 'stPgSchema') { sc.postgres.schema = t.value.trim(); setDirty(true); return; }
+        if (t.id === 'stPgSyncSec') { sc.sync_interval_seconds = Math.max(1, parseInt(t.value, 10) || 3); setDirty(true); return; }
+        if (t.id === 'stPgParams') { sc.postgres.params = t.value.trim(); setDirty(true); return; }
+        if (t.id === 'stPgDSN') { sc.postgres.dsn = t.value.trim(); setDirty(true); return; }
         if (t.id === 'stMyHost') { sc.mysql.host = t.value.trim(); setDirty(true); return; }
         if (t.id === 'stMyPort') { sc.mysql.port = parseInt(t.value, 10) || 3306; setDirty(true); return; }
         if (t.id === 'stMyDB') { sc.mysql.database = t.value.trim(); setDirty(true); return; }

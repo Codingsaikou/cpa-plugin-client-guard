@@ -13,11 +13,12 @@ import (
 
 const (
 	pluginDisplayName = "client-guard"
-	pluginVersion     = "2.2.0"
+	pluginVersion     = "2.3.0"
 
-	StorageDriverMemory = "memory"
-	StorageDriverSQLite = "sqlite"
-	StorageDriverMySQL  = "mysql"
+	StorageDriverMemory   = "memory"
+	StorageDriverSQLite   = "sqlite"
+	StorageDriverPostgres = "postgres"
+	StorageDriverMySQL    = "mysql"
 
 	GlobalModeAudit   = "audit"
 	GlobalModeEnforce = "enforce"
@@ -78,14 +79,33 @@ type PluginConfig struct {
 }
 
 // StorageConfig configures audit event, ban, and node-stats persistence.
-// Supports zero-config single-node SQLite, multi-CPA shared MySQL, or memory-only mode.
+// Supports zero-config single-node SQLite, multi-CPA shared PostgreSQL or MySQL, or memory-only mode.
 type StorageConfig struct {
-	Driver          string           `yaml:"driver" json:"driver"`
-	NodeID          string           `yaml:"node_id,omitempty" json:"node_id,omitempty"`
-	SQLitePath      string           `yaml:"sqlite_path,omitempty" json:"sqlite_path,omitempty"`
-	MySQL           MySQLStoreConfig `yaml:"mysql,omitempty" json:"mysql,omitempty"`
-	RetentionDays   int              `yaml:"retention_days" json:"retention_days"`
-	SyncIntervalSec int              `yaml:"sync_interval_seconds" json:"sync_interval_seconds"`
+	Driver          string              `yaml:"driver" json:"driver"`
+	NodeID          string              `yaml:"node_id,omitempty" json:"node_id,omitempty"`
+	SQLitePath      string              `yaml:"sqlite_path,omitempty" json:"sqlite_path,omitempty"`
+	Postgres        PostgresStoreConfig `yaml:"postgres,omitempty" json:"postgres,omitempty"`
+	MySQL           MySQLStoreConfig    `yaml:"mysql,omitempty" json:"mysql,omitempty"`
+	RetentionDays   int                 `yaml:"retention_days" json:"retention_days"`
+	SyncIntervalSec int                 `yaml:"sync_interval_seconds" json:"sync_interval_seconds"`
+}
+
+// PostgresStoreConfig defines PostgreSQL connection settings for multi-CPA clusters.
+type PostgresStoreConfig struct {
+	DSN             string `yaml:"dsn,omitempty" json:"dsn,omitempty"`
+	Host            string `yaml:"host,omitempty" json:"host,omitempty"`
+	Port            int    `yaml:"port,omitempty" json:"port,omitempty"`
+	User            string `yaml:"user,omitempty" json:"user,omitempty"`
+	Password        string `yaml:"password,omitempty" json:"password,omitempty"`
+	PasswordEnv     string `yaml:"password_env,omitempty" json:"password_env,omitempty"`
+	Database        string `yaml:"database,omitempty" json:"database,omitempty"`
+	Schema          string `yaml:"schema,omitempty" json:"schema,omitempty"`
+	SSLMode         string `yaml:"ssl_mode,omitempty" json:"ssl_mode,omitempty"`
+	TablePrefix     string `yaml:"table_prefix,omitempty" json:"table_prefix,omitempty"`
+	MaxOpenConns    int    `yaml:"max_open_conns,omitempty" json:"max_open_conns,omitempty"`
+	MaxIdleConns    int    `yaml:"max_idle_conns,omitempty" json:"max_idle_conns,omitempty"`
+	ConnMaxLifeSecs int    `yaml:"conn_max_life_seconds,omitempty" json:"conn_max_life_seconds,omitempty"`
+	Params          string `yaml:"params,omitempty" json:"params,omitempty"`
 }
 
 // MySQLStoreConfig defines MySQL connection settings for multi-CPA clusters.
@@ -410,6 +430,14 @@ func defaultStorageConfig() StorageConfig {
 		SQLitePath:      "./logs/client-guard.db",
 		RetentionDays:   30,
 		SyncIntervalSec: 3,
+		Postgres: PostgresStoreConfig{
+			Port:            5432,
+			SSLMode:         "disable",
+			TablePrefix:     "cg_",
+			MaxOpenConns:    10,
+			MaxIdleConns:    4,
+			ConnMaxLifeSecs: 300,
+		},
 		MySQL: MySQLStoreConfig{
 			Port:            3306,
 			TablePrefix:     "cg_",
@@ -856,15 +884,21 @@ func normalizeAndValidateAlertingConfig(ac *AlertingConfig) error {
 	return nil
 }
 
-var tablePrefixRegex = regexp.MustCompile(`^[a-zA-Z0-9_]{0,24}$`)
+var (
+	tablePrefixRegex = regexp.MustCompile(`^[a-zA-Z0-9_]{0,24}$`)
+	pgSchemaRegex    = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_]{0,62}$`)
+)
 
 func normalizeAndValidateStorageConfig(sc *StorageConfig) error {
 	defaults := defaultStorageConfig()
 	sc.Driver = normalizeEnum(sc.Driver, defaults.Driver)
+	if sc.Driver == "postgresql" || sc.Driver == "pgsql" || sc.Driver == "pg" {
+		sc.Driver = StorageDriverPostgres
+	}
 	switch sc.Driver {
-	case StorageDriverMemory, StorageDriverSQLite, StorageDriverMySQL:
+	case StorageDriverMemory, StorageDriverSQLite, StorageDriverPostgres, StorageDriverMySQL:
 	default:
-		return fmt.Errorf("invalid storage.driver %q (expected sqlite, mysql, or memory)", sc.Driver)
+		return fmt.Errorf("invalid storage.driver %q (expected sqlite, postgres, mysql, or memory)", sc.Driver)
 	}
 	sc.NodeID = strings.TrimSpace(sc.NodeID)
 	sc.SQLitePath = strings.TrimSpace(sc.SQLitePath)
@@ -879,6 +913,51 @@ func normalizeAndValidateStorageConfig(sc *StorageConfig) error {
 	}
 	if sc.SyncIntervalSec > 300 {
 		sc.SyncIntervalSec = 300
+	}
+
+	p := &sc.Postgres
+	p.DSN = strings.TrimSpace(p.DSN)
+	p.Host = strings.TrimSpace(p.Host)
+	p.User = strings.TrimSpace(p.User)
+	p.PasswordEnv = strings.TrimSpace(p.PasswordEnv)
+	p.Database = strings.TrimSpace(p.Database)
+	p.Schema = strings.TrimSpace(p.Schema)
+	p.SSLMode = strings.ToLower(strings.TrimSpace(p.SSLMode))
+	p.Params = strings.TrimSpace(p.Params)
+	p.TablePrefix = strings.TrimSpace(p.TablePrefix)
+	if p.TablePrefix == "" {
+		p.TablePrefix = defaults.Postgres.TablePrefix
+	}
+	if !tablePrefixRegex.MatchString(p.TablePrefix) {
+		return fmt.Errorf("invalid storage.postgres.table_prefix %q (only alphanumeric and underscore allowed, max 24 chars)", p.TablePrefix)
+	}
+	if p.Schema != "" && !pgSchemaRegex.MatchString(p.Schema) {
+		return fmt.Errorf("invalid storage.postgres.schema %q (only valid SQL identifier allowed)", p.Schema)
+	}
+	if p.SSLMode == "" {
+		p.SSLMode = defaults.Postgres.SSLMode
+	}
+	switch p.SSLMode {
+	case "disable", "allow", "prefer", "require", "verify-ca", "verify-full":
+	default:
+		return fmt.Errorf("invalid storage.postgres.ssl_mode %q", p.SSLMode)
+	}
+	if p.Port <= 0 {
+		p.Port = defaults.Postgres.Port
+	}
+	if p.MaxOpenConns <= 0 {
+		p.MaxOpenConns = defaults.Postgres.MaxOpenConns
+	}
+	if p.MaxIdleConns <= 0 {
+		p.MaxIdleConns = defaults.Postgres.MaxIdleConns
+	}
+	if p.ConnMaxLifeSecs <= 0 {
+		p.ConnMaxLifeSecs = defaults.Postgres.ConnMaxLifeSecs
+	}
+	if sc.Driver == StorageDriverPostgres && p.DSN == "" {
+		if p.Host == "" || p.User == "" || p.Database == "" {
+			return fmt.Errorf("storage.postgres requires either dsn or host, user, and database")
+		}
 	}
 
 	m := &sc.MySQL
