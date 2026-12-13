@@ -21,6 +21,7 @@ const (
 // It never stores raw API keys or user message bodies.
 type AuditEvent struct {
 	ID              int64      `json:"id"`
+	NodeID          string     `json:"node_id,omitempty"`
 	Timestamp       time.Time  `json:"timestamp"`
 	RequestID       string     `json:"request_id,omitempty"`
 	TraceID         string     `json:"trace_id,omitempty"`
@@ -56,27 +57,28 @@ type AuditEvent struct {
 
 // RuntimeStatus summarizes live counters and active configuration metadata.
 type RuntimeStatus struct {
-	PluginID             string           `json:"plugin_id"`
-	PluginName           string           `json:"plugin_name"`
-	Version              string           `json:"version"`
-	GlobalMode           string           `json:"global_mode"`
-	BehaviorGuardEnabled bool             `json:"behavior_guard_enabled"`
-	BehaviorGuardMode    string           `json:"behavior_guard_mode"`
-	DetectionLevel       string           `json:"detection_level"`
-	ErrorDetailMode      string           `json:"error_detail_mode"`
-	RejectStatus         int              `json:"reject_status_code"`
-	AuditBufferSize      int              `json:"audit_buffer_size"`
-	KeyRuleCount         int              `json:"key_rule_count"`
-	KeyGroupCount        int              `json:"key_group_count"`
-	UpstreamCount        int              `json:"upstream_rule_count"`
-	ActiveRequests       int              `json:"active_requests"`
-	InFlightCalls        int              `json:"in_flight_calls"`
-	TrackedCallers       int              `json:"tracked_callers"`
-	HighRiskCallers      int              `json:"high_risk_callers"`
-	BannedCallers        int              `json:"banned_callers"`
-	Counters             RuntimeCounters  `json:"counters"`
-	ByClient             map[string]int64 `json:"by_client"`
-	ByProvider           map[string]int64 `json:"by_provider"`
+	PluginID             string                `json:"plugin_id"`
+	PluginName           string                `json:"plugin_name"`
+	Version              string                `json:"version"`
+	GlobalMode           string                `json:"global_mode"`
+	BehaviorGuardEnabled bool                  `json:"behavior_guard_enabled"`
+	BehaviorGuardMode    string                `json:"behavior_guard_mode"`
+	DetectionLevel       string                `json:"detection_level"`
+	ErrorDetailMode      string                `json:"error_detail_mode"`
+	RejectStatus         int                   `json:"reject_status_code"`
+	AuditBufferSize      int                   `json:"audit_buffer_size"`
+	KeyRuleCount         int                   `json:"key_rule_count"`
+	KeyGroupCount        int                   `json:"key_group_count"`
+	UpstreamCount        int                   `json:"upstream_rule_count"`
+	ActiveRequests       int                   `json:"active_requests"`
+	InFlightCalls        int                   `json:"in_flight_calls"`
+	TrackedCallers       int                   `json:"tracked_callers"`
+	HighRiskCallers      int                   `json:"high_risk_callers"`
+	BannedCallers        int                   `json:"banned_callers"`
+	Counters             RuntimeCounters       `json:"counters"`
+	ByClient             map[string]int64      `json:"by_client"`
+	ByProvider           map[string]int64      `json:"by_provider"`
+	Storage              StorageStatusSnapshot `json:"storage"`
 }
 
 // RuntimeCounters tracks aggregate policy decisions.
@@ -153,6 +155,11 @@ type engine struct {
 	counters   RuntimeCounters
 	byClient   map[string]int64
 	byProvider map[string]int64
+
+	storeEnabled atomic.Bool
+	storeMu      sync.RWMutex
+	store        *persistentStore
+	lastStoreErr string
 }
 
 func newGuardEngine(host *hostClient) *engine {
@@ -172,6 +179,7 @@ func newGuardEngine(host *hostClient) *engine {
 	}
 	clockFn := func() time.Time { return e.now() }
 	e.behavior = newBehaviorTracker(clockFn)
+	e.behavior.onBanChanged = e.persistBanChange
 	e.alerts = newAlertDispatcher(clockFn)
 	e.cfg.Store(compiled)
 	e.pluginID.Store(pluginDisplayName)
@@ -217,7 +225,6 @@ func (e *engine) applyCompiledConfig(compiled *compiledConfig) {
 
 	// Resize audit buffer while preserving the newest retained events.
 	e.statsMu.Lock()
-	defer e.statsMu.Unlock()
 	newCap := compiled.raw.AuditBufferSize
 	if newCap < minAuditBufferSize {
 		newCap = defaultAuditBufferSize
@@ -228,9 +235,163 @@ func (e *engine) applyCompiledConfig(compiled *compiledConfig) {
 		copy(trimmed, e.auditRing[len(e.auditRing)-newCap:])
 		e.auditRing = trimmed
 	}
+	e.statsMu.Unlock()
+
+	if e.storeEnabled.Load() {
+		e.reconfigureStorage(compiled.raw.Storage)
+	}
+}
+
+func (e *engine) activeStore() *persistentStore {
+	e.storeMu.RLock()
+	defer e.storeMu.RUnlock()
+	return e.store
+}
+
+func (e *engine) currentNodeID() string {
+	if s := e.activeStore(); s != nil && s.nodeID != "" {
+		return s.nodeID
+	}
+	if cfg := e.currentConfig(); cfg != nil {
+		return resolveNodeID(cfg.raw.Storage.NodeID)
+	}
+	return resolveNodeID("")
+}
+
+func (e *engine) persistBanChange(rec CallerBanRecord) {
+	if s := e.activeStore(); s != nil {
+		rec.UpdatedByNode = s.nodeID
+		_ = s.UpsertCallerBan(rec)
+	}
+}
+
+func (e *engine) applyRemoteBans(records []CallerBanRecord) {
+	if e.behavior != nil {
+		e.behavior.ApplyRemoteBans(records)
+	}
+}
+
+func (e *engine) snapshotNodeStats() PersistedNodeStats {
+	e.statsMu.RLock()
+	defer e.statsMu.RUnlock()
+	byC := make(map[string]int64, len(e.byClient))
+	for k, v := range e.byClient {
+		byC[k] = v
+	}
+	byP := make(map[string]int64, len(e.byProvider))
+	for k, v := range e.byProvider {
+		byP[k] = v
+	}
+	return PersistedNodeStats{
+		NodeID:     e.currentNodeID(),
+		Counters:   e.counters,
+		ByClient:   byC,
+		ByProvider: byP,
+		UpdatedAt:  e.now().UTC(),
+	}
+}
+
+func (e *engine) reconfigureStorage(sc StorageConfig) {
+	fp := storageConfigFingerprint(sc)
+
+	e.storeMu.Lock()
+	if e.store != nil && e.store.cfgKey == fp {
+		e.storeMu.Unlock()
+		return
+	}
+	if sc.Driver == StorageDriverMemory && e.store == nil {
+		e.lastStoreErr = ""
+		e.storeMu.Unlock()
+		return
+	}
+	oldStore := e.store
+	e.store = nil
+	e.storeMu.Unlock()
+
+	if oldStore != nil {
+		oldStore.Close()
+	}
+
+	if sc.Driver == StorageDriverMemory {
+		e.storeMu.Lock()
+		e.lastStoreErr = ""
+		e.storeMu.Unlock()
+		return
+	}
+
+	newStore, errOpen := openPersistentStore(sc, e.applyRemoteBans, e.snapshotNodeStats)
+	if errOpen != nil {
+		e.storeMu.Lock()
+		e.lastStoreErr = errOpen.Error()
+		e.storeMu.Unlock()
+		return
+	}
+
+	// Restore active bans and node counters from the newly connected store.
+	if bans, errBans := newStore.LoadActiveBans(e.now()); errBans == nil && len(bans) > 0 {
+		e.applyRemoteBans(bans)
+	}
+	if prevStats, errSt := newStore.LoadNodeStats(); errSt == nil && prevStats != nil {
+		e.statsMu.Lock()
+		if e.counters.Total == 0 {
+			e.counters = prevStats.Counters
+			for k, v := range prevStats.ByClient {
+				e.byClient[k] = v
+			}
+			for k, v := range prevStats.ByProvider {
+				e.byProvider[k] = v
+			}
+		}
+		e.statsMu.Unlock()
+	}
+
+	e.storeMu.Lock()
+	e.store = newStore
+	e.lastStoreErr = ""
+	e.storeMu.Unlock()
+}
+
+func (e *engine) closeStorage() {
+	e.storeMu.Lock()
+	s := e.store
+	e.store = nil
+	e.storeMu.Unlock()
+	if s != nil {
+		s.Close()
+	}
+}
+
+func (e *engine) storageStatus() StorageStatusSnapshot {
+	cfg := e.currentConfig()
+	configured := StorageDriverMemory
+	nodeID := resolveNodeID("")
+	retDays := 30
+	if cfg != nil {
+		configured = cfg.raw.Storage.Driver
+		nodeID = resolveNodeID(cfg.raw.Storage.NodeID)
+		retDays = cfg.raw.Storage.RetentionDays
+	}
+	e.storeMu.RLock()
+	s := e.store
+	lastErr := e.lastStoreErr
+	e.storeMu.RUnlock()
+
+	if s != nil {
+		return s.StatusSnapshot(configured)
+	}
+	return StorageStatusSnapshot{
+		ConfiguredDriver: configured,
+		ActiveDriver:     StorageDriverMemory,
+		Connected:        configured == StorageDriverMemory,
+		Degraded:         configured != StorageDriverMemory && lastErr != "",
+		NodeID:           nodeID,
+		RetentionDays:    retDays,
+		LastError:        lastErr,
+	}
 }
 
 func (e *engine) Shutdown() {
+	e.closeStorage()
 	if e.alerts != nil {
 		e.alerts.Shutdown()
 	}
@@ -419,6 +580,9 @@ func (e *engine) recordDecision(evt AuditEvent, storeEvent bool) {
 	}
 	e.nextEvtID++
 	evt.ID = e.nextEvtID
+	if evt.NodeID == "" {
+		evt.NodeID = e.currentNodeID()
+	}
 	if evt.Timestamp.IsZero() {
 		evt.Timestamp = e.now().UTC()
 	}
@@ -431,6 +595,9 @@ func (e *engine) recordDecision(evt AuditEvent, storeEvent bool) {
 		e.auditRing[len(e.auditRing)-1] = evt
 	} else {
 		e.auditRing = append(e.auditRing, evt)
+	}
+	if s := e.activeStore(); s != nil {
+		s.EnqueueEvent(evt)
 	}
 }
 
@@ -460,6 +627,7 @@ func (e *engine) getStatus() RuntimeStatus {
 		Counters:       counters,
 		ByClient:       byClient,
 		ByProvider:     byProvider,
+		Storage:        e.storageStatus(),
 	}
 	if e.behavior != nil {
 		status.InFlightCalls, status.TrackedCallers, status.HighRiskCallers, status.BannedCallers = e.behavior.SummaryCounts(cfg)
@@ -483,24 +651,43 @@ type auditQueryFilter struct {
 	Action         string
 	Client         string
 	Provider       string
+	NodeID         string
 	KeyFingerprint string
+	SinceMS        int64
+	UntilMS        int64
+	Offset         int
 	Limit          int
 }
 
 func (e *engine) queryAuditEvents(filter auditQueryFilter) []AuditEvent {
+	return e.queryAuditEventsResult(filter).Events
+}
+
+func (e *engine) queryAuditEventsResult(filter auditQueryFilter) AuditQueryResult {
+	if s := e.activeStore(); s != nil {
+		if res, errQ := s.QueryEvents(filter); errQ == nil {
+			return res
+		}
+	}
+
 	limit := filter.Limit
-	if limit <= 0 || limit > 500 {
+	if limit <= 0 || limit > storeMaxExportRecords {
 		limit = 200
+	}
+	offset := filter.Offset
+	if offset < 0 {
+		offset = 0
 	}
 	actionFilter := strings.ToLower(strings.TrimSpace(filter.Action))
 	clientFilter := strings.ToLower(strings.TrimSpace(filter.Client))
 	providerFilter := strings.ToLower(strings.TrimSpace(filter.Provider))
+	nodeFilter := strings.TrimSpace(filter.NodeID)
 	fpFilter := strings.ToLower(strings.TrimSpace(filter.KeyFingerprint))
 
 	e.statsMu.RLock()
 	defer e.statsMu.RUnlock()
 
-	out := make([]AuditEvent, 0, min(limit, len(e.auditRing)))
+	matched := make([]AuditEvent, 0, len(e.auditRing))
 	// Iterate newest first.
 	for i := len(e.auditRing) - 1; i >= 0; i-- {
 		evt := e.auditRing[i]
@@ -513,26 +700,58 @@ func (e *engine) queryAuditEvents(filter auditQueryFilter) []AuditEvent {
 		if providerFilter != "" && strings.ToLower(evt.TargetProvider) != providerFilter {
 			continue
 		}
-		if fpFilter != "" && !strings.Contains(strings.ToLower(evt.KeyFingerprint), fpFilter) &&
-			!strings.Contains(strings.ToLower(evt.KeyLabel), fpFilter) &&
-			!strings.Contains(strings.ToLower(evt.KeyMask), fpFilter) {
+		if nodeFilter != "" && evt.NodeID != nodeFilter {
 			continue
 		}
-		out = append(out, evt)
-		if len(out) >= limit {
-			break
+		if filter.SinceMS > 0 && evt.Timestamp.UTC().UnixMilli() < filter.SinceMS {
+			continue
 		}
+		if filter.UntilMS > 0 && evt.Timestamp.UTC().UnixMilli() > filter.UntilMS {
+			continue
+		}
+		if fpFilter != "" && !strings.Contains(strings.ToLower(evt.KeyFingerprint), fpFilter) &&
+			!strings.Contains(strings.ToLower(evt.KeyLabel), fpFilter) &&
+			!strings.Contains(strings.ToLower(evt.KeyMask), fpFilter) &&
+			!strings.Contains(strings.ToLower(evt.CallerID), fpFilter) &&
+			!strings.Contains(strings.ToLower(evt.Reason), fpFilter) {
+			continue
+		}
+		matched = append(matched, evt)
 	}
-	return out
+
+	total := int64(len(matched))
+	if offset >= len(matched) {
+		matched = []AuditEvent{}
+	} else {
+		end := offset + limit
+		if end > len(matched) {
+			end = len(matched)
+		}
+		matched = matched[offset:end]
+	}
+
+	return AuditQueryResult{
+		Events:        matched,
+		Count:         len(matched),
+		Total:         total,
+		Offset:        offset,
+		Limit:         limit,
+		StorageDriver: StorageDriverMemory,
+		Nodes:         []string{e.currentNodeID()},
+	}
 }
 
 func (e *engine) clearAuditAndStats() {
 	e.statsMu.Lock()
-	defer e.statsMu.Unlock()
 	e.auditRing = e.auditRing[:0]
 	e.counters = RuntimeCounters{}
 	e.byClient = make(map[string]int64)
 	e.byProvider = make(map[string]int64)
+	e.statsMu.Unlock()
+
+	if s := e.activeStore(); s != nil {
+		_ = s.ClearEvents()
+	}
 }
 
 func maskAPIKey(key string) string {

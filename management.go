@@ -131,12 +131,16 @@ func (e *engine) handleManagementRegister(raw []byte) ([]byte, error) {
 			{Method: http.MethodGet, Path: prefix + "/status"},
 			{Method: http.MethodGet, Path: prefix + "/config"},
 			{Method: http.MethodGet, Path: prefix + "/events"},
+			{Method: http.MethodGet, Path: prefix + "/events/export"},
 			{Method: http.MethodPost, Path: prefix + "/events/clear"},
 			{Method: http.MethodGet, Path: prefix + "/credentials"},
 			{Method: http.MethodPost, Path: prefix + "/simulate"},
 			{Method: http.MethodGet, Path: prefix + "/risk/callers"},
 			{Method: http.MethodPost, Path: prefix + "/risk/action"},
 			{Method: http.MethodPost, Path: prefix + "/alert/test"},
+			{Method: http.MethodGet, Path: prefix + "/storage/status"},
+			{Method: http.MethodPost, Path: prefix + "/storage/test"},
+			{Method: http.MethodPost, Path: prefix + "/storage/sync-bans"},
 		},
 	}
 	return okEnvelope(reg)
@@ -183,6 +187,8 @@ func (e *engine) handleManagementRequest(raw []byte) ([]byte, error) {
 		return okEnvelope(jsonMgmtResponse(http.StatusOK, cfg.raw))
 	case method == http.MethodGet && path == mgmtPrefix+"/events":
 		return okEnvelope(e.handleGetEvents(req.Query))
+	case method == http.MethodGet && path == mgmtPrefix+"/events/export":
+		return okEnvelope(e.handleExportEvents(req.Query))
 	case method == http.MethodPost && path == mgmtPrefix+"/events/clear":
 		e.clearAuditAndStats()
 		return okEnvelope(jsonMgmtResponse(http.StatusOK, map[string]any{"cleared": true}))
@@ -196,6 +202,12 @@ func (e *engine) handleManagementRequest(raw []byte) ([]byte, error) {
 		return okEnvelope(e.handleRiskAction(req.Body))
 	case method == http.MethodPost && path == mgmtPrefix+"/alert/test":
 		return okEnvelope(e.handleAlertTest(req.Body))
+	case method == http.MethodGet && path == mgmtPrefix+"/storage/status":
+		return okEnvelope(jsonMgmtResponse(http.StatusOK, e.storageStatus()))
+	case method == http.MethodPost && path == mgmtPrefix+"/storage/test":
+		return okEnvelope(e.handleStorageTest(req.Body))
+	case method == http.MethodPost && path == mgmtPrefix+"/storage/sync-bans":
+		return okEnvelope(e.handleStorageSyncBans())
 	default:
 		return okEnvelope(jsonMgmtResponse(http.StatusNotFound, map[string]any{
 			"error": "route not found",
@@ -204,23 +216,132 @@ func (e *engine) handleManagementRequest(raw []byte) ([]byte, error) {
 	}
 }
 
-func (e *engine) handleGetEvents(query url.Values) rpcManagementResp {
-	limit := 200
+func parseAuditQueryFilter(query url.Values, defaultLimit int) auditQueryFilter {
+	limit := defaultLimit
 	if rawLimit := strings.TrimSpace(query.Get("limit")); rawLimit != "" {
 		if parsed, errParse := strconv.Atoi(rawLimit); errParse == nil && parsed > 0 {
 			limit = parsed
 		}
 	}
-	events := e.queryAuditEvents(auditQueryFilter{
+	offset := 0
+	if rawOff := strings.TrimSpace(query.Get("offset")); rawOff != "" {
+		if parsed, errParse := strconv.Atoi(rawOff); errParse == nil && parsed >= 0 {
+			offset = parsed
+		}
+	}
+	var sinceMS, untilMS int64
+	if rawSince := strings.TrimSpace(query.Get("since")); rawSince != "" {
+		if v, err := strconv.ParseInt(rawSince, 10, 64); err == nil && v > 0 {
+			sinceMS = v
+		}
+	}
+	if rawUntil := strings.TrimSpace(query.Get("until")); rawUntil != "" {
+		if v, err := strconv.ParseInt(rawUntil, 10, 64); err == nil && v > 0 {
+			untilMS = v
+		}
+	}
+	return auditQueryFilter{
 		Action:         query.Get("action"),
 		Client:         query.Get("client"),
 		Provider:       query.Get("provider"),
+		NodeID:         query.Get("node_id"),
 		KeyFingerprint: query.Get("key_fp"),
+		SinceMS:        sinceMS,
+		UntilMS:        untilMS,
+		Offset:         offset,
 		Limit:          limit,
-	})
+	}
+}
+
+func (e *engine) handleGetEvents(query url.Values) rpcManagementResp {
+	res := e.queryAuditEventsResult(parseAuditQueryFilter(query, 100))
+	return jsonMgmtResponse(http.StatusOK, res)
+}
+
+func (e *engine) handleExportEvents(query url.Values) rpcManagementResp {
+	format := strings.ToLower(strings.TrimSpace(query.Get("format")))
+	if format != "jsonl" {
+		format = "csv"
+	}
+	filter := parseAuditQueryFilter(query, storeMaxExportRecords)
+	filter.Offset = 0
+	if filter.Limit > storeMaxExportRecords {
+		filter.Limit = storeMaxExportRecords
+	}
+	res := e.queryAuditEventsResult(filter)
+
+	var body []byte
+	var contentType, ext string
+	if format == "jsonl" {
+		body = formatEventsJSONL(res.Events)
+		contentType = "application/x-ndjson; charset=utf-8"
+		ext = "jsonl"
+	} else {
+		body = formatEventsCSV(res.Events)
+		contentType = "text/csv; charset=utf-8"
+		ext = "csv"
+	}
+	return rpcManagementResp{
+		StatusCode: http.StatusOK,
+		Headers: http.Header{
+			"Content-Type":        []string{contentType},
+			"Content-Disposition": []string{fmt.Sprintf(`attachment; filename="client-guard-audit.%s"`, ext)},
+			"Cache-Control":       []string{"no-store"},
+		},
+		Body: body,
+	}
+}
+
+func (e *engine) handleStorageTest(body []byte) rpcManagementResp {
+	var cfg StorageConfig
+	if len(body) > 0 {
+		if errUnmarshal := json.Unmarshal(body, &cfg); errUnmarshal != nil {
+			return jsonMgmtResponse(http.StatusBadRequest, map[string]any{
+				"ok":    false,
+				"error": "invalid storage config JSON: " + errUnmarshal.Error(),
+			})
+		}
+	} else if cur := e.currentConfig(); cur != nil {
+		cfg = cur.raw.Storage
+	}
+	result := testStorageConnection(cfg)
+	status := http.StatusOK
+	if !result.OK {
+		status = http.StatusBadRequest
+	}
+	return jsonMgmtResponse(status, result)
+}
+
+func (e *engine) handleStorageSyncBans() rpcManagementResp {
+	s := e.activeStore()
+	if s == nil {
+		return jsonMgmtResponse(http.StatusBadRequest, map[string]any{
+			"ok":    false,
+			"error": "persistent storage is not active",
+		})
+	}
+	pushed := 0
+	if e.behavior != nil {
+		for _, rec := range e.behavior.ExportActiveBans() {
+			rec.UpdatedByNode = s.nodeID
+			if errUp := s.UpsertCallerBan(rec); errUp != nil {
+				return jsonMgmtResponse(http.StatusBadGateway, map[string]any{
+					"ok":    false,
+					"error": errUp.Error(),
+				})
+			}
+			pushed++
+		}
+	}
+	pulled := 0
+	if bans, errLoad := s.LoadActiveBans(e.now()); errLoad == nil {
+		pulled = len(bans)
+		e.applyRemoteBans(bans)
+	}
 	return jsonMgmtResponse(http.StatusOK, map[string]any{
-		"events": events,
-		"count":  len(events),
+		"ok":     true,
+		"pushed": pushed,
+		"pulled": pulled,
 	})
 }
 

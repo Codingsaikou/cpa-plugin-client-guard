@@ -935,6 +935,64 @@
       margin-bottom: 6px;
       font-size: 12px;
     }
+    .info-strip {
+      padding: 11px 14px;
+      border-radius: 10px;
+      background: var(--primary-bg);
+      border: 1px solid var(--primary-border);
+      color: #1e3a8a;
+      font-size: 12.5px;
+      line-height: 1.6;
+      margin-bottom: 14px;
+    }
+    .drawer-intro {
+      padding: 10px 12px;
+      border-radius: 8px;
+      background: var(--surface-subtle);
+      border: 1px solid var(--border);
+      color: var(--text-2);
+      font-size: 12px;
+      line-height: 1.6;
+      margin-bottom: 16px;
+    }
+    .guide-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
+      gap: 12px;
+    }
+    .guide-item {
+      padding: 12px 14px;
+      border-radius: 10px;
+      background: var(--surface-subtle);
+      border: 1px solid #eef2f6;
+    }
+    .guide-item-title { font-size: 13px; font-weight: 700; color: var(--text); margin-bottom: 4px; }
+    .guide-item-desc { font-size: 12px; color: var(--text-2); line-height: 1.55; margin: 0; }
+    details.adv-details {
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      background: var(--surface-subtle);
+      padding: 10px 12px;
+    }
+    details.adv-details > summary {
+      cursor: pointer;
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--text-2);
+      user-select: none;
+    }
+    details.adv-details[open] > summary { margin-bottom: 12px; color: var(--text); }
+    .pager-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 10px 16px;
+      border-top: 1px solid var(--border);
+      background: var(--surface-subtle);
+      font-size: 12px;
+      color: var(--text-2);
+    }
 
     @media (max-width: 1024px) {
       .grid-4 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
@@ -1032,6 +1090,10 @@
 
         <div class="nav-group">
           <div class="nav-group-label">系统设置</div>
+          <button class="nav-item" data-page="storage" title="数据存储">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M21 12c0 1.66-4 3-9 3s-9-1.34-9-3"/><path d="M3 5v14c0 1.66 4 3 9 3s9-1.34 9-3V5"/></svg>
+            <span>数据存储</span>
+          </button>
           <button class="nav-item" data-page="alerts" title="通知告警">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/></svg>
             <span>通知告警</span>
@@ -1378,6 +1440,10 @@
             <span class="cascade-node"><span class="cascade-num">3</span>全局上游默认</span>
           </div>
 
+          <div class="info-strip">
+            <strong>最后一道保险丝：</strong>不管前面哪把密钥进来，发往 OAuth 订阅渠道前必须匹配对应客户端（防止漏配密钥绑定，或支持一把全能密钥同时使用多种客户端而不串号）。
+          </div>
+
           <div class="card">
             <div class="card-head">
               <h2 class="card-title">上游渠道保护规则</h2>
@@ -1402,6 +1468,24 @@
               </div>
             </div>
           </div>
+
+          <details class="adv-details">
+            <summary>术语速查：两道关口与 OAuth 保护说明</summary>
+            <div class="guide-grid">
+              <div class="guide-item">
+                <div class="guide-item-title">进门关 vs 出门关</div>
+                <p class="guide-item-desc">「密钥绑定」是进门关，管用户拿的密钥配不配他的工具；「上游保护」是出门关，在发往上游账号前一刻兜底保护珍贵的订阅号。</p>
+              </div>
+              <div class="guide-item">
+                <div class="guide-item-title">仅 OAuth vs 全部凭证</div>
+                <p class="guide-item-desc">如果你后台全是 OAuth 订阅号，两者效果一致；若混放了按量付费 API Key / 兼容中转 Key，选「仅 OAuth」可只保护易封号的订阅号。</p>
+              </div>
+              <div class="guide-item">
+                <div class="guide-item-title">免检上游 / 上游单独动作</div>
+                <p class="guide-item-desc">收在单密钥抽屉的「高级选项」里。「免检」给内部调试密钥发通行证；「单独动作」可让指定大客户密钥违例时切备用号而非直接拒绝。</p>
+              </div>
+            </div>
+          </details>
         </section>
 
         <!-- PAGE 6: 行为风控 -->
@@ -1421,12 +1505,49 @@
           </div>
 
           <div id="behModulesGrid" class="grid-3"></div>
+
+          <div class="card">
+            <div class="card-head"><h2 class="card-title">风控维度说明</h2></div>
+            <div class="card-body">
+              <div class="guide-grid">
+                <div class="guide-item">
+                  <div class="guide-item-title">并发限流</div>
+                  <p class="guide-item-desc">防止单人多线程脚本刷爆额度，同时限制单个 OAuth 订阅号的最大同时在途并发，超限直接返回 429 并附带等待秒数。</p>
+                </div>
+                <div class="guide-item">
+                  <div class="guide-item-title">多 IP 共享</div>
+                  <p class="guide-item-desc">专门抓多人拼车合用。只对「短时间内并发重叠」的多网段扣分；单人早晚在家和公司先后切换网络属于正常漫游，不会误杀。</p>
+                </div>
+                <div class="guide-item">
+                  <div class="guide-item-title">反代识别</div>
+                  <p class="guide-item-desc">专门抓二道贩子套壳转售。综合识别 24 小时设备数异常暴增、短时间客户端 UA 乱变、代理透传头（Via/Forwarded）以及云机房 IP 段。</p>
+                </div>
+                <div class="guide-item">
+                  <div class="guide-item-title">反蒸馏检测</div>
+                  <p class="guide-item-desc">纯被动打分，绝不篡改正常回答。结合 Token 账单识别低缓存命中、全单轮无上下文、无代码工具调用、机械固定节奏与短问长答刷语料行为。</p>
+                </div>
+                <div class="guide-item">
+                  <div class="guide-item-title">处置阈值</div>
+                  <p class="guide-item-desc">各维度累加为 0~100 风险分：达到「关注」仅记录告警；达到「降级」自动压低并发并避开 OAuth 号；达到「封禁」直接 403 并按时长自动封禁。</p>
+                </div>
+              </div>
+            </div>
+          </div>
         </section>
 
         <!-- PAGE 7: 拦截日志 -->
         <section id="page-logs" class="page hidden">
           <div class="card">
             <div class="filter-bar">
+              <select id="logFilterRange" style="min-width:100px;">
+                <option value="">全部时间</option>
+                <option value="1d">近 24 小时</option>
+                <option value="7d">近 7 天</option>
+                <option value="30d">近 30 天</option>
+              </select>
+              <select id="logFilterNode" style="min-width:110px;">
+                <option value="">全部节点</option>
+              </select>
               <select id="logFilterAction">
                 <option value="">全部动作</option>
                 <option value="reject">拒绝 (403)</option>
@@ -1442,12 +1563,15 @@
                 <option value="gemini-cli">Gemini CLI</option>
                 <option value="generic">通用/未知</option>
               </select>
-              <input id="logFilterProvider" type="text" placeholder="筛选渠道 (如 claude)" />
-              <input id="logFilterKey" type="text" placeholder="密钥指纹" />
+              <input id="logFilterProvider" type="text" placeholder="渠道 (claude)" style="width:120px; min-width:100px;" />
+              <input id="logFilterKey" type="text" placeholder="关键词 / 密钥 / 用户" style="width:165px;" />
               <button id="logQueryBtn" type="button" class="btn btn-primary btn-sm">查询</button>
               <div style="margin-left:auto;" class="toolbar">
+                <span id="logStorageBadge" class="badge b-muted">内存</span>
+                <button id="logExportCSV" type="button" class="btn btn-sm">导出 CSV</button>
+                <button id="logExportJSONL" type="button" class="btn btn-sm">导出 JSONL</button>
                 <label class="switch"><input id="logAutoRefresh" type="checkbox" /><span class="switch-track"></span><span>自动刷新</span></label>
-                <button id="logClearBtn" type="button" class="btn btn-danger-ghost btn-sm">清空日志</button>
+                <button id="logClearBtn" type="button" class="btn btn-danger-ghost btn-sm">清空</button>
               </div>
             </div>
             <div class="card-body flush">
@@ -1456,6 +1580,7 @@
                   <thead>
                     <tr>
                       <th>时间</th>
+                      <th>节点</th>
                       <th>阶段</th>
                       <th>动作</th>
                       <th>密钥 / 用户</th>
@@ -1466,6 +1591,13 @@
                   </thead>
                   <tbody id="logsTableBody"></tbody>
                 </table>
+              </div>
+              <div class="pager-bar">
+                <span id="logPagerInfo">共 0 条</span>
+                <div class="toolbar">
+                  <button id="logPrevBtn" type="button" class="btn btn-sm">上一页</button>
+                  <button id="logNextBtn" type="button" class="btn btn-sm">下一页</button>
+                </div>
               </div>
             </div>
           </div>
@@ -1528,7 +1660,105 @@
           </div>
         </section>
 
-        <!-- PAGE 9: 通知告警 (System Settings) -->
+        <!-- PAGE 9: 数据存储 (System Settings) -->
+        <section id="page-storage" class="page hidden">
+          <div id="stErrorBanner" class="global-banner banner-bypass hidden">
+            <div class="global-banner-left"><span id="stErrorText"></span></div>
+          </div>
+
+          <div class="grid-4">
+            <div class="kpi-card" style="cursor:default;">
+              <div class="kpi-label"><span>当前生效引擎</span><span id="stConnBadge" class="badge b-ok">正常</span></div>
+              <div id="stActiveDriver" class="kpi-val" style="font-size:22px;">SQLite</div>
+              <div id="stTargetSub" class="kpi-sub mono">-</div>
+            </div>
+            <div class="kpi-card" style="cursor:default;">
+              <div class="kpi-label"><span>当前节点标识</span><span class="badge b-muted">Node</span></div>
+              <div id="stNodeVal" class="kpi-val mono" style="font-size:20px;">-</div>
+              <div id="stClusterNodes" class="kpi-sub">单节点</div>
+            </div>
+            <div class="kpi-card" data-jump="logs">
+              <div class="kpi-label"><span>已持久化日志</span><span class="badge b-primary">可导出</span></div>
+              <div id="stEventsCount" class="kpi-val">0</div>
+              <div id="stRetentionSub" class="kpi-sub">自动保留 30 天</div>
+            </div>
+            <div class="kpi-card" data-jump="risk" data-filter-level="banned">
+              <div class="kpi-label"><span>共享生效封禁</span><span class="badge b-danger">同步</span></div>
+              <div id="stBansCount" class="kpi-val">0</div>
+              <div id="stSyncSub" class="kpi-sub">最近同步：-</div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <h2 class="card-title">存储引擎与连接配置</h2>
+              <div class="toolbar">
+                <button id="stSyncBansBtn" type="button" class="btn btn-sm">同步当前封禁到库</button>
+                <button id="stTestBtn" type="button" class="btn btn-primary btn-sm">测试连接</button>
+              </div>
+            </div>
+            <div class="card-body">
+              <div class="mode-grid" id="stDriverGrid" style="margin-bottom:18px;">
+                <button type="button" class="mode-opt" data-sdriver="sqlite">
+                  <div class="mode-opt-head"><span class="mode-opt-title">本地 SQLite</span><span class="badge b-ok">单机默认</span></div>
+                  <p class="mode-opt-desc">零配置单文件落盘，重启保留全部日志、计数与封禁名单</p>
+                </button>
+                <button type="button" class="mode-opt" data-sdriver="mysql">
+                  <div class="mode-opt-head"><span class="mode-opt-title">MySQL 数据库</span><span class="badge b-primary">多台 CPA 集群</span></div>
+                  <p class="mode-opt-desc">多台 CPA 共享全集群审计日志、按节点筛选与 3 秒封禁同步</p>
+                </button>
+                <button type="button" class="mode-opt" data-sdriver="memory">
+                  <div class="mode-opt-head"><span class="mode-opt-title">纯内存</span><span class="badge b-muted">不落盘</span></div>
+                  <p class="mode-opt-desc">仅内存保存最近日志，重启后清空（极简无磁盘环境使用）</p>
+                </button>
+              </div>
+
+              <div class="form-grid" style="margin-bottom:14px;">
+                <div class="field">
+                  <label>节点标识 (Node ID) <span class="tip" data-tip="多台 CPA 接入同一 MySQL 时用于区分来源，例如 cpa-1 / cpa-2；留空默认取主机名">?</span></label>
+                  <input id="stNodeID" type="text" class="mono" placeholder="留空自动使用服务器主机名" />
+                </div>
+                <div class="field">
+                  <label>日志保留天数 <span class="tip" data-tip="超期日志后台自动清理，填 0 表示永久保留">?</span></label>
+                  <input id="stRetentionDays" type="number" min="0" max="3650" />
+                </div>
+              </div>
+
+              <div id="stSQLitePanel" class="form-grid">
+                <div class="field full">
+                  <label>SQLite 文件路径</label>
+                  <input id="stSQLitePath" type="text" class="mono" placeholder="./logs/client-guard.db" />
+                </div>
+              </div>
+
+              <div id="stMySQLPanel" class="form-stack hidden">
+                <div class="form-grid">
+                  <div class="field"><label>MySQL 主机地址</label><input id="stMyHost" type="text" class="mono" placeholder="如 100.64.0.10 或 127.0.0.1" /></div>
+                  <div class="field"><label>端口</label><input id="stMyPort" type="number" min="1" max="65535" placeholder="3306" /></div>
+                  <div class="field"><label>数据库名</label><input id="stMyDB" type="text" class="mono" placeholder="如 client_guard（请先建好空库）" /></div>
+                  <div class="field"><label>用户名</label><input id="stMyUser" type="text" class="mono" placeholder="root" /></div>
+                  <div class="field"><label>密码</label><input id="stMyPass" type="password" placeholder="直接填写或留空改用环境变量" /></div>
+                  <div class="field"><label>密码环境变量名（可选） <span class="tip" data-tip="填环境变量名如 CG_MYSQL_PASSWORD，可避免密码明文写入 config.yaml">?</span></label><input id="stMyPassEnv" type="text" class="mono" placeholder="如 CG_MYSQL_PASSWORD" /></div>
+                  <div class="field"><label>表前缀</label><input id="stMyPrefix" type="text" class="mono" placeholder="cg_" /></div>
+                  <div class="field"><label>多节点封禁同步间隔（秒）</label><input id="stMySyncSec" type="number" min="1" max="300" /></div>
+                </div>
+                <details class="adv-details">
+                  <summary>高级连接选项（可选参数 / 自定义 DSN）</summary>
+                  <div class="form-grid">
+                    <div class="field"><label>附加连接参数</label><input id="stMyParams" type="text" class="mono" placeholder="如 tls=skip-verify" /></div>
+                    <div class="field"><label>自定义完整 DSN（留空按上方字段拼装）</label><input id="stMyDSN" type="password" class="mono" placeholder="user:pass@tcp(host:3306)/db?charset=utf8mb4" /></div>
+                  </div>
+                </details>
+              </div>
+
+              <div class="drawer-intro" style="margin:16px 0 0;">
+                配置保存在 CPA 的 <code>config.yaml</code> 中永久生效，支持在 SQLite 与 MySQL 之间免重启热切换（旧数据安全保留在原库，不会覆盖；MySQL 临时中断时自动降级内存运行，绝不阻塞代理转发）。
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- PAGE 10: 通知告警 (System Settings) -->
         <section id="page-alerts" class="page hidden">
           <div class="card">
             <div class="card-head">
@@ -1759,10 +1989,12 @@
         behavior: ['防护策略', '行为风控'],
         logs: ['审计工具', '拦截日志'],
         simulator: ['审计工具', '规则模拟'],
+        storage: ['系统设置', '数据存储'],
         alerts: ['系统设置', '通知告警'],
         access: ['系统设置', '接入识别'],
         settings: ['系统设置', '基础设置'],
       };
+      const DRIVER_LABELS = { sqlite: '本地 SQLite', mysql: 'MySQL 集群', memory: '纯内存' };
       const POLICY_PAGES = new Set(['global', 'keys', 'upstreams', 'behavior']);
 
       let mgmtKey = sessionStorage.getItem(STORAGE_KEY) || '';
@@ -1774,6 +2006,11 @@
       let cpaKeys = [];
       let credSummary = {};
       let lastEvents = [];
+      let lastEventsTotal = 0;
+      let lastEventsDriver = 'memory';
+      let lastEventsNodes = [];
+      let logPageOffset = 0;
+      const LOG_PAGE_SIZE = 50;
       let lastRiskCallers = [];
       let riskLevelFilter = '';
       let dirty = false;
@@ -1921,6 +2158,10 @@
             thresholds: { warn_score: 40, degrade_score: 65, block_score: 85, auto_ban_minutes: 30, score_decay_minutes: 60 },
           },
           alerting: { enabled: false, webhook_url: '', min_level: 'degrade', cooldown_seconds: 300 },
+          storage: {
+            driver: 'sqlite', node_id: '', sqlite_path: './logs/client-guard.db', retention_days: 30, sync_interval_seconds: 3,
+            mysql: { dsn: '', host: '', port: 3306, user: '', password: '', password_env: '', database: '', table_prefix: 'cg_', max_open_conns: 10, max_idle_conns: 4, conn_max_life_seconds: 300, params: '' },
+          },
         };
       }
 
@@ -1942,6 +2183,8 @@
         c.behavior_guard.anti_distill = Object.assign({}, d.behavior_guard.anti_distill, c.behavior_guard.anti_distill || {});
         c.behavior_guard.thresholds = Object.assign({}, d.behavior_guard.thresholds, c.behavior_guard.thresholds || {});
         c.alerting = Object.assign({}, d.alerting, c.alerting || {});
+        c.storage = Object.assign({}, d.storage, c.storage || {});
+        c.storage.mysql = Object.assign({}, d.storage.mysql, c.storage.mysql || {});
         return c;
       }
 
@@ -1989,16 +2232,55 @@
         renderAll();
       }
 
-      async function loadEvents() {
+      function buildLogQueryParams(forExport) {
         const q = new URLSearchParams();
         if ($('logFilterAction').value) q.set('action', $('logFilterAction').value);
         if ($('logFilterClient').value) q.set('client', $('logFilterClient').value);
+        if ($('logFilterNode').value) q.set('node_id', $('logFilterNode').value);
         if ($('logFilterProvider').value.trim()) q.set('provider', $('logFilterProvider').value.trim());
         if ($('logFilterKey').value.trim()) q.set('key_fp', $('logFilterKey').value.trim());
-        q.set('limit', '150');
-        const data = await apiFetch(mgmtBase + '/events?' + q.toString()).catch(() => ({ events: [] }));
+        const rng = $('logFilterRange').value;
+        if (rng) {
+          const days = rng === '1d' ? 1 : (rng === '7d' ? 7 : 30);
+          q.set('since', String(Date.now() - days * 86400 * 1000));
+        }
+        if (!forExport) {
+          q.set('limit', String(LOG_PAGE_SIZE));
+          q.set('offset', String(logPageOffset));
+        }
+        return q;
+      }
+
+      async function loadEvents() {
+        const q = buildLogQueryParams(false);
+        const data = await apiFetch(mgmtBase + '/events?' + q.toString()).catch(() => ({ events: [], total: 0 }));
         lastEvents = (data && data.events) || [];
+        lastEventsTotal = (data && typeof data.total === 'number') ? data.total : lastEvents.length;
+        lastEventsDriver = (data && data.storage_driver) || 'memory';
+        lastEventsNodes = (data && data.nodes) || [];
         renderLogs();
+      }
+
+      async function downloadLogsExport(format) {
+        const q = buildLogQueryParams(true);
+        q.set('format', format);
+        try {
+          const res = await fetch(mgmtBase + '/events/export?' + q.toString(), {
+            headers: { 'Authorization': 'Bearer ' + mgmtKey, 'X-Management-Key': mgmtKey },
+          });
+          if (!res.ok) throw new Error('HTTP ' + res.status);
+          const blob = await res.blob();
+          const a = document.createElement('a');
+          a.href = URL.createObjectURL(blob);
+          a.download = 'client-guard-audit.' + format;
+          document.body.appendChild(a);
+          a.click();
+          a.remove();
+          URL.revokeObjectURL(a.href);
+          toast('已导出 ' + format.toUpperCase() + ' 审计日志', 'ok');
+        } catch (err) {
+          toast('导出失败：' + err.message, 'err');
+        }
       }
 
       async function loadRiskCallers() {
@@ -2087,6 +2369,7 @@
         renderKeyBindings();
         renderUpstreams();
         renderBehaviorModules();
+        renderStoragePage();
         renderAlertsPage();
         renderAccessPage();
         renderSettingsPage();
@@ -2367,16 +2650,17 @@
           ? { api_key: '', label: '', allowed_clients: ['claude-code'], detection_level: '', action: 'reject', upstream_action_override: '', bypass_upstream_check: false }
           : deepClone(currentConfig.api_key_rules[idx]);
 
+        const hasAdv = !!(r.detection_level || r.upstream_action_override || r.bypass_upstream_check);
         const body = '<div class="form-stack">' +
           '<div class="field"><label>API Key</label><div class="input-group"><input id="dkApiKey" type="' + (isNew ? 'text' : 'password') + '" class="mono" value="' + esc(r.api_key) + '" placeholder="sk-..." /><button type="button" class="btn btn-sm" id="dkToggleEye">' + (isNew ? '隐藏' : '查看') + '</button></div></div>' +
           '<div class="field"><label>名称备注</label><input id="dkLabel" type="text" value="' + esc(r.label || '') + '" placeholder="如：研发组专用密钥" /></div>' +
           '<div class="field"><label>允许客户端</label><div id="dkClients" class="chip-group">' + renderClientChipsHTML(r.allowed_clients, 'data-dk-cl') + '</div></div>' +
-          '<div class="form-grid">' +
-            '<div class="field"><label>检测强度</label><select id="dkLevel"><option value="">继承全局（' + esc(LEVEL_LABELS[currentConfig.detection_level] || '标准') + '）</option><option value="loose"' + (r.detection_level === 'loose' ? ' selected' : '') + '>宽松</option><option value="standard"' + (r.detection_level === 'standard' ? ' selected' : '') + '>标准</option><option value="strict"' + (r.detection_level === 'strict' ? ' selected' : '') + '>严格</option></select></div>' +
-            '<div class="field"><label>违例动作</label><select id="dkAction"><option value="reject"' + (r.action === 'reject' ? ' selected' : '') + '>拒绝</option><option value="audit"' + (r.action === 'audit' ? ' selected' : '') + '>仅记录</option><option value="allow"' + (r.action === 'allow' ? ' selected' : '') + '>放行</option></select></div>' +
-          '</div>' +
-          '<div class="field"><label>上游单独动作 <span class="tip" data-tip="留空则按上游渠道规则执行，设置后覆盖该密钥的上游处理动作">?</span></label><select id="dkUpOverride"><option value="">继承上游规则</option><option value="reject"' + (r.upstream_action_override === 'reject' ? ' selected' : '') + '>覆盖为拒绝</option><option value="fallback"' + (r.upstream_action_override === 'fallback' ? ' selected' : '') + '>覆盖为切备用</option><option value="audit"' + (r.upstream_action_override === 'audit' ? ' selected' : '') + '>覆盖为仅记录</option><option value="allow"' + (r.upstream_action_override === 'allow' ? ' selected' : '') + '>覆盖为放行</option></select></div>' +
-          '<div class="field"><label class="switch"><input id="dkBypass" type="checkbox"' + (r.bypass_upstream_check ? ' checked' : '') + ' /><span class="switch-track"></span><span>免检上游（直接跳过上游一致性检查）</span></label></div>' +
+          '<div class="field"><label>违例动作</label><select id="dkAction"><option value="reject"' + (r.action === 'reject' ? ' selected' : '') + '>拒绝</option><option value="audit"' + (r.action === 'audit' ? ' selected' : '') + '>仅记录</option><option value="allow"' + (r.action === 'allow' ? ' selected' : '') + '>放行</option></select></div>' +
+          '<details class="adv-details"' + (hasAdv ? ' open' : '') + '><summary>高级选项（默认继承，一般无需修改）</summary><div class="form-stack">' +
+            '<div class="field"><label>检测强度覆盖</label><select id="dkLevel"><option value="">继承全局（' + esc(LEVEL_LABELS[currentConfig.detection_level] || '标准') + '）</option><option value="loose"' + (r.detection_level === 'loose' ? ' selected' : '') + '>宽松</option><option value="standard"' + (r.detection_level === 'standard' ? ' selected' : '') + '>标准</option><option value="strict"' + (r.detection_level === 'strict' ? ' selected' : '') + '>严格</option></select></div>' +
+            '<div class="field"><label>上游单独动作 <span class="tip" data-tip="仅在希望此密钥违例时覆盖上游默认动作（如切备用）时设置">?</span></label><select id="dkUpOverride"><option value="">继承上游规则</option><option value="reject"' + (r.upstream_action_override === 'reject' ? ' selected' : '') + '>覆盖为拒绝</option><option value="fallback"' + (r.upstream_action_override === 'fallback' ? ' selected' : '') + '>覆盖为切备用</option><option value="audit"' + (r.upstream_action_override === 'audit' ? ' selected' : '') + '>覆盖为仅记录</option><option value="allow"' + (r.upstream_action_override === 'allow' ? ' selected' : '') + '>覆盖为放行</option></select></div>' +
+            '<div class="field"><label class="switch"><input id="dkBypass" type="checkbox"' + (r.bypass_upstream_check ? ' checked' : '') + ' /><span class="switch-track"></span><span>免检上游（内部调试/白名单通行证）</span></label></div>' +
+          '</div></details>' +
         '</div>';
 
         openDrawer(isNew ? '新增单密钥规则' : '编辑单密钥规则', body,
@@ -2417,16 +2701,17 @@
           : deepClone(currentConfig.key_groups[idx]);
         let prefixes = (g.prefixes || []).slice();
 
+        const hasAdv = !!(g.detection_level || g.upstream_action_override || g.bypass_upstream_check);
         const body = '<div class="form-stack">' +
           '<div class="field"><label>分组名称</label><input id="dgName" type="text" value="' + esc(g.name) + '" placeholder="如：claude-专用组" /></div>' +
           '<div class="field"><label>密钥前缀 <span class="tip" data-tip="输入前缀后按回车添加，例如 sk-cc-">?</span></label><div id="dgPrefixes" class="tag-editor"></div></div>' +
           '<div class="field"><label>允许客户端</label><div id="dgClients" class="chip-group">' + renderClientChipsHTML(g.allowed_clients, 'data-dg-cl') + '</div></div>' +
-          '<div class="form-grid">' +
-            '<div class="field"><label>检测强度</label><select id="dgLevel"><option value="">继承全局（' + esc(LEVEL_LABELS[currentConfig.detection_level] || '标准') + '）</option><option value="loose"' + (g.detection_level === 'loose' ? ' selected' : '') + '>宽松</option><option value="standard"' + (g.detection_level === 'standard' ? ' selected' : '') + '>标准</option><option value="strict"' + (g.detection_level === 'strict' ? ' selected' : '') + '>严格</option></select></div>' +
-            '<div class="field"><label>违例动作</label><select id="dgAction"><option value="reject"' + (g.action === 'reject' ? ' selected' : '') + '>拒绝</option><option value="audit"' + (g.action === 'audit' ? ' selected' : '') + '>仅记录</option><option value="allow"' + (g.action === 'allow' ? ' selected' : '') + '>放行</option></select></div>' +
-          '</div>' +
-          '<div class="field"><label>上游单独动作</label><select id="dgUpOverride"><option value="">继承上游规则</option><option value="reject"' + (g.upstream_action_override === 'reject' ? ' selected' : '') + '>覆盖为拒绝</option><option value="fallback"' + (g.upstream_action_override === 'fallback' ? ' selected' : '') + '>覆盖为切备用</option><option value="audit"' + (g.upstream_action_override === 'audit' ? ' selected' : '') + '>覆盖为仅记录</option><option value="allow"' + (g.upstream_action_override === 'allow' ? ' selected' : '') + '>覆盖为放行</option></select></div>' +
-          '<div class="field"><label class="switch"><input id="dgBypass" type="checkbox"' + (g.bypass_upstream_check ? ' checked' : '') + ' /><span class="switch-track"></span><span>免检上游</span></label></div>' +
+          '<div class="field"><label>违例动作</label><select id="dgAction"><option value="reject"' + (g.action === 'reject' ? ' selected' : '') + '>拒绝</option><option value="audit"' + (g.action === 'audit' ? ' selected' : '') + '>仅记录</option><option value="allow"' + (g.action === 'allow' ? ' selected' : '') + '>放行</option></select></div>' +
+          '<details class="adv-details"' + (hasAdv ? ' open' : '') + '><summary>高级选项（默认继承，一般无需修改）</summary><div class="form-stack">' +
+            '<div class="field"><label>检测强度覆盖</label><select id="dgLevel"><option value="">继承全局（' + esc(LEVEL_LABELS[currentConfig.detection_level] || '标准') + '）</option><option value="loose"' + (g.detection_level === 'loose' ? ' selected' : '') + '>宽松</option><option value="standard"' + (g.detection_level === 'standard' ? ' selected' : '') + '>标准</option><option value="strict"' + (g.detection_level === 'strict' ? ' selected' : '') + '>严格</option></select></div>' +
+            '<div class="field"><label>上游单独动作</label><select id="dgUpOverride"><option value="">继承上游规则</option><option value="reject"' + (g.upstream_action_override === 'reject' ? ' selected' : '') + '>覆盖为拒绝</option><option value="fallback"' + (g.upstream_action_override === 'fallback' ? ' selected' : '') + '>覆盖为切备用</option><option value="audit"' + (g.upstream_action_override === 'audit' ? ' selected' : '') + '>覆盖为仅记录</option><option value="allow"' + (g.upstream_action_override === 'allow' ? ' selected' : '') + '>覆盖为放行</option></select></div>' +
+            '<div class="field"><label class="switch"><input id="dgBypass" type="checkbox"' + (g.bypass_upstream_check ? ' checked' : '') + ' /><span class="switch-track"></span><span>免检上游</span></label></div>' +
+          '</div></details>' +
         '</div>';
 
         openDrawer(isNew ? '新增分组规则' : '编辑分组规则', body,
@@ -2602,7 +2887,8 @@
         if (modID === 'concurrency') {
           const c = bg.concurrency;
           title = '配置并发限流';
-          body = '<div class="form-grid">' +
+          body = '<div class="drawer-intro">限制单个调用方同时在途的请求数与每分钟/10秒频率，防止多线程刷爆配额或把单个 OAuth 订阅号打穿。超限直接返回 HTTP 429。</div>' +
+            '<div class="form-grid">' +
             '<div class="field"><label>单人并发上限 <span class="tip" data-tip="0 表示不限制">?</span></label><input id="fMaxConc" type="number" min="0" value="' + c.caller_max_concurrency + '" /></div>' +
             '<div class="field"><label>降级后并发上限</label><input id="fDegConc" type="number" min="1" value="' + c.degraded_max_concurrency + '" /></div>' +
             '<div class="field"><label>每分钟请求上限</label><input id="fMaxRPM" type="number" min="0" value="' + c.caller_max_rpm + '" /></div>' +
@@ -2623,7 +2909,8 @@
         } else if (modID === 'multi_ip') {
           const m = bg.multi_ip;
           title = '配置多 IP 共享检测';
-          body = '<div class="form-grid">' +
+          body = '<div class="drawer-intro">专门识别多人拼车合用同一密钥。只对「在重叠秒数内同时活跃」的多个网段累加风险分；单人先后切换家庭/公司网络不会误伤。</div>' +
+            '<div class="form-grid">' +
             '<div class="field"><label>统计时间窗口（分钟）</label><input id="fIPWin" type="number" min="1" value="' + m.window_minutes + '" /></div>' +
             '<div class="field"><label>并发重叠判定（秒） <span class="tip" data-tip="多个网段在该秒数内同时活跃才算共享，正常切换网络不误杀">?</span></label><input id="fIPOverlap" type="number" min="5" value="' + m.overlap_seconds + '" /></div>' +
             '<div class="field"><label>关注网段阈值</label><input id="fIPWarn" type="number" min="2" value="' + m.warn_concurrent_subnets + '" /></div>' +
@@ -2639,7 +2926,8 @@
           const a = bg.anti_proxy;
           let cidrs = (a.datacenter_cidrs || []).slice();
           title = '配置反代识别';
-          body = '<div class="form-stack">' +
+          body = '<div class="drawer-intro">识别二道贩子将密钥套壳转卖给多终端：通过 24 小时设备数异常暴增、短时 UA 乱变、代理透传头与云机房 IP 段联合判定。</div>' +
+            '<div class="form-stack">' +
             '<div class="form-grid">' +
               '<div class="field"><label>24 小时设备上限</label><input id="fMaxDev" type="number" min="1" value="' + a.max_device_ids_24h + '" /></div>' +
               '<div class="field"><label>10 分钟 UA 变体上限</label><input id="fMaxUA" type="number" min="1" value="' + a.max_ua_variants_10m + '" /></div>' +
@@ -2661,7 +2949,8 @@
         } else if (modID === 'anti_distill') {
           const d = bg.anti_distill;
           title = '配置反蒸馏检测';
-          body = '<div class="form-grid">' +
+          body = '<div class="drawer-intro">纯被动打分，绝不篡改模型回复。达到起评样本后，综合缓存命中、单轮比例、工具调用、机械节奏与输出输入比判断批量刷语料行为。</div>' +
+            '<div class="form-grid">' +
             '<div class="field"><label>起评最小样本数</label><input id="fMinSamples" type="number" min="5" value="' + d.min_samples + '" /></div>' +
             '<div class="field"><label>滚动样本窗口</label><input id="fWinSize" type="number" min="10" value="' + d.window_size + '" /></div>' +
             '<div class="field"><label>低缓存命中红线 (0~1)</label><input id="fLowCache" type="number" step="0.05" min="0.01" max="1" value="' + d.low_cache_hit_ratio + '" /></div>' +
@@ -2684,7 +2973,8 @@
         } else if (modID === 'thresholds') {
           const t = bg.thresholds;
           title = '配置风险分级与封禁阈值';
-          body = '<div class="form-grid">' +
+          body = '<div class="drawer-intro">各维度风险分汇总为 0~100 分：达到关注线记日志并可发告警，达到降级线自动压低并发并避开 OAuth 号，达到封禁线直接拒绝并自动封禁。</div>' +
+            '<div class="form-grid">' +
             '<div class="field"><label>关注分数线</label><input id="fWarn" type="number" min="10" max="90" value="' + t.warn_score + '" /></div>' +
             '<div class="field"><label>降级分数线 <span class="tip" data-tip="达到该分数后压低并发并避开高价值 OAuth 账号">?</span></label><input id="fDegrade" type="number" min="20" max="95" value="' + t.degrade_score + '" /></div>' +
             '<div class="field"><label>封禁阻断分数线</label><input id="fBlock" type="number" min="30" max="100" value="' + t.block_score + '" /></div>' +
@@ -2713,21 +3003,39 @@
 
       /* --- Page 7: Logs --- */
       function renderLogs() {
+        const badge = $('logStorageBadge');
+        badge.className = 'badge ' + (lastEventsDriver === 'mysql' ? 'b-primary' : (lastEventsDriver === 'sqlite' ? 'b-ok' : 'b-muted'));
+        badge.textContent = DRIVER_LABELS[lastEventsDriver] || lastEventsDriver;
+
+        const nodeSel = $('logFilterNode');
+        const curNode = nodeSel.value;
+        const nodeOpts = ['<option value="">全部节点</option>'].concat(
+          (lastEventsNodes || []).map((n) => '<option value="' + esc(n) + '"' + (n === curNode ? ' selected' : '') + '>' + esc(n) + '</option>')
+        );
+        nodeSel.innerHTML = nodeOpts.join('');
+
         $('logsTableBody').innerHTML = !lastEvents.length
-          ? '<tr><td colspan="7" class="empty">暂无匹配的拦截或审计日志</td></tr>'
+          ? '<tr><td colspan="8" class="empty">暂无匹配的拦截或审计日志</td></tr>'
           : lastEvents.map((ev, i) => {
             const spoof = ev.claimed_client && ev.claimed_client !== ev.detected_client;
             const phase = ev.phase === 'before_auth' ? '准入' : (ev.phase === 'after_auth' ? '出口' : ev.phase);
             return '<tr class="clickable" data-open-log="' + i + '">' +
               '<td class="mono faint" style="white-space:nowrap; font-size:12px;">' + esc(fmtTime(ev.timestamp)) + '</td>' +
+              '<td><span class="mini-tag mono">' + esc(ev.node_id || '-') + '</span></td>' +
               '<td><span class="mini-tag">' + esc(phase) + '</span></td>' +
               '<td><span class="badge ' + actionBadgeClass(ev.effective_action) + '">' + esc(ACTION_LABELS[ev.effective_action] || ev.effective_action) + '</span></td>' +
               '<td><span class="mono">' + esc(ev.key_mask || '-') + '</span>' + (ev.key_label ? '<div class="faint" style="font-size:11px;">' + esc(ev.key_label) + '</div>' : '') + '</td>' +
               '<td><strong>' + esc(fmtClient(ev.detected_client)) + '</strong>' + (spoof ? ' <span class="badge b-danger">伪造</span>' : '') + '</td>' +
               '<td class="mono">' + esc(ev.target_provider || '-') + (ev.target_auth_type ? ' <span class="mini-tag">' + esc(ev.target_auth_type) + '</span>' : '') + '</td>' +
-              '<td style="max-width:260px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">' + esc(ev.matched_rule || '-') + '</td>' +
+              '<td style="max-width:240px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">' + esc(ev.matched_rule || '-') + '</td>' +
             '</tr>';
           }).join('');
+
+        const totalPages = Math.max(1, Math.ceil(lastEventsTotal / LOG_PAGE_SIZE));
+        const curPage = Math.floor(logPageOffset / LOG_PAGE_SIZE) + 1;
+        $('logPagerInfo').textContent = '共 ' + lastEventsTotal + ' 条 · 第 ' + curPage + ' / ' + totalPages + ' 页';
+        $('logPrevBtn').disabled = logPageOffset <= 0;
+        $('logNextBtn').disabled = (logPageOffset + LOG_PAGE_SIZE) >= lastEventsTotal;
       }
 
       function openLogDrawer(idx) {
@@ -2742,6 +3050,7 @@
             '<span class="mono faint" style="font-size:12px;">' + esc(fmtTime(ev.timestamp)) + '</span>' +
           '</div>' +
           '<dl class="sim-kv" style="gap:10px 12px;">' +
+            '<dt>所属节点</dt><dd class="mono">' + esc(ev.node_id || '-') + '</dd>' +
             '<dt>触发阶段</dt><dd>' + esc(ev.phase === 'before_auth' ? '准入阶段' : '上游出口阶段') + '</dd>' +
             '<dt>命中规则</dt><dd class="mono">' + esc(ev.matched_rule || '-') + '</dd>' +
             '<dt>判定原因</dt><dd>' + esc(ev.reason || '-') + '</dd>' +
@@ -2810,7 +3119,59 @@
         $('simRawWrap').classList.remove('hidden');
       }
 
-      /* --- Page 9: Alerts (System Settings) --- */
+      /* --- Page 9: Storage (System Settings) --- */
+      function renderStoragePage() {
+        const st = (currentStatus && currentStatus.storage) || {};
+        const sc = currentConfig.storage;
+        const m = sc.mysql || {};
+
+        const activeDrv = st.active_driver || 'memory';
+        $('stActiveDriver').textContent = DRIVER_LABELS[activeDrv] || activeDrv;
+        $('stTargetSub').textContent = st.target || (activeDrv === 'memory' ? '进程内存（重启清空）' : '-');
+        const cb = $('stConnBadge');
+        if (st.degraded) {
+          cb.className = 'badge b-danger'; cb.textContent = '已降级内存';
+        } else if (st.connected) {
+          cb.className = 'badge b-ok'; cb.textContent = '已连接';
+        } else {
+          cb.className = 'badge b-muted'; cb.textContent = '纯内存';
+        }
+        $('stErrorBanner').classList.toggle('hidden', !st.last_error);
+        $('stErrorText').textContent = st.last_error ? ('存储连接异常（已自动降级内存保转发）：' + st.last_error) : '';
+
+        $('stNodeVal').textContent = st.node_id || sc.node_id || '-';
+        const nodes = st.cluster_nodes || [];
+        $('stClusterNodes').textContent = nodes.length > 1 ? ('集群 ' + nodes.length + ' 节点：' + nodes.join(', ')) : '单节点运行';
+        $('stEventsCount').textContent = st.persisted_events || 0;
+        $('stRetentionSub').textContent = sc.retention_days > 0 ? ('自动保留 ' + sc.retention_days + ' 天') : '永久保留';
+        $('stBansCount').textContent = st.active_bans || 0;
+        $('stSyncSub').textContent = '最近同步：' + (st.last_sync_at ? fmtTime(st.last_sync_at) : '-');
+        $('stSyncBansBtn').classList.toggle('hidden', activeDrv === 'memory');
+
+        const drv = sc.driver || 'sqlite';
+        document.querySelectorAll('#stDriverGrid .mode-opt').forEach((btn) => {
+          const d = btn.dataset.sdriver;
+          btn.className = 'mode-opt' + (d === drv ? (d === 'sqlite' ? ' selected-enforce' : (d === 'mysql' ? ' selected-audit' : ' selected-bypass')) : '');
+        });
+        $('stSQLitePanel').classList.toggle('hidden', drv !== 'sqlite');
+        $('stMySQLPanel').classList.toggle('hidden', drv !== 'mysql');
+
+        $('stNodeID').value = sc.node_id || '';
+        $('stRetentionDays').value = sc.retention_days != null ? sc.retention_days : 30;
+        $('stSQLitePath').value = sc.sqlite_path || './logs/client-guard.db';
+        $('stMyHost').value = m.host || '';
+        $('stMyPort').value = m.port || 3306;
+        $('stMyDB').value = m.database || '';
+        $('stMyUser').value = m.user || '';
+        $('stMyPass').value = m.password || '';
+        $('stMyPassEnv').value = m.password_env || '';
+        $('stMyPrefix').value = m.table_prefix || 'cg_';
+        $('stMySyncSec').value = sc.sync_interval_seconds || 3;
+        $('stMyParams').value = m.params || '';
+        $('stMyDSN').value = m.dsn || '';
+      }
+
+      /* --- Page 10: Alerts (System Settings) --- */
       function updateWebhookBadge() {
         const u = ($('sysAlertUrl').value || '').trim().toLowerCase();
         const tag = $('webhookTypeTag');
@@ -2973,10 +3334,14 @@
       $('riskReloadBtn').onclick = () => loadRiskCallers().then(() => toast('已刷新风险列表', 'ok'));
       $('riskSearchInput').addEventListener('keydown', (e) => { if (e.key === 'Enter') loadRiskCallers(); });
 
-      // Logs filter & clear
-      $('logQueryBtn').onclick = () => loadEvents().then(() => toast('日志已更新', 'ok'));
-      ['logFilterAction', 'logFilterClient'].forEach((id) => $(id).addEventListener('change', loadEvents));
-      ['logFilterProvider', 'logFilterKey'].forEach((id) => $(id).addEventListener('keydown', (e) => { if (e.key === 'Enter') loadEvents(); }));
+      // Logs filter, pagination, export & clear
+      $('logQueryBtn').onclick = () => { logPageOffset = 0; loadEvents().then(() => toast('日志已更新', 'ok')); };
+      ['logFilterAction', 'logFilterClient', 'logFilterRange', 'logFilterNode'].forEach((id) => $(id).addEventListener('change', () => { logPageOffset = 0; loadEvents(); }));
+      ['logFilterProvider', 'logFilterKey'].forEach((id) => $(id).addEventListener('keydown', (e) => { if (e.key === 'Enter') { logPageOffset = 0; loadEvents(); } }));
+      $('logPrevBtn').onclick = () => { logPageOffset = Math.max(0, logPageOffset - LOG_PAGE_SIZE); loadEvents(); };
+      $('logNextBtn').onclick = () => { if (logPageOffset + LOG_PAGE_SIZE < lastEventsTotal) { logPageOffset += LOG_PAGE_SIZE; loadEvents(); } };
+      $('logExportCSV').onclick = () => downloadLogsExport('csv');
+      $('logExportJSONL').onclick = () => downloadLogsExport('jsonl');
       $('logAutoRefresh').onchange = (e) => {
         clearInterval(autoRefreshTimer);
         if (e.target.checked) {
@@ -2986,16 +3351,54 @@
       };
       $('logClearBtn').onclick = () => {
         openConfirm({
-          title: '清空内存日志与统计',
-          message: '该操作会清空当前内存中的所有拦截日志和请求计数，且无法撤销。',
+          title: '清空审计日志与统计',
+          message: '该操作会清空当前存储中的审计日志与本节点统计计数（不影响生效中的封禁名单），且无法撤销。',
           okText: '确认清空',
           danger: true,
           onConfirm: async () => {
             await apiFetch(mgmtBase + '/events/clear', { method: 'POST' });
+            logPageOffset = 0;
             await loadAll(dirty);
             toast('日志与统计已清空', 'ok');
           },
         });
+      };
+
+      // Storage driver switch, test connection & ban sync
+      $('stDriverGrid').addEventListener('click', (e) => {
+        const btn = e.target.closest('.mode-opt');
+        if (!btn || !currentConfig) return;
+        currentConfig.storage.driver = btn.dataset.sdriver;
+        setDirty(true);
+        renderStoragePage();
+      });
+      $('stTestBtn').onclick = async () => {
+        const btn = $('stTestBtn');
+        btn.disabled = true; btn.textContent = '测试中...';
+        try {
+          const res = await apiFetch(mgmtBase + '/storage/test', {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(currentConfig.storage),
+          });
+          toast('连接成功（' + (DRIVER_LABELS[res.driver] || res.driver) + ' · ' + res.latency_ms + 'ms · 已有 ' + (res.existing_events || 0) + ' 条日志）', 'ok');
+        } catch (err) {
+          toast('连接失败：' + err.message, 'err');
+        } finally {
+          btn.disabled = false; btn.textContent = '测试连接';
+        }
+      };
+      $('stSyncBansBtn').onclick = async () => {
+        const btn = $('stSyncBansBtn');
+        btn.disabled = true; btn.textContent = '同步中...';
+        try {
+          const res = await apiFetch(mgmtBase + '/storage/sync-bans', { method: 'POST' });
+          toast('封禁同步完成：上传 ' + (res.pushed || 0) + ' 条，拉取 ' + (res.pulled || 0) + ' 条', 'ok');
+          await loadAll(dirty);
+        } catch (err) {
+          toast('同步失败：' + err.message, 'err');
+        } finally {
+          btn.disabled = false; btn.textContent = '同步当前封禁到库';
+        }
       };
 
       // Simulator
@@ -3276,6 +3679,22 @@
         if (t.id === 'sysRejectStatus') { currentConfig.reject_status_code = parseInt(t.value, 10) || 403; setDirty(true); return; }
         if (t.id === 'sysErrorDetail') { currentConfig.error_detail_mode = t.value; setDirty(true); return; }
         if (t.id === 'sysAuditBuffer') { currentConfig.audit_buffer_size = parseInt(t.value, 10) || 500; setDirty(true); return; }
+
+        // Storage bindings
+        const sc = currentConfig.storage;
+        if (t.id === 'stNodeID') { sc.node_id = t.value.trim(); setDirty(true); return; }
+        if (t.id === 'stRetentionDays') { sc.retention_days = Math.max(0, parseInt(t.value, 10) || 0); setDirty(true); return; }
+        if (t.id === 'stSQLitePath') { sc.sqlite_path = t.value.trim(); setDirty(true); return; }
+        if (t.id === 'stMyHost') { sc.mysql.host = t.value.trim(); setDirty(true); return; }
+        if (t.id === 'stMyPort') { sc.mysql.port = parseInt(t.value, 10) || 3306; setDirty(true); return; }
+        if (t.id === 'stMyDB') { sc.mysql.database = t.value.trim(); setDirty(true); return; }
+        if (t.id === 'stMyUser') { sc.mysql.user = t.value.trim(); setDirty(true); return; }
+        if (t.id === 'stMyPass') { sc.mysql.password = t.value; setDirty(true); return; }
+        if (t.id === 'stMyPassEnv') { sc.mysql.password_env = t.value.trim(); setDirty(true); return; }
+        if (t.id === 'stMyPrefix') { sc.mysql.table_prefix = t.value.trim() || 'cg_'; setDirty(true); return; }
+        if (t.id === 'stMySyncSec') { sc.sync_interval_seconds = Math.max(1, parseInt(t.value, 10) || 3); setDirty(true); return; }
+        if (t.id === 'stMyParams') { sc.mysql.params = t.value.trim(); setDirty(true); return; }
+        if (t.id === 'stMyDSN') { sc.mysql.dsn = t.value.trim(); setDirty(true); return; }
       });
 
       /* --- Auth --- */

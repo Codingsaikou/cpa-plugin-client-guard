@@ -168,6 +168,7 @@ func (e *engine) handleConfigure(raw []byte) ([]byte, error) {
 	if errCompile != nil {
 		return nil, errCompile
 	}
+	e.storeEnabled.Store(true)
 	e.applyCompiledConfig(compiled)
 	return okEnvelope(pluginRegistration())
 }

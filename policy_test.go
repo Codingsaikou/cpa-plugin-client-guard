@@ -64,6 +64,7 @@ func TestConfigValidationErrors(t *testing.T) {
 func TestPolicyRuleAKeyBindingAndGlobalModes(t *testing.T) {
 	mock := &mockHostCaller{}
 	eng := newGuardEngine(newHostClient(mock))
+	t.Cleanup(eng.closeStorage)
 
 	cfgYAML := `
 enabled: true
@@ -71,6 +72,8 @@ global_mode: enforce
 detection_level: standard
 error_detail_mode: detailed
 reject_status_code: 403
+storage:
+  driver: memory
 key_groups:
   - name: cc-group
     prefixes: ["sk-cc-"]
@@ -172,6 +175,7 @@ func TestPolicyRuleBUpstreamOAuthFallbackAndScope(t *testing.T) {
 		},
 	}
 	eng := newGuardEngine(newHostClient(mock))
+	t.Cleanup(eng.closeStorage)
 	now := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
 	eng.nowFunc = func() time.Time { return now }
 
@@ -179,6 +183,8 @@ func TestPolicyRuleBUpstreamOAuthFallbackAndScope(t *testing.T) {
 enabled: true
 global_mode: enforce
 detection_level: standard
+storage:
+  driver: memory
 upstream_rules:
   claude:
     credential_scope: oauth_only
@@ -283,12 +289,15 @@ func TestPerPhaseIndependentDetectionLevel(t *testing.T) {
 		},
 	}
 	eng := newGuardEngine(newHostClient(mock))
+	t.Cleanup(eng.closeStorage)
 
 	// Key rule uses standard (passes spoofed body with valid headers); upstream rule uses strict (catches spoof!).
 	cfgYAML := `
 enabled: true
 global_mode: enforce
 detection_level: standard
+storage:
+  driver: memory
 api_key_rules:
   - api_key: "sk-test"
     allowed_clients: ["claude-code"]

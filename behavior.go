@@ -179,6 +179,7 @@ type behaviorTracker struct {
 	requestRefs        map[string]requestCallerRef     // requestID -> caller/auth link
 	traceRefs          map[string]requestCallerRef     // traceID -> caller link (correlates UsageRecord across attempt UUIDs)
 	lastGC             time.Time
+	onBanChanged       func(CallerBanRecord)
 }
 
 func newBehaviorTracker(nowFunc func() time.Time) *behaviorTracker {
@@ -460,10 +461,26 @@ func (b *behaviorTracker) EvaluateBeforeAuth(
 	res.Reason = reason
 
 	// Apply automatic temporary ban when block score is reached in enforce mode.
+	var autoBanRec *CallerBanRecord
 	if level == RiskLevelBlock && effectiveMode == BehaviorModeEnforce && bg.Thresholds.AutoBanMinutes > 0 {
 		cp.bannedUntil = now.Add(time.Duration(bg.Thresholds.AutoBanMinutes) * time.Minute)
 		cp.banReason = fmt.Sprintf("risk score %d (%s)", score, strings.Join(tags, ","))
 		cp.manualBan = false
+		autoBanRec = &CallerBanRecord{
+			CallerID:      cp.callerID,
+			CallerDisplay: cp.callerDisplay,
+			KeyLabel:      cp.keyLabel,
+			Banned:        true,
+			BannedUntil:   cp.bannedUntil,
+			BanReason:     cp.banReason,
+			ManualBan:     false,
+			UpdatedAt:     now.UTC(),
+		}
+	}
+	banHook := b.onBanChanged
+	if autoBanRec != nil && banHook != nil {
+		rec := *autoBanRec
+		go banHook(rec)
 	}
 
 	// If terminating immediately in BeforeAuth, release the just-acquired lease right away.
@@ -764,10 +781,9 @@ func (b *behaviorTracker) ApplyCallerAction(callerID, action string, durationMin
 	now := b.now()
 
 	b.mu.Lock()
-	defer b.mu.Unlock()
-
 	cp, exists := b.callers[callerID]
 	if !exists && action != "ban" {
+		b.mu.Unlock()
 		return CallerRiskSnapshot{}, fmt.Errorf("caller %q not found", callerID)
 	}
 	if !exists {
@@ -806,6 +822,7 @@ func (b *behaviorTracker) ApplyCallerAction(callerID, action string, durationMin
 		cp.banReason = ""
 		cp.manualBan = false
 	default:
+		b.mu.Unlock()
 		return CallerRiskSnapshot{}, fmt.Errorf("unsupported action %q (expected ban, unban, or reset)", action)
 	}
 
@@ -815,7 +832,18 @@ func (b *behaviorTracker) ApplyCallerAction(callerID, action string, durationMin
 		t := cp.bannedUntil.UTC()
 		banUntilPtr = &t
 	}
-	return CallerRiskSnapshot{
+	banRec := CallerBanRecord{
+		CallerID:      cp.callerID,
+		CallerDisplay: cp.callerDisplay,
+		KeyLabel:      cp.keyLabel,
+		Banned:        banned,
+		BannedUntil:   cp.bannedUntil,
+		BanReason:     cp.banReason,
+		ManualBan:     cp.manualBan,
+		UpdatedAt:     now.UTC(),
+	}
+	banHook := b.onBanChanged
+	snap := CallerRiskSnapshot{
 		CallerID:      cp.callerID,
 		CallerDisplay: cp.callerDisplay,
 		KeyLabel:      cp.keyLabel,
@@ -827,7 +855,78 @@ func (b *behaviorTracker) ApplyCallerAction(callerID, action string, durationMin
 		BannedUntil:   banUntilPtr,
 		BanReason:     cp.banReason,
 		LastSeen:      cp.lastSeen.UTC(),
-	}, nil
+	}
+	b.mu.Unlock()
+
+	if banHook != nil {
+		banHook(banRec)
+	}
+	return snap, nil
+}
+
+// ApplyRemoteBans merges cluster-replicated ban and unban markers into local caller state.
+func (b *behaviorTracker) ApplyRemoteBans(records []CallerBanRecord) {
+	if len(records) == 0 {
+		return
+	}
+	now := b.now()
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for _, rec := range records {
+		cid := strings.TrimSpace(rec.CallerID)
+		if cid == "" {
+			continue
+		}
+		if rec.Banned && (rec.BannedUntil.IsZero() || !now.Before(rec.BannedUntil)) {
+			continue
+		}
+		cp, exists := b.callers[cid]
+		if !exists {
+			if !rec.Banned {
+				continue
+			}
+			disp := strings.TrimSpace(rec.CallerDisplay)
+			if disp == "" {
+				disp = cid
+			}
+			cp = b.getOrCreateCallerLocked(cid, disp, rec.KeyLabel, now, 5000)
+		}
+		if rec.Banned {
+			cp.bannedUntil = rec.BannedUntil
+			cp.banReason = rec.BanReason
+			cp.manualBan = rec.ManualBan
+			if cp.lastRiskLevel == "" || cp.lastRiskLevel == RiskLevelNormal {
+				cp.lastRiskLevel = RiskLevelBlock
+			}
+		} else {
+			cp.bannedUntil = time.Time{}
+			cp.banReason = ""
+			cp.manualBan = false
+		}
+	}
+}
+
+// ExportActiveBans snapshots all currently active in-memory bans for storage synchronization.
+func (b *behaviorTracker) ExportActiveBans() []CallerBanRecord {
+	now := b.now()
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	out := make([]CallerBanRecord, 0)
+	for _, cp := range b.callers {
+		if !cp.bannedUntil.IsZero() && now.Before(cp.bannedUntil) {
+			out = append(out, CallerBanRecord{
+				CallerID:      cp.callerID,
+				CallerDisplay: cp.callerDisplay,
+				KeyLabel:      cp.keyLabel,
+				Banned:        true,
+				BannedUntil:   cp.bannedUntil,
+				BanReason:     cp.banReason,
+				ManualBan:     cp.manualBan,
+				UpdatedAt:     now.UTC(),
+			})
+		}
+	}
+	return out
 }
 
 // --- Internal state helpers (caller must hold b.mu) ---

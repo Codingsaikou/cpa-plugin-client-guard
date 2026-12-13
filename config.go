@@ -13,7 +13,11 @@ import (
 
 const (
 	pluginDisplayName = "client-guard"
-	pluginVersion     = "2.1.1"
+	pluginVersion     = "2.2.0"
+
+	StorageDriverMemory = "memory"
+	StorageDriverSQLite = "sqlite"
+	StorageDriverMySQL  = "mysql"
 
 	GlobalModeAudit   = "audit"
 	GlobalModeEnforce = "enforce"
@@ -70,6 +74,34 @@ type PluginConfig struct {
 	CustomConflicts []CustomConflictRule    `yaml:"custom_conflicts,omitempty" json:"custom_conflicts,omitempty"`
 	BehaviorGuard   BehaviorGuardConfig     `yaml:"behavior_guard" json:"behavior_guard"`
 	Alerting        AlertingConfig          `yaml:"alerting" json:"alerting"`
+	Storage         StorageConfig           `yaml:"storage" json:"storage"`
+}
+
+// StorageConfig configures audit event, ban, and node-stats persistence.
+// Supports zero-config single-node SQLite, multi-CPA shared MySQL, or memory-only mode.
+type StorageConfig struct {
+	Driver          string           `yaml:"driver" json:"driver"`
+	NodeID          string           `yaml:"node_id,omitempty" json:"node_id,omitempty"`
+	SQLitePath      string           `yaml:"sqlite_path,omitempty" json:"sqlite_path,omitempty"`
+	MySQL           MySQLStoreConfig `yaml:"mysql,omitempty" json:"mysql,omitempty"`
+	RetentionDays   int              `yaml:"retention_days" json:"retention_days"`
+	SyncIntervalSec int              `yaml:"sync_interval_seconds" json:"sync_interval_seconds"`
+}
+
+// MySQLStoreConfig defines MySQL connection settings for multi-CPA clusters.
+type MySQLStoreConfig struct {
+	DSN             string `yaml:"dsn,omitempty" json:"dsn,omitempty"`
+	Host            string `yaml:"host,omitempty" json:"host,omitempty"`
+	Port            int    `yaml:"port,omitempty" json:"port,omitempty"`
+	User            string `yaml:"user,omitempty" json:"user,omitempty"`
+	Password        string `yaml:"password,omitempty" json:"password,omitempty"`
+	PasswordEnv     string `yaml:"password_env,omitempty" json:"password_env,omitempty"`
+	Database        string `yaml:"database,omitempty" json:"database,omitempty"`
+	TablePrefix     string `yaml:"table_prefix,omitempty" json:"table_prefix,omitempty"`
+	MaxOpenConns    int    `yaml:"max_open_conns,omitempty" json:"max_open_conns,omitempty"`
+	MaxIdleConns    int    `yaml:"max_idle_conns,omitempty" json:"max_idle_conns,omitempty"`
+	ConnMaxLifeSecs int    `yaml:"conn_max_life_seconds,omitempty" json:"conn_max_life_seconds,omitempty"`
+	Params          string `yaml:"params,omitempty" json:"params,omitempty"`
 }
 
 // BehaviorGuardConfig configures v2 behavioral risk control: concurrency limits,
@@ -368,6 +400,23 @@ func defaultPluginConfig() PluginConfig {
 		},
 		BehaviorGuard: defaultBehaviorGuardConfig(),
 		Alerting:      defaultAlertingConfig(),
+		Storage:       defaultStorageConfig(),
+	}
+}
+
+func defaultStorageConfig() StorageConfig {
+	return StorageConfig{
+		Driver:          StorageDriverSQLite,
+		SQLitePath:      "./logs/client-guard.db",
+		RetentionDays:   30,
+		SyncIntervalSec: 3,
+		MySQL: MySQLStoreConfig{
+			Port:            3306,
+			TablePrefix:     "cg_",
+			MaxOpenConns:    10,
+			MaxIdleConns:    4,
+			ConnMaxLifeSecs: 300,
+		},
 	}
 }
 
@@ -625,6 +674,10 @@ func compileConfig(cfg PluginConfig) (*compiledConfig, error) {
 		return nil, errAlert
 	}
 
+	if errStore := normalizeAndValidateStorageConfig(&cfg.Storage); errStore != nil {
+		return nil, errStore
+	}
+
 	out.raw = cfg
 	return out, nil
 }
@@ -798,6 +851,65 @@ func normalizeAndValidateAlertingConfig(ac *AlertingConfig) error {
 		parsed, errParse := url.Parse(ac.WebhookURL)
 		if errParse != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || strings.TrimSpace(parsed.Host) == "" {
 			return fmt.Errorf("invalid alerting.webhook_url %q (must be a valid http/https URL)", ac.WebhookURL)
+		}
+	}
+	return nil
+}
+
+var tablePrefixRegex = regexp.MustCompile(`^[a-zA-Z0-9_]{0,24}$`)
+
+func normalizeAndValidateStorageConfig(sc *StorageConfig) error {
+	defaults := defaultStorageConfig()
+	sc.Driver = normalizeEnum(sc.Driver, defaults.Driver)
+	switch sc.Driver {
+	case StorageDriverMemory, StorageDriverSQLite, StorageDriverMySQL:
+	default:
+		return fmt.Errorf("invalid storage.driver %q (expected sqlite, mysql, or memory)", sc.Driver)
+	}
+	sc.NodeID = strings.TrimSpace(sc.NodeID)
+	sc.SQLitePath = strings.TrimSpace(sc.SQLitePath)
+	if sc.SQLitePath == "" {
+		sc.SQLitePath = defaults.SQLitePath
+	}
+	if sc.RetentionDays < 0 {
+		sc.RetentionDays = defaults.RetentionDays
+	}
+	if sc.SyncIntervalSec <= 0 {
+		sc.SyncIntervalSec = defaults.SyncIntervalSec
+	}
+	if sc.SyncIntervalSec > 300 {
+		sc.SyncIntervalSec = 300
+	}
+
+	m := &sc.MySQL
+	m.DSN = strings.TrimSpace(m.DSN)
+	m.Host = strings.TrimSpace(m.Host)
+	m.User = strings.TrimSpace(m.User)
+	m.PasswordEnv = strings.TrimSpace(m.PasswordEnv)
+	m.Database = strings.TrimSpace(m.Database)
+	m.Params = strings.TrimSpace(m.Params)
+	m.TablePrefix = strings.TrimSpace(m.TablePrefix)
+	if m.TablePrefix == "" {
+		m.TablePrefix = defaults.MySQL.TablePrefix
+	}
+	if !tablePrefixRegex.MatchString(m.TablePrefix) {
+		return fmt.Errorf("invalid storage.mysql.table_prefix %q (only alphanumeric and underscore allowed, max 24 chars)", m.TablePrefix)
+	}
+	if m.Port <= 0 {
+		m.Port = defaults.MySQL.Port
+	}
+	if m.MaxOpenConns <= 0 {
+		m.MaxOpenConns = defaults.MySQL.MaxOpenConns
+	}
+	if m.MaxIdleConns <= 0 {
+		m.MaxIdleConns = defaults.MySQL.MaxIdleConns
+	}
+	if m.ConnMaxLifeSecs <= 0 {
+		m.ConnMaxLifeSecs = defaults.MySQL.ConnMaxLifeSecs
+	}
+	if sc.Driver == StorageDriverMySQL && m.DSN == "" {
+		if m.Host == "" || m.User == "" || m.Database == "" {
+			return fmt.Errorf("storage.mysql requires either dsn or host, user, and database")
 		}
 	}
 	return nil
