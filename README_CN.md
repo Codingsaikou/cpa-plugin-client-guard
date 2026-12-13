@@ -13,9 +13,15 @@
 - **四档处置动作与全局总开关**：
   - 全局模式一键切换：`audit`（仅审计观察，默认）/ `enforce`（强制执行）/ `bypass`（紧急全放行）。
   - 规则动作支持：`allow`（放行）、`audit`（审计告警）、`reject`（按入站协议返回原生 403 JSON）、`fallback`（返回 `TerminateScope: "credential"` 仅跳过当前不匹配的 OAuth 凭证且不触发冷却，让 CPA 自动换池内兼容渠道）。
-- **内嵌后台管理 UI**：
-  - 静态页面路由：`/v0/resource/plugins/client-guard/ui`（自动出现在 CPA 管理面板 `Client Guard` 菜单下，不含敏感数据，需通过 Management Key 验证进入）。
-  - 所有配置直接通过 `/v8/management/config/plugins/configs/client-guard` 写入 `config.yaml` 并秒级热重载，并自动同步 `access.api-keys` 供一键勾选绑定。
+- **v2 全维度行为风控引擎（`behavior_guard`）**：
+  - **并发与频率控制**：单调用方在途并发槽位、滑窗 RPM / 10 秒突发限制（协议自适应 `429` + `Retry-After`）以及单 OAuth 凭证并发上限（超限自动 `fallback` 换空闲凭证），支持 `OnComplete` 释放与超时僵尸租约清理。
+  - **多 IP 并发共用检测**：按 `/24`（IPv4）/ `/48`（IPv6）网段识别时间重叠的并发共享，精准放行正常串行漫游、拦截拼车共用。
+  - **二次反代 / 分销识别**：检测 24h `device_id` 爆炸、10m UA/客户端漂移、`Via`/`Forwarded`/`CF-Worker`/多跳 `X-Forwarded-For` 反代头与自定义云机房 CIDR。
+  - **接入 `UsagePlugin` 的被动反蒸馏评分**：零流式解析开销实时回填 Prompt Cache 命中率、Output/Input Token 比，联合单轮占比、无工具占比与请求间隔机械节律计算 0–100 风险分，自动执行 `warn` / `degrade`（避开 OAuth 凭证） / `block`（拦截与临时封禁）。
+  - **飞书 / Webhook 异步告警**：自动适配飞书/Lark 互动卡片与通用 JSON Webhook，内置冷却去重与后台一键测试。
+- **内嵌 5 页后台管理控制台**：
+  - 静态页面路由：`/v0/resource/plugins/client-guard/ui`（含总览、API Key 绑定、上游保护、审计与模拟器、以及新增的第 5 页「行为风控与风险大盘」支持一键封禁/解封/重置）。
+  - 所有配置直接通过 `/v8/management/config/plugins/configs/client-guard` 写入 `config.yaml` 并秒级热重载，且固定注册 `SchemaVersion = 10`，**兼容 CPA `v8.0.80` 至 `v8.1.23+` 全版本**。
 
 ## 编译与测试
 

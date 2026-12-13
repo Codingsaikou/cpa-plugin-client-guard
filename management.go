@@ -52,6 +52,8 @@ type rpcManagementResp struct {
 // SimulateRequest defines the payload accepted by POST /v0/management/plugins/<id>/simulate.
 type SimulateRequest struct {
 	APIKey         string            `json:"api_key"`
+	CallerID       string            `json:"caller_id,omitempty"`
+	ClientIP       string            `json:"client_ip,omitempty"`
 	SourceFormat   string            `json:"source_format"`
 	RequestPath    string            `json:"request_path"`
 	RequestedModel string            `json:"requested_model"`
@@ -64,14 +66,26 @@ type SimulateRequest struct {
 
 // SimulateResponse explains both before_auth and after_auth policy evaluations for dry-run testing.
 type SimulateResponse struct {
-	BeforeAuth      AuditEvent    `json:"before_auth"`
-	AfterAuth       *AuditEvent   `json:"after_auth,omitempty"`
-	FinalAction     string        `json:"final_action"`
-	Terminated      bool          `json:"terminated"`
-	TerminateScope  string        `json:"terminate_scope,omitempty"`
-	StatusCode      int           `json:"status_code,omitempty"`
-	ClientProfile   ClientProfile `json:"client_profile"`
-	ErrorBodySample string        `json:"error_body_sample,omitempty"`
+	BeforeAuth      AuditEvent          `json:"before_auth"`
+	AfterAuth       *AuditEvent         `json:"after_auth,omitempty"`
+	Behavior        *BehaviorEvalResult `json:"behavior,omitempty"`
+	FinalAction     string              `json:"final_action"`
+	Terminated      bool                `json:"terminated"`
+	TerminateScope  string              `json:"terminate_scope,omitempty"`
+	StatusCode      int                 `json:"status_code,omitempty"`
+	ClientProfile   ClientProfile       `json:"client_profile"`
+	ErrorBodySample string              `json:"error_body_sample,omitempty"`
+}
+
+type riskActionRequest struct {
+	CallerID        string `json:"caller_id"`
+	Action          string `json:"action"`
+	DurationMinutes int    `json:"duration_minutes,omitempty"`
+	Reason          string `json:"reason,omitempty"`
+}
+
+type alertTestRequest struct {
+	WebhookURL string `json:"webhook_url,omitempty"`
 }
 
 type sanitizedCredentialEntry struct {
@@ -120,6 +134,9 @@ func (e *engine) handleManagementRegister(raw []byte) ([]byte, error) {
 			{Method: http.MethodPost, Path: prefix + "/events/clear"},
 			{Method: http.MethodGet, Path: prefix + "/credentials"},
 			{Method: http.MethodPost, Path: prefix + "/simulate"},
+			{Method: http.MethodGet, Path: prefix + "/risk/callers"},
+			{Method: http.MethodPost, Path: prefix + "/risk/action"},
+			{Method: http.MethodPost, Path: prefix + "/alert/test"},
 		},
 	}
 	return okEnvelope(reg)
@@ -173,6 +190,12 @@ func (e *engine) handleManagementRequest(raw []byte) ([]byte, error) {
 		return okEnvelope(e.handleListCredentials())
 	case method == http.MethodPost && path == mgmtPrefix+"/simulate":
 		return okEnvelope(e.handleSimulate(req.Body))
+	case method == http.MethodGet && path == mgmtPrefix+"/risk/callers":
+		return okEnvelope(e.handleListRiskCallers(req.Query))
+	case method == http.MethodPost && path == mgmtPrefix+"/risk/action":
+		return okEnvelope(e.handleRiskAction(req.Body))
+	case method == http.MethodPost && path == mgmtPrefix+"/alert/test":
+		return okEnvelope(e.handleAlertTest(req.Body))
 	default:
 		return okEnvelope(jsonMgmtResponse(http.StatusNotFound, map[string]any{
 			"error": "route not found",
@@ -303,6 +326,12 @@ func (e *engine) handleSimulate(body []byte) rpcManagementResp {
 	if apiKey := strings.TrimSpace(simReq.APIKey); apiKey != "" && extractClientAPIKey(headers) == "" {
 		headers.Set("Authorization", "Bearer "+apiKey)
 	}
+	if simIP := strings.TrimSpace(simReq.ClientIP); simIP != "" && headerGetCI(headers, "X-Guard-Real-IP") == "" {
+		headers.Set("X-Guard-Real-IP", simIP)
+	}
+	if simCaller := strings.TrimSpace(simReq.CallerID); simCaller != "" && headerGetCI(headers, "X-Guard-Caller-Id") == "" {
+		headers.Set("X-Guard-Caller-Id", simCaller)
+	}
 
 	meta := map[string]any{}
 	if p := strings.TrimSpace(simReq.RequestPath); p != "" {
@@ -338,6 +367,7 @@ func (e *engine) handleSimulate(body []byte) rpcManagementResp {
 
 	resp := SimulateResponse{
 		BeforeAuth:    beforeOut.Event,
+		Behavior:      beforeOut.Behavior,
 		FinalAction:   beforeOut.Event.EffectiveAction,
 		Terminated:    beforeOut.Terminate,
 		StatusCode:    beforeOut.StatusCode,
@@ -370,6 +400,89 @@ func (e *engine) handleSimulate(body []byte) rpcManagementResp {
 	}
 
 	return jsonMgmtResponse(http.StatusOK, resp)
+}
+
+func (e *engine) handleListRiskCallers(query url.Values) rpcManagementResp {
+	limit := 200
+	if rawLimit := strings.TrimSpace(query.Get("limit")); rawLimit != "" {
+		if parsed, errParse := strconv.Atoi(rawLimit); errParse == nil && parsed > 0 {
+			limit = parsed
+		}
+	}
+	if e.behavior == nil {
+		return jsonMgmtResponse(http.StatusOK, map[string]any{
+			"callers": []CallerRiskSnapshot{},
+			"count":   0,
+		})
+	}
+	callers := e.behavior.ListCallerRisks(e.currentConfig(), query.Get("level"), query.Get("search"), limit)
+	return jsonMgmtResponse(http.StatusOK, map[string]any{
+		"callers": callers,
+		"count":   len(callers),
+	})
+}
+
+func (e *engine) handleRiskAction(body []byte) rpcManagementResp {
+	var req riskActionRequest
+	if errUnmarshal := json.Unmarshal(body, &req); errUnmarshal != nil {
+		return jsonMgmtResponse(http.StatusBadRequest, map[string]any{
+			"error": "invalid risk action JSON: " + errUnmarshal.Error(),
+		})
+	}
+	if e.behavior == nil {
+		return jsonMgmtResponse(http.StatusServiceUnavailable, map[string]any{
+			"error": "behavior tracker unavailable",
+		})
+	}
+	snap, errAct := e.behavior.ApplyCallerAction(req.CallerID, req.Action, req.DurationMinutes, req.Reason)
+	if errAct != nil {
+		return jsonMgmtResponse(http.StatusBadRequest, map[string]any{
+			"error": errAct.Error(),
+		})
+	}
+	return jsonMgmtResponse(http.StatusOK, map[string]any{
+		"ok":     true,
+		"caller": snap,
+	})
+}
+
+func (e *engine) handleAlertTest(body []byte) rpcManagementResp {
+	var req alertTestRequest
+	if len(body) > 0 {
+		if errUnmarshal := json.Unmarshal(body, &req); errUnmarshal != nil {
+			return jsonMgmtResponse(http.StatusBadRequest, map[string]any{
+				"error": "invalid alert test JSON: " + errUnmarshal.Error(),
+			})
+		}
+	}
+	webhookURL := strings.TrimSpace(req.WebhookURL)
+	if webhookURL == "" {
+		if cfg := e.currentConfig(); cfg != nil {
+			webhookURL = strings.TrimSpace(cfg.raw.Alerting.WebhookURL)
+		}
+	}
+	if webhookURL == "" {
+		return jsonMgmtResponse(http.StatusBadRequest, map[string]any{
+			"error": "alerting.webhook_url is empty",
+		})
+	}
+	if e.alerts == nil {
+		return jsonMgmtResponse(http.StatusServiceUnavailable, map[string]any{
+			"error": "alert dispatcher unavailable",
+		})
+	}
+	statusCode, errSend := e.alerts.SendTest(webhookURL, e.currentPluginID())
+	if errSend != nil {
+		return jsonMgmtResponse(http.StatusBadGateway, map[string]any{
+			"ok":          false,
+			"status_code": statusCode,
+			"error":       errSend.Error(),
+		})
+	}
+	return jsonMgmtResponse(http.StatusOK, map[string]any{
+		"ok":          true,
+		"status_code": statusCode,
+	})
 }
 
 func jsonMgmtResponse(statusCode int, payload any) rpcManagementResp {

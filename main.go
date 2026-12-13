@@ -52,6 +52,7 @@ type registrationCapabilities struct {
 	RequestInterceptor              bool `json:"request_interceptor"`
 	RequestInterceptorOmitBodyAfter bool `json:"request_interceptor_omit_body_after"`
 	RequestLifecyclePlugin          bool `json:"request_lifecycle_plugin"`
+	UsagePlugin                     bool `json:"usage_plugin"`
 	ManagementAPI                   bool `json:"management_api"`
 }
 
@@ -145,6 +146,8 @@ func (e *engine) HandleRPC(method string, request []byte) ([]byte, error) {
 		return e.handleInterceptAfter(request)
 	case pluginabi.MethodRequestComplete:
 		return e.handleRequestComplete(request)
+	case pluginabi.MethodUsageHandle:
+		return e.handleUsageRecord(request)
 	case pluginabi.MethodManagementRegister:
 		return e.handleManagementRegister(request)
 	case pluginabi.MethodManagementHandle:
@@ -171,7 +174,8 @@ func (e *engine) handleConfigure(raw []byte) ([]byte, error) {
 
 func pluginRegistration() registrationResponse {
 	return registrationResponse{
-		SchemaVersion: pluginabi.SchemaVersion,
+		// Pin SchemaVersion 10 so one binary runs cleanly across CPA v8.0.80 through v8.1.23+.
+		SchemaVersion: pluginabi.SchemaVersionMultiAuthProviders,
 		Metadata: pluginapi.Metadata{
 			Name:             pluginDisplayName,
 			Version:          pluginVersion,
@@ -183,6 +187,7 @@ func pluginRegistration() registrationResponse {
 			RequestInterceptor:              true,
 			RequestInterceptorOmitBodyAfter: true,
 			RequestLifecyclePlugin:          true,
+			UsagePlugin:                     true,
 			ManagementAPI:                   true,
 		},
 	}

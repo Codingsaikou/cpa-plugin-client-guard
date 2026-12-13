@@ -459,9 +459,30 @@
     .b-audit { background: var(--warn-soft); color: var(--warn); border: 1px solid #fde68a; }
     .b-reject { background: var(--danger-soft); color: var(--danger); border: 1px solid #fecaca; }
     .b-fallback { background: var(--purple-soft); color: var(--purple); border: 1px solid #ddd6fe; }
+    .b-rate_limit { background: #fff7ed; color: #c2410c; border: 1px solid #fed7aa; }
+    .b-degrade { background: #fff7ed; color: #c2410c; border: 1px solid #fdba74; }
+    .b-normal { background: var(--success-soft); color: var(--success); border: 1px solid #a7f3d0; }
+    .b-warn { background: var(--warn-soft); color: var(--warn); border: 1px solid #fde68a; }
+    .b-block, .b-banned { background: var(--danger-soft); color: var(--danger); border: 1px solid #fecaca; }
     .b-bypass { background: #f1f5f9; color: #475569; border: 1px solid #cbd5e1; }
     .b-oauth { background: #fef3c7; color: #92400e; border: 1px solid #fde68a; }
     .b-apikey { background: #e0f2fe; color: #075985; border: 1px solid #bae6fd; }
+
+    /* Risk Score Meter & Sub-sections */
+    .score-box { display: flex; align-items: center; gap: 8px; }
+    .score-track { width: 72px; height: 8px; background: var(--surface-alt); border: 1px solid var(--border); border-radius: 99px; overflow: hidden; flex-shrink: 0; }
+    .score-fill { height: 100%; border-radius: 99px; transition: width 0.25s ease; }
+    .sf-normal { background: var(--success); }
+    .sf-warn { background: var(--warn); }
+    .sf-degrade { background: #ea580c; }
+    .sf-block { background: var(--danger); }
+    .risk-tags { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 4px; }
+    .risk-tag { font-family: var(--mono); font-size: 10.5px; padding: 1px 6px; border-radius: 4px; background: #fee2e2; color: #991b1b; border: 1px solid #fecaca; }
+    .sub-section { border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 14px 16px; margin-bottom: 14px; background: var(--surface-alt); }
+    .sub-section-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 12px; gap: 10px; flex-wrap: wrap; }
+    .sub-section-title { font-size: 13.5px; font-weight: 700; color: var(--text); margin: 0; }
+    .toggle-inline { display: inline-flex; align-items: center; gap: 6px; font-size: 12.5px; font-weight: 600; color: var(--text-secondary); cursor: pointer; user-select: none; }
+    .toggle-inline input { width: auto; accent-color: var(--primary); }
 
     /* Client checkboxes */
     .client-checks {
@@ -628,6 +649,7 @@
           <div class="brand-meta">
             <span id="brandMeta">plugin: client-guard</span>
             <span id="modePill" class="status-pill sp-audit">仅审计观察</span>
+            <span id="behModePill" class="status-pill sp-audit">行为风控: 审计</span>
           </div>
         </div>
       </div>
@@ -645,6 +667,7 @@
         <button class="tab-btn" data-tab="keys">API Key 绑定管理</button>
         <button class="tab-btn" data-tab="upstreams">上游保护规则</button>
         <button class="tab-btn" data-tab="audit">审计日志与模拟器</button>
+        <button class="tab-btn" data-tab="behavior">行为风控与风险大盘</button>
       </nav>
 
       <!-- TAB 1: Overview -->
@@ -936,6 +959,7 @@
             <div>
               <div class="form-grid" style="margin-bottom:10px;">
                 <div class="field"><label>下发 API Key</label><input id="simApiKey" type="text" placeholder="如 sk-shared-demo-3003" /></div>
+                <div class="field"><label>模拟客户端 IP（选填）</label><input id="simClientIP" type="text" placeholder="如 198.51.100.25" /></div>
                 <div class="field">
                   <label>入站协议 (SourceFormat)</label>
                   <select id="simSourceFormat">
@@ -987,11 +1011,13 @@
               <p class="card-subtitle">实时展示违规、审计告警、硬拦截与 OAuth 避让明细（API Key 自动脱敏，不留存任何用户对话正文）。</p>
             </div>
             <div class="toolbar">
-              <select id="filterAction" style="width:120px;">
+              <select id="filterAction" style="width:130px;">
                 <option value="">全部动作</option>
                 <option value="audit">audit</option>
                 <option value="reject">reject</option>
                 <option value="fallback">fallback</option>
+                <option value="rate_limit">rate_limit</option>
+                <option value="degrade">degrade</option>
               </select>
               <select id="filterClient" style="width:130px;">
                 <option value="">全部客户端</option>
@@ -1021,6 +1047,171 @@
               </thead>
               <tbody id="eventsBody"></tbody>
             </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 5: v2 Behavior Guard & Risk Dashboard -->
+      <section id="tab-behavior" class="tab-panel hidden">
+        <div class="kpi-grid">
+          <div class="kpi k-total"><div class="kpi-label">实时在途并发</div><div class="kpi-val" id="bkpiInFlight">0</div><div class="kpi-sub">活跃调用方并发槽位</div></div>
+          <div class="kpi k-allow"><div class="kpi-label">追踪调用方</div><div class="kpi-val" id="bkpiTracked">0</div><div class="kpi-sub">24h 内活跃画像数</div></div>
+          <div class="kpi k-audit"><div class="kpi-label">高危 / 降级调用方</div><div class="kpi-val kpi-audit" id="bkpiHighRisk">0</div><div class="kpi-sub">风险分达到降级线</div></div>
+          <div class="kpi k-reject"><div class="kpi-label">当前封禁数</div><div class="kpi-val kpi-reject" id="bkpiBanned">0</div><div class="kpi-sub">自动或人工封禁中</div></div>
+          <div class="kpi k-fallback"><div class="kpi-label">429 限流 / 风险阻断</div><div class="kpi-val kpi-fallback" id="bkpiLimited">0</div><div class="kpi-sub">累计并发限流与封禁</div></div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h2 class="card-title">实时风险调用方排行榜（Live Risk Leaderboard）</h2>
+              <p class="card-subtitle">基于并发、多 IP 重叠、device_id 爆炸、反代头与 UsagePlugin 缓存/单轮画像自动计算 0–100 风险分，支持一键封禁、解封与重置。</p>
+            </div>
+            <div class="toolbar">
+              <select id="riskFilterLevel" style="width:130px;">
+                <option value="">全部级别</option>
+                <option value="banned">已封禁 (banned)</option>
+                <option value="block">阻断级 (block)</option>
+                <option value="degrade">降级级 (degrade)</option>
+                <option value="warn">观察级 (warn)</option>
+                <option value="normal">正常 (normal)</option>
+              </select>
+              <input id="riskFilterSearch" type="text" placeholder="搜索调用方 / IP / 风险标签..." style="width:200px;" />
+              <button id="reloadRiskBtn" class="btn btn-sm">刷新大盘</button>
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>调用方 / 客户端</th>
+                  <th>并发 / RPM</th>
+                  <th>10m 子网 (重叠)</th>
+                  <th>24h 设备 / UA</th>
+                  <th>Cache / 单轮 / 工具</th>
+                  <th style="min-width:210px;">风险评分与命中特征</th>
+                  <th style="min-width:155px;">应急操作</th>
+                </tr>
+              </thead>
+              <tbody id="riskCallersBody"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h2 class="card-title">v2 行为风控策略与告警配置（修改后点右上角「保存并热生效」）</h2>
+              <p class="card-subtitle">覆盖并发限流、多 IP 拼车、二次反代识别、被动反蒸馏评分与飞书/Webhook 实时告警；支持独立于全局模式的 audit/enforce 灰度开关。</p>
+            </div>
+            <label class="toggle-inline">
+              <input id="bgEnabled" type="checkbox" /> 启用 v2 行为风控引擎
+            </label>
+          </div>
+
+          <div class="sub-section">
+            <div class="sub-section-head">
+              <h3 class="sub-section-title">1. 运行模式、身份与可信真实 IP 头（适配 Nginx / NewAPI 串联）</h3>
+            </div>
+            <div class="form-grid">
+              <div class="field">
+                <label>行为风控模式 <span class="help-tip" data-tip="audit: 只打分、记日志和发告警，不拦截；enforce: 超并发返 429，高危自动避开 OAuth，极高危阻断并自动临时封禁；off: 关闭。">?</span></label>
+                <select id="bgMode">
+                  <option value="audit">audit（仅评分告警、不拦截，推荐灰度）</option>
+                  <option value="enforce">enforce（强制限流 / 降级 / 阻断）</option>
+                  <option value="off">off（关闭）</option>
+                </select>
+              </div>
+              <div class="field">
+                <label>调用方身份透传头（逗号分隔，优先于 API Key）</label>
+                <input id="bgCallerHeaders" type="text" placeholder="X-Guard-Caller-Id" />
+              </div>
+              <div class="field">
+                <label>可信真实 IP 头（按优先级逗号分隔）</label>
+                <input id="bgIPHeaders" type="text" placeholder="X-Guard-Real-IP, CF-Connecting-IP, X-Real-IP, X-Forwarded-For" />
+              </div>
+              <div class="field">
+                <label>免检白名单调用方（caller_id / API Key，逗号分隔）</label>
+                <input id="bgWhitelist" type="text" placeholder="如 sk-admin-internal" />
+              </div>
+            </div>
+          </div>
+
+          <div class="sub-section">
+            <div class="sub-section-head">
+              <h3 class="sub-section-title">2. 并发与频率控制（防多线程刷量与 OAuth 雪崩）</h3>
+              <label class="toggle-inline"><input id="bgConcEnabled" type="checkbox" /> 启用并发限流</label>
+            </div>
+            <div class="form-grid">
+              <div class="field"><label>单调用方最大并发（0=不限）</label><input id="bgMaxConc" type="number" min="0" max="1000" /></div>
+              <div class="field"><label>高危降级后并发上限</label><input id="bgDegradedConc" type="number" min="1" max="100" /></div>
+              <div class="field"><label>单调用方每分钟上限 RPM（0=不限）</label><input id="bgMaxRPM" type="number" min="0" max="10000" /></div>
+              <div class="field"><label>10 秒突发上限 Burst（0=不限）</label><input id="bgMaxBurst" type="number" min="0" max="1000" /></div>
+              <div class="field"><label>单 OAuth 凭证并发上限（超限自动换号）</label><input id="bgOAuthConc" type="number" min="0" max="200" /></div>
+              <div class="field"><label>429 Retry-After 秒数</label><input id="bgRetryAfter" type="number" min="1" max="300" /></div>
+            </div>
+          </div>
+
+          <div class="sub-section">
+            <div class="sub-section-head">
+              <h3 class="sub-section-title">3. 多 IP 共用（拼车）与二次反代识别</h3>
+              <div class="toolbar">
+                <label class="toggle-inline"><input id="bgMultiIPEnabled" type="checkbox" /> 启用多 IP 重叠检测</label>
+                <label class="toggle-inline"><input id="bgAntiProxyEnabled" type="checkbox" /> 启用反代检测</label>
+                <label class="toggle-inline"><input id="bgDetectProxyHeaders" type="checkbox" /> 检测 Via/XFF 反代头</label>
+              </div>
+            </div>
+            <div class="form-grid">
+              <div class="field"><label>多 IP 统计窗口（分钟）</label><input id="bgIPWindow" type="number" min="1" max="120" /></div>
+              <div class="field"><label>重叠判定容忍时间（秒）</label><input id="bgIPOverlap" type="number" min="5" max="600" /></div>
+              <div class="field"><label>告警 / 高危并发子网数</label><div style="display:flex; gap:6px;"><input id="bgIPWarn" type="number" min="2" max="50" title="告警并发子网数" /><input id="bgIPAbuse" type="number" min="2" max="50" title="高危并发子网数" /></div></div>
+              <div class="field"><label>24h 最大不同 device_id 数</label><input id="bgMaxDevices" type="number" min="1" max="50" /></div>
+              <div class="field"><label>10m 最大不同 UA 版本数</label><input id="bgMaxUAs" type="number" min="2" max="50" /></div>
+              <div class="field"><label>云机房 / IDC CIDR 列表（逗号分隔）</label><input id="bgDatacenterCIDRs" type="text" placeholder="如 47.0.0.0/8, 35.192.0.0/12" /></div>
+            </div>
+          </div>
+
+          <div class="sub-section">
+            <div class="sub-section-head">
+              <h3 class="sub-section-title">4. 被动反蒸馏评分（结合 UsagePlugin Token 账单）与分级阈值</h3>
+              <label class="toggle-inline"><input id="bgDistillEnabled" type="checkbox" /> 启用被动反蒸馏评分</label>
+            </div>
+            <div class="form-grid">
+              <div class="field"><label>起评最小样本数（防误杀新用户）</label><input id="bgMinSamples" type="number" min="5" max="200" /></div>
+              <div class="field"><label>低 Cache 命中率红线（0~1）</label><input id="bgLowCache" type="number" step="0.05" min="0.01" max="1" /></div>
+              <div class="field"><label>高单轮占比红线（0~1）</label><input id="bgHighSingle" type="number" step="0.05" min="0.1" max="1" /></div>
+              <div class="field"><label>低工具调用占比红线（0~1）</label><input id="bgLowTool" type="number" step="0.05" min="0.01" max="1" /></div>
+              <div class="field"><label>告警 / 降级 / 阻断分数线</label><div style="display:flex; gap:6px;"><input id="bgWarnScore" type="number" min="10" max="90" /><input id="bgDegradeScore" type="number" min="20" max="95" /><input id="bgBlockScore" type="number" min="30" max="100" /></div></div>
+              <div class="field"><label>触发阻断自动封禁时长（分钟，0=不自动封）</label><input id="bgAutoBanMin" type="number" min="0" max="1440" /></div>
+            </div>
+          </div>
+
+          <div class="sub-section" style="margin-bottom:0;">
+            <div class="sub-section-head">
+              <h3 class="sub-section-title">5. 飞书 / Webhook 实时风控告警</h3>
+              <div class="toolbar">
+                <label class="toggle-inline"><input id="alertEnabled" type="checkbox" /> 启用异步告警</label>
+                <button id="testAlertBtn" type="button" class="btn btn-sm">发送测试告警</button>
+              </div>
+            </div>
+            <div class="form-grid">
+              <div class="field" style="grid-column: span 2;">
+                <label>Webhook URL（自动识别飞书 / Lark 群机器人并发送彩色互动卡片）</label>
+                <input id="alertWebhookURL" type="text" placeholder="https://open.feishu.cn/open-apis/bot/v2/hook/..." />
+              </div>
+              <div class="field">
+                <label>最低告警级别</label>
+                <select id="alertMinLevel">
+                  <option value="warn">warn（观察级及以上）</option>
+                  <option value="degrade">degrade（高危降级及以上，推荐）</option>
+                  <option value="block">block（仅实锤阻断/封禁）</option>
+                </select>
+              </div>
+              <div class="field">
+                <label>同调用方告警冷却去重（秒）</label>
+                <input id="alertCooldown" type="number" min="10" max="86400" />
+              </div>
+            </div>
           </div>
         </div>
       </section>
@@ -1137,6 +1328,40 @@
         if (!Array.isArray(c.api_key_rules)) c.api_key_rules = [];
         if (!c.upstream_rules || typeof c.upstream_rules !== 'object') c.upstream_rules = {};
         if (!Array.isArray(c.custom_clients)) c.custom_clients = [];
+        c.behavior_guard = Object.assign({
+          enabled: true,
+          mode: 'audit',
+          caller_id_headers: ['X-Guard-Caller-Id'],
+          trusted_ip_headers: ['X-Guard-Real-IP', 'CF-Connecting-IP', 'X-Real-IP', 'X-Forwarded-For'],
+          whitelist_callers: [],
+          max_tracked_callers: 5000,
+        }, c.behavior_guard || {});
+        c.behavior_guard.concurrency = Object.assign({
+          enabled: true, caller_max_concurrency: 8, degraded_max_concurrency: 2,
+          caller_max_rpm: 60, caller_max_burst_10s: 20, oauth_auth_max_concurrency: 4,
+          lease_ttl_seconds: 900, retry_after_seconds: 5,
+        }, c.behavior_guard.concurrency || {});
+        c.behavior_guard.multi_ip = Object.assign({
+          enabled: true, window_minutes: 10, overlap_seconds: 60,
+          warn_concurrent_subnets: 2, abuse_concurrent_subnets: 3,
+        }, c.behavior_guard.multi_ip || {});
+        c.behavior_guard.anti_proxy = Object.assign({
+          enabled: true, max_device_ids_24h: 3, max_ua_variants_10m: 3,
+          detect_proxy_headers: true, datacenter_cidrs: [],
+        }, c.behavior_guard.anti_proxy || {});
+        c.behavior_guard.anti_distill = Object.assign({
+          enabled: true, min_samples: 20, window_size: 50,
+          low_cache_hit_ratio: 0.10, high_single_turn_ratio: 0.75,
+          low_tool_usage_ratio: 0.15, low_interval_cv: 0.25,
+          max_active_hours_24h: 18, high_output_input_ratio: 0.60,
+        }, c.behavior_guard.anti_distill || {});
+        c.behavior_guard.thresholds = Object.assign({
+          warn_score: 40, degrade_score: 65, block_score: 85,
+          auto_ban_minutes: 30, score_decay_minutes: 60,
+        }, c.behavior_guard.thresholds || {});
+        c.alerting = Object.assign({
+          enabled: false, webhook_url: '', min_level: 'degrade', cooldown_seconds: 300,
+        }, c.alerting || {});
         return c;
       }
 
@@ -1181,7 +1406,7 @@
         }
         await loadCpaAccessKeys();
         renderAll();
-        await loadEvents();
+        await Promise.all([loadEvents(), loadRiskCallers()]);
       }
 
       async function loadCpaAccessKeys() {
@@ -1204,6 +1429,19 @@
         renderEvents((data && data.events) || []);
       }
 
+      async function loadRiskCallers() {
+        const q = new URLSearchParams();
+        if ($('riskFilterLevel') && $('riskFilterLevel').value) q.set('level', $('riskFilterLevel').value);
+        if ($('riskFilterSearch') && $('riskFilterSearch').value.trim()) q.set('search', $('riskFilterSearch').value.trim());
+        q.set('limit', '150');
+        try {
+          const data = await apiFetch(mgmtBase + '/risk/callers?' + q.toString());
+          renderRiskCallers((data && data.callers) || []);
+        } catch (_) {
+          renderRiskCallers([]);
+        }
+      }
+
       async function saveConfig() {
         $('saveBtn').disabled = true;
         try {
@@ -1223,7 +1461,7 @@
       }
 
       function renderAll() {
-        $('brandMeta').textContent = 'plugin: ' + pluginID + ' · v' + (currentStatus ? currentStatus.version : '1.0.0');
+        $('brandMeta').textContent = 'plugin: ' + pluginID + ' · v' + (currentStatus ? currentStatus.version : '2.0.0');
         renderOverview();
         renderCpaKeys();
         renderKeyRules();
@@ -1231,6 +1469,7 @@
         renderDefaultKeyPolicy();
         renderUpstreamRules();
         renderCustomClients();
+        renderBehaviorConfig();
       }
 
       function renderOverview() {
@@ -1238,6 +1477,16 @@
         const pill = $('modePill');
         pill.className = 'status-pill sp-' + mode;
         pill.textContent = modeLabels[mode] || mode;
+
+        const bg = currentConfig.behavior_guard || {};
+        const behPill = $('behModePill');
+        if (behPill) {
+          const bMode = bg.enabled ? (bg.mode || 'audit') : 'off';
+          const bCls = bMode === 'enforce' ? 'sp-enforce' : (bMode === 'audit' ? 'sp-audit' : 'sp-bypass');
+          const bText = bMode === 'enforce' ? '行为风控: 强制' : (bMode === 'audit' ? '行为风控: 审计' : '行为风控: 关闭');
+          behPill.className = 'status-pill ' + bCls;
+          behPill.textContent = bText;
+        }
 
         document.querySelectorAll('#modeSwitcher .mode-card').forEach((card) => {
           const m = card.getAttribute('data-mode');
@@ -1442,6 +1691,13 @@
         const spoofNote = (p.claimed_client && p.claimed_client !== p.client_type)
           ? ' <span style="color:var(--danger); font-weight:700;">[伪造 ' + esc(p.claimed_client) + ' 已识破降级]</span>'
           : '';
+        const bInfo = res.behavior;
+        const behSummary = bInfo && bInfo.evaluated
+          ? '<dt>v2 行为画像</dt><dd>caller=' + esc(bInfo.caller_display || bInfo.caller_id || '-') +
+            (bInfo.client_ip ? ' · ip=' + esc(bInfo.client_ip) + ' (' + esc(bInfo.subnet || '-') + ')' : '') +
+            ' · score=<strong>' + esc(bInfo.risk_score) + '</strong> (' + esc(bInfo.risk_level || 'normal') + ')' +
+            (bInfo.risk_tags && bInfo.risk_tags.length ? ' · tags=[' + esc(bInfo.risk_tags.join(', ')) + ']' : '') + '</dd>'
+          : '';
         $('simSummaryCard').innerHTML =
           '<div class="sim-summary-head">' +
             '<span class="badge ' + badgeCls + '" style="font-size:12px; padding:4px 10px;">最终动作: ' + esc(action) + '</span>' +
@@ -1453,8 +1709,97 @@
             '<dt>判定原因</dt><dd style="font-family:var(--sans);">' + esc(lastEvt.reason || '-') + '</dd>' +
             '<dt>正向特征</dt><dd>' + esc((p.matched_signals || []).join(', ') || '-') + '</dd>' +
             (p.conflict_signals && p.conflict_signals.length ? '<dt>冲突特征</dt><dd style="color:var(--danger); font-weight:600;">' + esc(p.conflict_signals.join(', ')) + '</dd>' : '') +
+            behSummary +
             (res.error_body_sample ? '<dt>返回错误体</dt><dd>' + esc(res.error_body_sample) + '</dd>' : '') +
           '</dl>';
+      }
+
+      function renderBehaviorConfig() {
+        const st = currentStatus || {};
+        const c = st.counters || {};
+        $('bkpiInFlight').textContent = st.in_flight_calls || 0;
+        $('bkpiTracked').textContent = st.tracked_callers || 0;
+        $('bkpiHighRisk').textContent = st.high_risk_callers || 0;
+        $('bkpiBanned').textContent = st.banned_callers || 0;
+        $('bkpiLimited').textContent = (c.rate_limited || 0) + ' / ' + (c.risk_blocked || 0);
+
+        const bg = currentConfig.behavior_guard;
+        $('bgEnabled').checked = !!bg.enabled;
+        $('bgMode').value = bg.mode || 'audit';
+        $('bgCallerHeaders').value = (bg.caller_id_headers || []).join(', ');
+        $('bgIPHeaders').value = (bg.trusted_ip_headers || []).join(', ');
+        $('bgWhitelist').value = (bg.whitelist_callers || []).join(', ');
+
+        $('bgConcEnabled').checked = !!bg.concurrency.enabled;
+        $('bgMaxConc').value = bg.concurrency.caller_max_concurrency;
+        $('bgDegradedConc').value = bg.concurrency.degraded_max_concurrency;
+        $('bgMaxRPM').value = bg.concurrency.caller_max_rpm;
+        $('bgMaxBurst').value = bg.concurrency.caller_max_burst_10s;
+        $('bgOAuthConc').value = bg.concurrency.oauth_auth_max_concurrency;
+        $('bgRetryAfter').value = bg.concurrency.retry_after_seconds;
+
+        $('bgMultiIPEnabled').checked = !!bg.multi_ip.enabled;
+        $('bgIPWindow').value = bg.multi_ip.window_minutes;
+        $('bgIPOverlap').value = bg.multi_ip.overlap_seconds;
+        $('bgIPWarn').value = bg.multi_ip.warn_concurrent_subnets;
+        $('bgIPAbuse').value = bg.multi_ip.abuse_concurrent_subnets;
+
+        $('bgAntiProxyEnabled').checked = !!bg.anti_proxy.enabled;
+        $('bgDetectProxyHeaders').checked = !!bg.anti_proxy.detect_proxy_headers;
+        $('bgMaxDevices').value = bg.anti_proxy.max_device_ids_24h;
+        $('bgMaxUAs').value = bg.anti_proxy.max_ua_variants_10m;
+        $('bgDatacenterCIDRs').value = (bg.anti_proxy.datacenter_cidrs || []).join(', ');
+
+        $('bgDistillEnabled').checked = !!bg.anti_distill.enabled;
+        $('bgMinSamples').value = bg.anti_distill.min_samples;
+        $('bgLowCache').value = bg.anti_distill.low_cache_hit_ratio;
+        $('bgHighSingle').value = bg.anti_distill.high_single_turn_ratio;
+        $('bgLowTool').value = bg.anti_distill.low_tool_usage_ratio;
+
+        $('bgWarnScore').value = bg.thresholds.warn_score;
+        $('bgDegradeScore').value = bg.thresholds.degrade_score;
+        $('bgBlockScore').value = bg.thresholds.block_score;
+        $('bgAutoBanMin').value = bg.thresholds.auto_ban_minutes;
+
+        const al = currentConfig.alerting;
+        $('alertEnabled').checked = !!al.enabled;
+        $('alertWebhookURL').value = al.webhook_url || '';
+        $('alertMinLevel').value = al.min_level || 'degrade';
+        $('alertCooldown').value = al.cooldown_seconds || 300;
+      }
+
+      function renderRiskCallers(list) {
+        const tbody = $('riskCallersBody');
+        if (!tbody) return;
+        if (!list.length) {
+          tbody.innerHTML = '<tr><td colspan="7" class="empty-state">暂无匹配的风险调用方画像</td></tr>';
+          return;
+        }
+        tbody.innerHTML = list.map((r) => {
+          const lvl = r.banned ? 'banned' : (r.risk_level || 'normal');
+          const sfCls = 'sf-' + (r.risk_level || 'normal');
+          const cachePct = r.usage_sample_count > 0 ? Math.round((r.cache_hit_ratio || 0) * 100) + '%' : '-';
+          const singlePct = r.sample_count > 0 ? Math.round((r.single_turn_ratio || 0) * 100) + '%' : '-';
+          const toolPct = r.sample_count > 0 ? Math.round((r.tool_usage_ratio || 0) * 100) + '%' : '-';
+          const tagsHtml = (r.risk_tags && r.risk_tags.length)
+            ? '<div class="risk-tags">' + r.risk_tags.map((t) => '<span class="risk-tag">' + esc(t) + '</span>').join('') + '</div>'
+            : '';
+          const banNote = r.banned
+            ? '<div style="font-size:11px; color:var(--danger); margin-top:3px;">封禁至 ' + esc(r.banned_until ? new Date(r.banned_until).toLocaleTimeString() : '-') + '</div>'
+            : '';
+          const banBtn = r.banned
+            ? '<button class="btn btn-sm" data-risk-act="unban" data-caller="' + esc(r.caller_id) + '">解封</button>'
+            : '<button class="btn btn-danger btn-sm" data-risk-act="ban" data-caller="' + esc(r.caller_id) + '">封禁</button>';
+          return '<tr>' +
+            '<td class="mono"><strong>' + esc(r.caller_display || r.caller_id) + '</strong><br><span style="color:var(--text-muted);">' + esc(r.last_client_type || '-') + ' · ' + esc(r.last_ip || '-') + ' · 总请求 ' + (r.total_requests || 0) + '</span></td>' +
+            '<td class="mono"><strong>' + (r.in_flight || 0) + '</strong> / ' + (r.rpm || 0) + ' rpm</td>' +
+            '<td class="mono">' + (r.active_subnets_10m || 0) + ' <span style="color:' + ((r.overlap_subnets_10m || 0) >= 2 ? 'var(--danger); font-weight:700;' : 'var(--text-muted);') + '">(重叠 ' + (r.overlap_subnets_10m || 0) + ')</span></td>' +
+            '<td class="mono">' + (r.device_ids_24h || 0) + ' / ' + (r.ua_variants_10m || 0) + '</td>' +
+            '<td class="mono">' + cachePct + ' / ' + singlePct + ' / ' + toolPct + '</td>' +
+            '<td><div class="score-box"><div class="score-track"><div class="score-fill ' + sfCls + '" style="width:' + Math.min(100, r.risk_score || 0) + '%"></div></div><strong class="mono">' + (r.risk_score || 0) + '</strong><span class="badge b-' + esc(lvl) + '">' + esc(lvl) + '</span></div>' + tagsHtml + banNote + '</td>' +
+            '<td><div class="toolbar">' + banBtn + '<button class="btn btn-sm" data-risk-act="reset" data-caller="' + esc(r.caller_id) + '">重置</button></div></td>' +
+          '</tr>';
+        }).join('');
       }
 
       function levelSelect(val, attrs) {
@@ -1505,6 +1850,47 @@
         if (t.id === 'cfgRejectStatus') { currentConfig.reject_status_code = parseInt(t.value, 10) || 403; setDirty(true); return; }
         if (t.id === 'cfgAuditBuffer') { currentConfig.audit_buffer_size = parseInt(t.value, 10) || 500; setDirty(true); return; }
         if (t.id === 'defaultKeyAction') { currentConfig.defaults.key_policy.action = t.value; setDirty(true); return; }
+
+        // v2 Behavior Guard & Alerting config bindings
+        const bg = currentConfig.behavior_guard;
+        const al = currentConfig.alerting;
+        const parseCSV = (v) => v.split(',').map((s) => s.trim()).filter(Boolean);
+        if (t.id === 'bgEnabled') { bg.enabled = t.checked; setDirty(true); renderOverview(); return; }
+        if (t.id === 'bgMode') { bg.mode = t.value; setDirty(true); renderOverview(); return; }
+        if (t.id === 'bgCallerHeaders') { bg.caller_id_headers = parseCSV(t.value); setDirty(true); return; }
+        if (t.id === 'bgIPHeaders') { bg.trusted_ip_headers = parseCSV(t.value); setDirty(true); return; }
+        if (t.id === 'bgWhitelist') { bg.whitelist_callers = parseCSV(t.value); setDirty(true); return; }
+        if (t.id === 'bgConcEnabled') { bg.concurrency.enabled = t.checked; setDirty(true); return; }
+        if (t.id === 'bgMaxConc') { bg.concurrency.caller_max_concurrency = parseInt(t.value, 10) || 0; setDirty(true); return; }
+        if (t.id === 'bgDegradedConc') { bg.concurrency.degraded_max_concurrency = parseInt(t.value, 10) || 2; setDirty(true); return; }
+        if (t.id === 'bgMaxRPM') { bg.concurrency.caller_max_rpm = parseInt(t.value, 10) || 0; setDirty(true); return; }
+        if (t.id === 'bgMaxBurst') { bg.concurrency.caller_max_burst_10s = parseInt(t.value, 10) || 0; setDirty(true); return; }
+        if (t.id === 'bgOAuthConc') { bg.concurrency.oauth_auth_max_concurrency = parseInt(t.value, 10) || 0; setDirty(true); return; }
+        if (t.id === 'bgRetryAfter') { bg.concurrency.retry_after_seconds = parseInt(t.value, 10) || 5; setDirty(true); return; }
+        if (t.id === 'bgMultiIPEnabled') { bg.multi_ip.enabled = t.checked; setDirty(true); return; }
+        if (t.id === 'bgIPWindow') { bg.multi_ip.window_minutes = parseInt(t.value, 10) || 10; setDirty(true); return; }
+        if (t.id === 'bgIPOverlap') { bg.multi_ip.overlap_seconds = parseInt(t.value, 10) || 60; setDirty(true); return; }
+        if (t.id === 'bgIPWarn') { bg.multi_ip.warn_concurrent_subnets = parseInt(t.value, 10) || 2; setDirty(true); return; }
+        if (t.id === 'bgIPAbuse') { bg.multi_ip.abuse_concurrent_subnets = parseInt(t.value, 10) || 3; setDirty(true); return; }
+        if (t.id === 'bgAntiProxyEnabled') { bg.anti_proxy.enabled = t.checked; setDirty(true); return; }
+        if (t.id === 'bgDetectProxyHeaders') { bg.anti_proxy.detect_proxy_headers = t.checked; setDirty(true); return; }
+        if (t.id === 'bgMaxDevices') { bg.anti_proxy.max_device_ids_24h = parseInt(t.value, 10) || 3; setDirty(true); return; }
+        if (t.id === 'bgMaxUAs') { bg.anti_proxy.max_ua_variants_10m = parseInt(t.value, 10) || 3; setDirty(true); return; }
+        if (t.id === 'bgDatacenterCIDRs') { bg.anti_proxy.datacenter_cidrs = parseCSV(t.value); setDirty(true); return; }
+        if (t.id === 'bgDistillEnabled') { bg.anti_distill.enabled = t.checked; setDirty(true); return; }
+        if (t.id === 'bgMinSamples') { bg.anti_distill.min_samples = parseInt(t.value, 10) || 20; setDirty(true); return; }
+        if (t.id === 'bgLowCache') { bg.anti_distill.low_cache_hit_ratio = parseFloat(t.value) || 0.10; setDirty(true); return; }
+        if (t.id === 'bgHighSingle') { bg.anti_distill.high_single_turn_ratio = parseFloat(t.value) || 0.75; setDirty(true); return; }
+        if (t.id === 'bgLowTool') { bg.anti_distill.low_tool_usage_ratio = parseFloat(t.value) || 0.15; setDirty(true); return; }
+        if (t.id === 'bgWarnScore') { bg.thresholds.warn_score = parseInt(t.value, 10) || 40; setDirty(true); return; }
+        if (t.id === 'bgDegradeScore') { bg.thresholds.degrade_score = parseInt(t.value, 10) || 65; setDirty(true); return; }
+        if (t.id === 'bgBlockScore') { bg.thresholds.block_score = parseInt(t.value, 10) || 85; setDirty(true); return; }
+        if (t.id === 'bgAutoBanMin') { bg.thresholds.auto_ban_minutes = parseInt(t.value, 10) || 0; setDirty(true); return; }
+        if (t.id === 'alertEnabled') { al.enabled = t.checked; setDirty(true); return; }
+        if (t.id === 'alertWebhookURL') { al.webhook_url = t.value.trim(); setDirty(true); return; }
+        if (t.id === 'alertMinLevel') { al.min_level = t.value; setDirty(true); return; }
+        if (t.id === 'alertCooldown') { al.cooldown_seconds = parseInt(t.value, 10) || 300; setDirty(true); return; }
+        if (t.id === 'riskFilterLevel') { loadRiskCallers().catch(() => {}); return; }
 
         if (t.dataset.dkClient) {
           currentConfig.defaults.key_policy.allowed_clients = toggleListItem(currentConfig.defaults.key_policy.allowed_clients, t.dataset.client, t.checked);
@@ -1591,6 +1977,23 @@
           document.querySelectorAll('.tab-btn').forEach((b) => b.classList.toggle('active', b === t));
           document.querySelectorAll('.tab-panel').forEach((p) => p.classList.toggle('hidden', p.id !== 'tab-' + t.dataset.tab));
           if (t.dataset.tab === 'audit') loadEvents().catch(() => {});
+          if (t.dataset.tab === 'behavior') loadRiskCallers().catch(() => {});
+          return;
+        }
+        if (t.dataset.riskAct) {
+          const act = t.dataset.riskAct;
+          const caller = t.dataset.caller;
+          if (!caller) return;
+          if (act === 'ban' && !confirm('确认手动封禁调用方 ' + caller + '（默认 60 分钟）吗？')) return;
+          if (act === 'reset' && !confirm('确认重置调用方 ' + caller + ' 的历史风险画像与评分吗？')) return;
+          apiFetch(mgmtBase + '/risk/action', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ caller_id: caller, action: act, duration_minutes: 60 }),
+          }).then(() => {
+            showToast('操作成功：' + act + ' (' + caller + ')');
+            return loadAll(dirty);
+          }).catch((err) => showToast('操作失败：' + err.message, true));
           return;
         }
         if (t.dataset.toggleKey !== undefined) {
@@ -1706,6 +2109,25 @@
       $('refreshBtn').onclick = () => loadAll(dirty).then(() => showToast('状态已刷新')).catch((e) => showToast(e.message, true));
       $('reloadCpaKeysBtn').onclick = () => loadCpaAccessKeys().then(() => { renderCpaKeys(); showToast('已同步 CPA API Key 列表'); });
       $('reloadEventsBtn').onclick = () => loadEvents().catch((e) => showToast(e.message, true));
+      $('reloadRiskBtn').onclick = () => loadAll(dirty).then(() => showToast('风险大盘已刷新')).catch((e) => showToast(e.message, true));
+      $('riskFilterSearch').addEventListener('keydown', (e) => { if (e.key === 'Enter') loadRiskCallers().catch(() => {}); });
+      $('testAlertBtn').onclick = async () => {
+        const urlVal = $('alertWebhookURL').value.trim();
+        if (!urlVal) { showToast('请先填写 Webhook URL', true); return; }
+        $('testAlertBtn').disabled = true;
+        try {
+          await apiFetch(mgmtBase + '/alert/test', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ webhook_url: urlVal }),
+          });
+          showToast('测试告警已发送成功！请检查目标群聊或接收端。');
+        } catch (err) {
+          showToast('测试告警失败：' + err.message, true);
+        } finally {
+          $('testAlertBtn').disabled = false;
+        }
+      };
       ['filterProvider', 'filterKey'].forEach((id) => {
         $(id).addEventListener('keydown', (e) => { if (e.key === 'Enter') loadEvents().catch(() => {}); });
       });
@@ -1808,6 +2230,7 @@
         }
         const payload = {
           api_key: $('simApiKey').value.trim(),
+          client_ip: $('simClientIP') ? $('simClientIP').value.trim() : '',
           source_format: $('simSourceFormat').value,
           request_path: $('simPath').value.trim(),
           headers: headersObj,

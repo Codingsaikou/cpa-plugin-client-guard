@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"net/http"
+	"strconv"
 	"strings"
 
 	"github.com/MoeForge/moego/json"
@@ -11,6 +12,7 @@ import (
 
 type evalOutcome struct {
 	Event          AuditEvent
+	Behavior       *BehaviorEvalResult
 	Terminate      bool
 	TerminateScope string
 	StatusCode     int
@@ -68,7 +70,27 @@ func (e *engine) handleRequestComplete(raw []byte) ([]byte, error) {
 		}
 	}
 	if req.RequestID != "" {
+		if e.behavior != nil {
+			e.behavior.ReleaseRequestLeases(req.RequestID)
+		}
 		e.deleteRequestState(req.RequestID)
+	}
+	return okEnvelope(map[string]any{})
+}
+
+func (e *engine) handleUsageRecord(raw []byte) ([]byte, error) {
+	var rec pluginapi.UsageRecord
+	if len(raw) > 0 {
+		if errUnmarshal := json.Unmarshal(raw, &rec); errUnmarshal != nil {
+			return nil, fmt.Errorf("decode usage.handle: %w", errUnmarshal)
+		}
+	}
+	cfg := e.currentConfig()
+	if e.behavior != nil && cfg != nil {
+		if alertEvt := e.behavior.HandleUsage(cfg, rec); alertEvt != nil && e.alerts != nil {
+			alertEvt.PluginID = e.currentPluginID()
+			e.alerts.Enqueue(cfg.raw.Alerting, *alertEvt)
+		}
 	}
 	return okEnvelope(map[string]any{})
 }
@@ -170,7 +192,59 @@ func (e *engine) evaluateBeforeAuth(req rpcInterceptRequest, simulated bool) eva
 		Simulated:       simulated,
 	}
 
-	if !simulated {
+	// If v1 Rule A rejects immediately, skip acquiring concurrency slots.
+	if violation && effectiveAction == ActionReject {
+		if !simulated {
+			e.recordDecision(evt, true)
+			e.emitHostLog(req.HostCallbackID, evt)
+		}
+		return evalOutcome{
+			Event:          evt,
+			Terminate:      true,
+			TerminateScope: "request",
+			StatusCode:     cfg.raw.RejectStatus,
+			ResponseHeader: http.Header{"Content-Type": []string{"application/json; charset=utf-8"}},
+			ResponseBody:   buildRejectResponseBody(req.SourceFormat, cfg.raw.ErrorDetailMode, reason),
+		}
+	}
+
+	// Run v2 behavioral risk control (concurrency, multi-IP, anti-proxy, anti-distillation).
+	var bRes BehaviorEvalResult
+	var bResPtr *BehaviorEvalResult
+	if e.behavior != nil {
+		bRes = e.behavior.EvaluateBeforeAuth(cfg, req, apiKey, kMask, kFP, keyLabel, profile, simulated)
+		if bRes.Evaluated {
+			cpRes := bRes
+			bResPtr = &cpRes
+			evt.CallerID = bRes.CallerID
+			evt.ClientIP = bRes.ClientIP
+			evt.DeviceID = bRes.DeviceID
+			evt.RiskScore = bRes.RiskScore
+			evt.RiskLevel = bRes.RiskLevel
+			evt.RiskTags = bRes.RiskTags
+			if !simulated && bRes.AlertEvent != nil && e.alerts != nil {
+				bRes.AlertEvent.PluginID = e.currentPluginID()
+				e.alerts.Enqueue(cfg.raw.Alerting, *bRes.AlertEvent)
+			}
+		}
+	}
+
+	behaviorTriggered := bRes.Evaluated && (bRes.Terminate || bRes.EffectiveAction == ActionAudit || bRes.EffectiveAction == ActionDegrade || bRes.EffectiveAction == ActionRateLimit || bRes.EffectiveAction == ActionReject)
+	if !violation && behaviorTriggered {
+		evt.MatchedRule = bRes.RuleName
+		evt.RuleAction = bRes.RuleAction
+		evt.EffectiveAction = bRes.EffectiveAction
+		evt.Reason = bRes.Reason
+	} else if violation && bRes.Terminate {
+		// Hard behavior block/rate-limit takes precedence over a v1 audit warning.
+		evt.MatchedRule = bRes.RuleName
+		evt.RuleAction = bRes.RuleAction
+		evt.EffectiveAction = bRes.EffectiveAction
+		evt.Reason = bRes.Reason
+	}
+
+	recorded := violation || behaviorTriggered
+	if !simulated && !bRes.Terminate {
 		e.putRequestState(req.RequestID, cachedRequestState{
 			apiKey:              apiKey,
 			keyMask:             kMask,
@@ -181,30 +255,45 @@ func (e *engine) evaluateBeforeAuth(req rpcInterceptRequest, simulated bool) eva
 			profilesByLevel:     profilesByLevel,
 			requestedModel:      req.RequestedModel,
 			entryProtocol:       profile.EntryProtocol,
-			beforeEventRecorded: violation,
+			beforeEventRecorded: recorded,
+			callerID:            bRes.CallerID,
+			clientIP:            bRes.ClientIP,
+			deviceID:            bRes.DeviceID,
+			riskScore:           bRes.RiskScore,
+			riskLevel:           bRes.RiskLevel,
+			riskTags:            bRes.RiskTags,
+			riskDegraded:        bRes.DegradeOAuth,
 		})
 	}
 
-	if !violation {
-		return evalOutcome{Event: evt}
-	}
-
-	if !simulated {
+	if recorded && !simulated {
 		e.recordDecision(evt, true)
 		e.emitHostLog(req.HostCallbackID, evt)
 	}
 
-	if effectiveAction == ActionReject {
+	if bRes.Terminate {
+		respHdr := http.Header{"Content-Type": []string{"application/json; charset=utf-8"}}
+		var respBody []byte
+		if bRes.StatusCode == http.StatusTooManyRequests {
+			if bRes.RetryAfterSeconds > 0 {
+				respHdr.Set("Retry-After", strconv.Itoa(bRes.RetryAfterSeconds))
+			}
+			respBody = buildRateLimitResponseBody(req.SourceFormat, cfg.raw.ErrorDetailMode, bRes.Reason)
+		} else {
+			respBody = buildRejectResponseBody(req.SourceFormat, cfg.raw.ErrorDetailMode, bRes.Reason)
+		}
 		return evalOutcome{
 			Event:          evt,
+			Behavior:       bResPtr,
 			Terminate:      true,
 			TerminateScope: "request",
-			StatusCode:     cfg.raw.RejectStatus,
-			ResponseHeader: http.Header{"Content-Type": []string{"application/json; charset=utf-8"}},
-			ResponseBody:   buildRejectResponseBody(req.SourceFormat, cfg.raw.ErrorDetailMode, reason),
+			StatusCode:     bRes.StatusCode,
+			ResponseHeader: respHdr,
+			ResponseBody:   respBody,
 		}
 	}
-	return evalOutcome{Event: evt}
+
+	return evalOutcome{Event: evt, Behavior: bResPtr}
 }
 
 func (e *engine) evaluateAfterAuth(req rpcInterceptRequest, simulated bool) evalOutcome {
@@ -271,6 +360,32 @@ func (e *engine) evaluateAfterAuth(req rpcInterceptRequest, simulated bool) eval
 	}
 	if targetAuthType == "" {
 		targetAuthType = "unknown"
+	}
+
+	// Evaluate v2 AfterAuth controls (risk-degraded OAuth eviction + per-OAuth concurrency cap)
+	// before allowing an OAuth credential to execute.
+	if e.behavior != nil {
+		bTrig, bScope, bRule, bEffAction, bReason := e.behavior.CheckAfterAuth(
+			cfg, req.RequestID, cached.callerID, selectedAuthID, targetAuthType,
+			cached.riskDegraded, cached.riskScore, cached.riskTags, simulated,
+		)
+		if bTrig {
+			bEvt := e.buildAfterEvent(cfg, req, cached, cached.profile, targetProvider, selectedAuthID, targetAuthType, bRule, ActionFallback, bEffAction, bReason, simulated)
+			if !simulated {
+				e.recordDecision(bEvt, true)
+				e.emitHostLog(req.HostCallbackID, bEvt)
+			}
+			if bEffAction == ActionFallback && bScope == "credential" {
+				return evalOutcome{
+					Event:          bEvt,
+					Terminate:      true,
+					TerminateScope: "credential",
+					StatusCode:     http.StatusTooManyRequests,
+					ResponseHeader: http.Header{"Content-Type": []string{"application/json; charset=utf-8"}},
+					ResponseBody:   buildRateLimitResponseBody(req.SourceFormat, cfg.raw.ErrorDetailMode, bReason+" (no compatible fallback credential available)"),
+				}
+			}
+		}
 	}
 
 	// Honor explicit key-level bypass of upstream consistency checks.
@@ -350,6 +465,9 @@ func (e *engine) evaluateAfterAuth(req rpcInterceptRequest, simulated bool) eval
 
 	switch effectiveAction {
 	case ActionReject:
+		if !simulated && e.behavior != nil && req.RequestID != "" {
+			e.behavior.ReleaseRequestLeases(req.RequestID)
+		}
 		return evalOutcome{
 			Event:          evt,
 			Terminate:      true,
@@ -359,6 +477,11 @@ func (e *engine) evaluateAfterAuth(req rpcInterceptRequest, simulated bool) eval
 			ResponseBody:   buildRejectResponseBody(req.SourceFormat, cfg.raw.ErrorDetailMode, reason),
 		}
 	case ActionFallback:
+		if !simulated && e.behavior != nil && req.RequestID != "" {
+			e.behavior.mu.Lock()
+			e.behavior.releaseAuthLeaseLocked(req.RequestID)
+			e.behavior.mu.Unlock()
+		}
 		return evalOutcome{
 			Event:          evt,
 			Terminate:      true,
@@ -405,6 +528,12 @@ func (e *engine) buildAfterEvent(
 		RuleAction:      ruleAction,
 		EffectiveAction: effectiveAction,
 		Reason:          reason,
+		CallerID:        cached.callerID,
+		ClientIP:        cached.clientIP,
+		DeviceID:        cached.deviceID,
+		RiskScore:       cached.riskScore,
+		RiskLevel:       cached.riskLevel,
+		RiskTags:        cached.riskTags,
 		Simulated:       simulated,
 	}
 }
@@ -493,6 +622,47 @@ func buildRejectResponseBody(sourceFormat, detailMode, reason string) []byte {
 	encoded, errMarshal := json.Marshal(payload)
 	if errMarshal != nil {
 		return []byte(`{"error":{"message":"Access denied by client consistency policy.","type":"permission_error"}}`)
+	}
+	return encoded
+}
+
+func buildRateLimitResponseBody(sourceFormat, detailMode, reason string) []byte {
+	msg := "Too many requests: rate or concurrency limit exceeded."
+	if detailMode == ErrorDetailDetailed && strings.TrimSpace(reason) != "" {
+		msg = "Client guard rate limit: " + reason
+	}
+
+	proto := strings.ToLower(strings.TrimSpace(sourceFormat))
+	var payload any
+	switch proto {
+	case "claude":
+		payload = map[string]any{
+			"type": "error",
+			"error": map[string]any{
+				"type":    "rate_limit_error",
+				"message": msg,
+			},
+		}
+	case "gemini", "interactions":
+		payload = map[string]any{
+			"error": map[string]any{
+				"code":    429,
+				"message": msg,
+				"status":  "RESOURCE_EXHAUSTED",
+			},
+		}
+	default:
+		payload = map[string]any{
+			"error": map[string]any{
+				"message": msg,
+				"type":    "rate_limit_error",
+				"code":    "rate_limit_exceeded",
+			},
+		}
+	}
+	encoded, errMarshal := json.Marshal(payload)
+	if errMarshal != nil {
+		return []byte(`{"error":{"message":"Too many requests: rate or concurrency limit exceeded.","type":"rate_limit_error"}}`)
 	}
 	return encoded
 }

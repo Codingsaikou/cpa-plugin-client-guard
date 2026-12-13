@@ -33,8 +33,8 @@ func TestManagementRegisterAndRoutes(t *testing.T) {
 	if len(regResp.Resources) != 1 || regResp.Resources[0].Path != "/ui" {
 		t.Fatalf("unexpected resources: %+v", regResp.Resources)
 	}
-	if len(regResp.Routes) != 6 {
-		t.Fatalf("expected 6 management routes, got %d", len(regResp.Routes))
+	if len(regResp.Routes) != 9 {
+		t.Fatalf("expected 9 management routes, got %d", len(regResp.Routes))
 	}
 
 	// Verify static UI shell serves HTML without leaking any secrets.

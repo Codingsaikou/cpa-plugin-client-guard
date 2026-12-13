@@ -45,36 +45,51 @@ type AuditEvent struct {
 	RuleAction      string     `json:"rule_action"`
 	EffectiveAction string     `json:"effective_action"`
 	Reason          string     `json:"reason,omitempty"`
+	CallerID        string     `json:"caller_id,omitempty"`
+	ClientIP        string     `json:"client_ip,omitempty"`
+	DeviceID        string     `json:"device_id,omitempty"`
+	RiskScore       int        `json:"risk_score,omitempty"`
+	RiskLevel       string     `json:"risk_level,omitempty"`
+	RiskTags        []string   `json:"risk_tags,omitempty"`
 	Simulated       bool       `json:"simulated,omitempty"`
 }
 
 // RuntimeStatus summarizes live counters and active configuration metadata.
 type RuntimeStatus struct {
-	PluginID        string           `json:"plugin_id"`
-	PluginName      string           `json:"plugin_name"`
-	Version         string           `json:"version"`
-	GlobalMode      string           `json:"global_mode"`
-	DetectionLevel  string           `json:"detection_level"`
-	ErrorDetailMode string           `json:"error_detail_mode"`
-	RejectStatus    int              `json:"reject_status_code"`
-	AuditBufferSize int              `json:"audit_buffer_size"`
-	KeyRuleCount    int              `json:"key_rule_count"`
-	KeyGroupCount   int              `json:"key_group_count"`
-	UpstreamCount   int              `json:"upstream_rule_count"`
-	ActiveRequests  int              `json:"active_requests"`
-	Counters        RuntimeCounters  `json:"counters"`
-	ByClient        map[string]int64 `json:"by_client"`
-	ByProvider      map[string]int64 `json:"by_provider"`
+	PluginID             string           `json:"plugin_id"`
+	PluginName           string           `json:"plugin_name"`
+	Version              string           `json:"version"`
+	GlobalMode           string           `json:"global_mode"`
+	BehaviorGuardEnabled bool             `json:"behavior_guard_enabled"`
+	BehaviorGuardMode    string           `json:"behavior_guard_mode"`
+	DetectionLevel       string           `json:"detection_level"`
+	ErrorDetailMode      string           `json:"error_detail_mode"`
+	RejectStatus         int              `json:"reject_status_code"`
+	AuditBufferSize      int              `json:"audit_buffer_size"`
+	KeyRuleCount         int              `json:"key_rule_count"`
+	KeyGroupCount        int              `json:"key_group_count"`
+	UpstreamCount        int              `json:"upstream_rule_count"`
+	ActiveRequests       int              `json:"active_requests"`
+	InFlightCalls        int              `json:"in_flight_calls"`
+	TrackedCallers       int              `json:"tracked_callers"`
+	HighRiskCallers      int              `json:"high_risk_callers"`
+	BannedCallers        int              `json:"banned_callers"`
+	Counters             RuntimeCounters  `json:"counters"`
+	ByClient             map[string]int64 `json:"by_client"`
+	ByProvider           map[string]int64 `json:"by_provider"`
 }
 
 // RuntimeCounters tracks aggregate policy decisions.
 type RuntimeCounters struct {
-	Total    int64 `json:"total"`
-	Allowed  int64 `json:"allowed"`
-	Audited  int64 `json:"audited"`
-	Rejected int64 `json:"rejected"`
-	Fallback int64 `json:"fallback"`
-	Bypassed int64 `json:"bypassed"`
+	Total       int64 `json:"total"`
+	Allowed     int64 `json:"allowed"`
+	Audited     int64 `json:"audited"`
+	Rejected    int64 `json:"rejected"`
+	Fallback    int64 `json:"fallback"`
+	Bypassed    int64 `json:"bypassed"`
+	RateLimited int64 `json:"rate_limited"`
+	Degraded    int64 `json:"degraded"`
+	RiskBlocked int64 `json:"risk_blocked"`
 }
 
 type cachedRequestState struct {
@@ -89,6 +104,13 @@ type cachedRequestState struct {
 	requestedModel      string
 	entryProtocol       string
 	beforeEventRecorded bool
+	callerID            string
+	clientIP            string
+	deviceID            string
+	riskScore           int
+	riskLevel           string
+	riskTags            []string
+	riskDegraded        bool
 }
 
 func (s cachedRequestState) profileForLevel(level string) ClientProfile {
@@ -114,6 +136,8 @@ type engine struct {
 	pluginID atomic.Value
 	host     *hostClient
 	nowFunc  func() time.Time
+	behavior *behaviorTracker
+	alerts   *alertDispatcher
 
 	reqMu     sync.RWMutex
 	reqCache  map[string]cachedRequestState
@@ -146,6 +170,9 @@ func newGuardEngine(host *hostClient) *engine {
 		byClient:   make(map[string]int64),
 		byProvider: make(map[string]int64),
 	}
+	clockFn := func() time.Time { return e.now() }
+	e.behavior = newBehaviorTracker(clockFn)
+	e.alerts = newAlertDispatcher(clockFn)
 	e.cfg.Store(compiled)
 	e.pluginID.Store(pluginDisplayName)
 	return e
@@ -204,6 +231,12 @@ func (e *engine) applyCompiledConfig(compiled *compiledConfig) {
 }
 
 func (e *engine) Shutdown() {
+	if e.alerts != nil {
+		e.alerts.Shutdown()
+	}
+	if e.behavior != nil {
+		e.behavior.ClearAll()
+	}
 	e.reqMu.Lock()
 	e.reqCache = make(map[string]cachedRequestState)
 	e.reqMu.Unlock()
@@ -360,8 +393,17 @@ func (e *engine) recordDecision(evt AuditEvent, storeEvent bool) {
 		e.counters.Audited++
 	case ActionReject:
 		e.counters.Rejected++
+		if strings.HasPrefix(evt.MatchedRule, "behavior:") {
+			e.counters.RiskBlocked++
+		}
 	case ActionFallback:
 		e.counters.Fallback++
+	case ActionRateLimit:
+		e.counters.RateLimited++
+		e.counters.Rejected++
+	case ActionDegrade:
+		e.counters.Degraded++
+		e.counters.Audited++
 	case GlobalModeBypass:
 		e.counters.Bypassed++
 	}
@@ -419,8 +461,13 @@ func (e *engine) getStatus() RuntimeStatus {
 		ByClient:       byClient,
 		ByProvider:     byProvider,
 	}
+	if e.behavior != nil {
+		status.InFlightCalls, status.TrackedCallers, status.HighRiskCallers, status.BannedCallers = e.behavior.SummaryCounts(cfg)
+	}
 	if cfg != nil {
 		status.GlobalMode = cfg.raw.GlobalMode
+		status.BehaviorGuardEnabled = cfg.raw.BehaviorGuard.Enabled
+		status.BehaviorGuardMode = cfg.raw.BehaviorGuard.Mode
 		status.DetectionLevel = cfg.raw.DetectionLevel
 		status.ErrorDetailMode = cfg.raw.ErrorDetailMode
 		status.RejectStatus = cfg.raw.RejectStatus

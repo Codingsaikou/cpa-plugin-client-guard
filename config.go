@@ -2,6 +2,8 @@ package main
 
 import (
 	"fmt"
+	"net"
+	"net/url"
 	"strings"
 
 	"github.com/MoeForge/moego/regexp"
@@ -11,20 +13,31 @@ import (
 
 const (
 	pluginDisplayName = "client-guard"
-	pluginVersion     = "1.0.0"
+	pluginVersion     = "2.0.0"
 
 	GlobalModeAudit   = "audit"
 	GlobalModeEnforce = "enforce"
 	GlobalModeBypass  = "bypass"
 
+	BehaviorModeAudit   = "audit"
+	BehaviorModeEnforce = "enforce"
+	BehaviorModeOff     = "off"
+
+	RiskLevelNormal  = "normal"
+	RiskLevelWarn    = "warn"
+	RiskLevelDegrade = "degrade"
+	RiskLevelBlock   = "block"
+
 	DetectionLoose    = "loose"
 	DetectionStandard = "standard"
 	DetectionStrict   = "strict"
 
-	ActionAllow    = "allow"
-	ActionAudit    = "audit"
-	ActionReject   = "reject"
-	ActionFallback = "fallback"
+	ActionAllow     = "allow"
+	ActionAudit     = "audit"
+	ActionReject    = "reject"
+	ActionFallback  = "fallback"
+	ActionRateLimit = "rate_limit"
+	ActionDegrade   = "degrade"
 
 	ScopeAll       = "all"
 	ScopeOAuthOnly = "oauth_only"
@@ -55,6 +68,84 @@ type PluginConfig struct {
 	UpstreamRules   map[string]UpstreamRule `yaml:"upstream_rules" json:"upstream_rules"`
 	CustomClients   []CustomClientRule      `yaml:"custom_clients,omitempty" json:"custom_clients,omitempty"`
 	CustomConflicts []CustomConflictRule    `yaml:"custom_conflicts,omitempty" json:"custom_conflicts,omitempty"`
+	BehaviorGuard   BehaviorGuardConfig     `yaml:"behavior_guard" json:"behavior_guard"`
+	Alerting        AlertingConfig          `yaml:"alerting" json:"alerting"`
+}
+
+// BehaviorGuardConfig configures v2 behavioral risk control: concurrency limits,
+// multi-IP sharing detection, sub-proxy detection, and passive anti-distillation scoring.
+type BehaviorGuardConfig struct {
+	Enabled           bool                `yaml:"enabled" json:"enabled"`
+	Mode              string              `yaml:"mode" json:"mode"`
+	CallerIDHeaders   []string            `yaml:"caller_id_headers,omitempty" json:"caller_id_headers,omitempty"`
+	TrustedIPHeaders  []string            `yaml:"trusted_ip_headers,omitempty" json:"trusted_ip_headers,omitempty"`
+	WhitelistCallers  []string            `yaml:"whitelist_callers,omitempty" json:"whitelist_callers,omitempty"`
+	MaxTrackedCallers int                 `yaml:"max_tracked_callers" json:"max_tracked_callers"`
+	Concurrency       ConcurrencyConfig   `yaml:"concurrency" json:"concurrency"`
+	MultiIP           MultiIPConfig       `yaml:"multi_ip" json:"multi_ip"`
+	AntiProxy         AntiProxyConfig     `yaml:"anti_proxy" json:"anti_proxy"`
+	AntiDistill       AntiDistillConfig   `yaml:"anti_distill" json:"anti_distill"`
+	Thresholds        RiskThresholdConfig `yaml:"thresholds" json:"thresholds"`
+}
+
+// ConcurrencyConfig controls per-caller in-flight concurrency, sliding RPM/burst, and per-OAuth caps.
+type ConcurrencyConfig struct {
+	Enabled                 bool `yaml:"enabled" json:"enabled"`
+	CallerMaxConcurrency    int  `yaml:"caller_max_concurrency" json:"caller_max_concurrency"`
+	DegradedMaxConcurrency  int  `yaml:"degraded_max_concurrency" json:"degraded_max_concurrency"`
+	CallerMaxRPM            int  `yaml:"caller_max_rpm" json:"caller_max_rpm"`
+	CallerMaxBurst10s       int  `yaml:"caller_max_burst_10s" json:"caller_max_burst_10s"`
+	OAuthAuthMaxConcurrency int  `yaml:"oauth_auth_max_concurrency" json:"oauth_auth_max_concurrency"`
+	LeaseTTLSeconds         int  `yaml:"lease_ttl_seconds" json:"lease_ttl_seconds"`
+	RetryAfterSeconds       int  `yaml:"retry_after_seconds" json:"retry_after_seconds"`
+}
+
+// MultiIPConfig detects concurrent overlapping multi-subnet sharing while allowing serial roaming.
+type MultiIPConfig struct {
+	Enabled                bool `yaml:"enabled" json:"enabled"`
+	WindowMinutes          int  `yaml:"window_minutes" json:"window_minutes"`
+	OverlapSeconds         int  `yaml:"overlap_seconds" json:"overlap_seconds"`
+	WarnConcurrentSubnets  int  `yaml:"warn_concurrent_subnets" json:"warn_concurrent_subnets"`
+	AbuseConcurrentSubnets int  `yaml:"abuse_concurrent_subnets" json:"abuse_concurrent_subnets"`
+}
+
+// AntiProxyConfig detects sub-proxying/reselling via device_id explosion, UA drift, headers, and IDC CIDRs.
+type AntiProxyConfig struct {
+	Enabled            bool     `yaml:"enabled" json:"enabled"`
+	MaxDeviceIDs24h    int      `yaml:"max_device_ids_24h" json:"max_device_ids_24h"`
+	MaxUAVariants10m   int      `yaml:"max_ua_variants_10m" json:"max_ua_variants_10m"`
+	DetectProxyHeaders bool     `yaml:"detect_proxy_headers" json:"detect_proxy_headers"`
+	DatacenterCIDRs    []string `yaml:"datacenter_cidrs,omitempty" json:"datacenter_cidrs,omitempty"`
+}
+
+// AntiDistillConfig scores suspected model distillation / bulk scraping passively without altering responses.
+type AntiDistillConfig struct {
+	Enabled              bool    `yaml:"enabled" json:"enabled"`
+	MinSamples           int     `yaml:"min_samples" json:"min_samples"`
+	WindowSize           int     `yaml:"window_size" json:"window_size"`
+	LowCacheHitRatio     float64 `yaml:"low_cache_hit_ratio" json:"low_cache_hit_ratio"`
+	HighSingleTurnRatio  float64 `yaml:"high_single_turn_ratio" json:"high_single_turn_ratio"`
+	LowToolUsageRatio    float64 `yaml:"low_tool_usage_ratio" json:"low_tool_usage_ratio"`
+	LowIntervalCV        float64 `yaml:"low_interval_cv" json:"low_interval_cv"`
+	MaxActiveHours24h    int     `yaml:"max_active_hours_24h" json:"max_active_hours_24h"`
+	HighOutputInputRatio float64 `yaml:"high_output_input_ratio" json:"high_output_input_ratio"`
+}
+
+// RiskThresholdConfig maps aggregate 0-100 risk scores to tiered actions and auto-ban durations.
+type RiskThresholdConfig struct {
+	WarnScore         int `yaml:"warn_score" json:"warn_score"`
+	DegradeScore      int `yaml:"degrade_score" json:"degrade_score"`
+	BlockScore        int `yaml:"block_score" json:"block_score"`
+	AutoBanMinutes    int `yaml:"auto_ban_minutes" json:"auto_ban_minutes"`
+	ScoreDecayMinutes int `yaml:"score_decay_minutes" json:"score_decay_minutes"`
+}
+
+// AlertingConfig configures asynchronous webhook alerting (Feishu/Lark cards or generic JSON).
+type AlertingConfig struct {
+	Enabled         bool   `yaml:"enabled" json:"enabled"`
+	WebhookURL      string `yaml:"webhook_url,omitempty" json:"webhook_url,omitempty"`
+	MinLevel        string `yaml:"min_level" json:"min_level"`
+	CooldownSeconds int    `yaml:"cooldown_seconds" json:"cooldown_seconds"`
 }
 
 // DefaultPolicyConfig defines fallback policies when no explicit key or provider rule matches.
@@ -150,6 +241,12 @@ type compiledUpstreamRule struct {
 	action          string
 }
 
+type compiledBehaviorGuard struct {
+	cfg            BehaviorGuardConfig
+	whitelistSet   map[string]struct{}
+	datacenterNets []*net.IPNet
+}
+
 // compiledConfig holds an immutable, pre-indexed view of PluginConfig for lock-free reads.
 type compiledConfig struct {
 	raw             PluginConfig
@@ -159,6 +256,69 @@ type compiledConfig struct {
 	upstreamRules   map[string]*compiledUpstreamRule
 	defaultUpstream *compiledUpstreamRule
 	customClients   []compiledCustomClient
+	behavior        compiledBehaviorGuard
+}
+
+func defaultBehaviorGuardConfig() BehaviorGuardConfig {
+	return BehaviorGuardConfig{
+		Enabled:           true,
+		Mode:              BehaviorModeAudit,
+		CallerIDHeaders:   []string{"X-Guard-Caller-Id"},
+		TrustedIPHeaders:  []string{"X-Guard-Real-IP", "CF-Connecting-IP", "X-Real-IP", "X-Forwarded-For"},
+		WhitelistCallers:  []string{},
+		MaxTrackedCallers: 5000,
+		Concurrency: ConcurrencyConfig{
+			Enabled:                 true,
+			CallerMaxConcurrency:    8,
+			DegradedMaxConcurrency:  2,
+			CallerMaxRPM:            60,
+			CallerMaxBurst10s:       20,
+			OAuthAuthMaxConcurrency: 4,
+			LeaseTTLSeconds:         900,
+			RetryAfterSeconds:       5,
+		},
+		MultiIP: MultiIPConfig{
+			Enabled:                true,
+			WindowMinutes:          10,
+			OverlapSeconds:         60,
+			WarnConcurrentSubnets:  2,
+			AbuseConcurrentSubnets: 3,
+		},
+		AntiProxy: AntiProxyConfig{
+			Enabled:            true,
+			MaxDeviceIDs24h:    3,
+			MaxUAVariants10m:   3,
+			DetectProxyHeaders: true,
+			DatacenterCIDRs:    []string{},
+		},
+		AntiDistill: AntiDistillConfig{
+			Enabled:              true,
+			MinSamples:           20,
+			WindowSize:           50,
+			LowCacheHitRatio:     0.10,
+			HighSingleTurnRatio:  0.75,
+			LowToolUsageRatio:    0.15,
+			LowIntervalCV:        0.25,
+			MaxActiveHours24h:    18,
+			HighOutputInputRatio: 0.60,
+		},
+		Thresholds: RiskThresholdConfig{
+			WarnScore:         40,
+			DegradeScore:      65,
+			BlockScore:        85,
+			AutoBanMinutes:    30,
+			ScoreDecayMinutes: 60,
+		},
+	}
+}
+
+func defaultAlertingConfig() AlertingConfig {
+	return AlertingConfig{
+		Enabled:         false,
+		WebhookURL:      "",
+		MinLevel:        RiskLevelDegrade,
+		CooldownSeconds: 300,
+	}
 }
 
 // defaultPluginConfig returns the safe default configuration (global_mode: audit).
@@ -206,6 +366,8 @@ func defaultPluginConfig() PluginConfig {
 				Action:          ActionAllow,
 			},
 		},
+		BehaviorGuard: defaultBehaviorGuardConfig(),
+		Alerting:      defaultAlertingConfig(),
 	}
 }
 
@@ -453,8 +615,192 @@ func compileConfig(cfg PluginConfig) (*compiledConfig, error) {
 		out.customClients = append(out.customClients, entry)
 	}
 
+	compiledBehavior, errBehavior := compileBehaviorGuardConfig(&cfg.BehaviorGuard)
+	if errBehavior != nil {
+		return nil, errBehavior
+	}
+	out.behavior = compiledBehavior
+
+	if errAlert := normalizeAndValidateAlertingConfig(&cfg.Alerting); errAlert != nil {
+		return nil, errAlert
+	}
+
 	out.raw = cfg
 	return out, nil
+}
+
+func compileBehaviorGuardConfig(bg *BehaviorGuardConfig) (compiledBehaviorGuard, error) {
+	defaults := defaultBehaviorGuardConfig()
+	bg.Mode = normalizeEnum(bg.Mode, defaults.Mode)
+	if !isValidBehaviorMode(bg.Mode) {
+		return compiledBehaviorGuard{}, fmt.Errorf("invalid behavior_guard.mode %q (expected audit, enforce, or off)", bg.Mode)
+	}
+	if bg.CallerIDHeaders = normalizeStringSlice(bg.CallerIDHeaders); len(bg.CallerIDHeaders) == 0 {
+		bg.CallerIDHeaders = append([]string(nil), defaults.CallerIDHeaders...)
+	}
+	if bg.TrustedIPHeaders = normalizeStringSlice(bg.TrustedIPHeaders); len(bg.TrustedIPHeaders) == 0 {
+		bg.TrustedIPHeaders = append([]string(nil), defaults.TrustedIPHeaders...)
+	}
+	bg.WhitelistCallers = normalizeStringSlice(bg.WhitelistCallers)
+	if bg.WhitelistCallers == nil {
+		bg.WhitelistCallers = []string{}
+	}
+	if bg.MaxTrackedCallers <= 0 {
+		bg.MaxTrackedCallers = defaults.MaxTrackedCallers
+	}
+	if bg.MaxTrackedCallers > 100000 {
+		bg.MaxTrackedCallers = 100000
+	}
+
+	// Concurrency defaults & bounds.
+	c := &bg.Concurrency
+	if c.CallerMaxConcurrency < 0 {
+		return compiledBehaviorGuard{}, fmt.Errorf("behavior_guard.concurrency.caller_max_concurrency must be >= 0")
+	}
+	if c.DegradedMaxConcurrency <= 0 {
+		c.DegradedMaxConcurrency = defaults.Concurrency.DegradedMaxConcurrency
+	}
+	if c.CallerMaxRPM < 0 || c.CallerMaxBurst10s < 0 || c.OAuthAuthMaxConcurrency < 0 {
+		return compiledBehaviorGuard{}, fmt.Errorf("behavior_guard.concurrency limits must be >= 0")
+	}
+	if c.LeaseTTLSeconds <= 0 {
+		c.LeaseTTLSeconds = defaults.Concurrency.LeaseTTLSeconds
+	}
+	if c.RetryAfterSeconds <= 0 {
+		c.RetryAfterSeconds = defaults.Concurrency.RetryAfterSeconds
+	}
+
+	// Multi-IP defaults & bounds.
+	m := &bg.MultiIP
+	if m.WindowMinutes <= 0 {
+		m.WindowMinutes = defaults.MultiIP.WindowMinutes
+	}
+	if m.OverlapSeconds <= 0 {
+		m.OverlapSeconds = defaults.MultiIP.OverlapSeconds
+	}
+	if m.WarnConcurrentSubnets <= 0 {
+		m.WarnConcurrentSubnets = defaults.MultiIP.WarnConcurrentSubnets
+	}
+	if m.AbuseConcurrentSubnets <= 0 {
+		m.AbuseConcurrentSubnets = defaults.MultiIP.AbuseConcurrentSubnets
+	}
+	if m.AbuseConcurrentSubnets < m.WarnConcurrentSubnets {
+		m.AbuseConcurrentSubnets = m.WarnConcurrentSubnets
+	}
+
+	// Anti-proxy defaults & CIDR parsing.
+	p := &bg.AntiProxy
+	if p.MaxDeviceIDs24h <= 0 {
+		p.MaxDeviceIDs24h = defaults.AntiProxy.MaxDeviceIDs24h
+	}
+	if p.MaxUAVariants10m <= 0 {
+		p.MaxUAVariants10m = defaults.AntiProxy.MaxUAVariants10m
+	}
+	p.DatacenterCIDRs = normalizeStringSlice(p.DatacenterCIDRs)
+	if p.DatacenterCIDRs == nil {
+		p.DatacenterCIDRs = []string{}
+	}
+	parsedNets := make([]*net.IPNet, 0, len(p.DatacenterCIDRs))
+	for i, rawCIDR := range p.DatacenterCIDRs {
+		if !strings.Contains(rawCIDR, "/") {
+			if ip := net.ParseIP(rawCIDR); ip != nil {
+				if ip.To4() != nil {
+					rawCIDR += "/32"
+				} else {
+					rawCIDR += "/128"
+				}
+			}
+		}
+		_, ipNet, errCIDR := net.ParseCIDR(rawCIDR)
+		if errCIDR != nil {
+			return compiledBehaviorGuard{}, fmt.Errorf("behavior_guard.anti_proxy.datacenter_cidrs[%d] (%q): %w", i, rawCIDR, errCIDR)
+		}
+		parsedNets = append(parsedNets, ipNet)
+	}
+
+	// Anti-distillation defaults & bounds.
+	d := &bg.AntiDistill
+	if d.MinSamples <= 0 {
+		d.MinSamples = defaults.AntiDistill.MinSamples
+	}
+	if d.WindowSize <= 0 {
+		d.WindowSize = defaults.AntiDistill.WindowSize
+	}
+	if d.WindowSize < d.MinSamples {
+		d.WindowSize = d.MinSamples
+	}
+	if d.WindowSize > 500 {
+		d.WindowSize = 500
+	}
+	if d.LowCacheHitRatio <= 0 || d.LowCacheHitRatio > 1 {
+		d.LowCacheHitRatio = defaults.AntiDistill.LowCacheHitRatio
+	}
+	if d.HighSingleTurnRatio <= 0 || d.HighSingleTurnRatio > 1 {
+		d.HighSingleTurnRatio = defaults.AntiDistill.HighSingleTurnRatio
+	}
+	if d.LowToolUsageRatio <= 0 || d.LowToolUsageRatio > 1 {
+		d.LowToolUsageRatio = defaults.AntiDistill.LowToolUsageRatio
+	}
+	if d.LowIntervalCV <= 0 || d.LowIntervalCV > 2 {
+		d.LowIntervalCV = defaults.AntiDistill.LowIntervalCV
+	}
+	if d.MaxActiveHours24h <= 0 || d.MaxActiveHours24h > 24 {
+		d.MaxActiveHours24h = defaults.AntiDistill.MaxActiveHours24h
+	}
+	if d.HighOutputInputRatio <= 0 {
+		d.HighOutputInputRatio = defaults.AntiDistill.HighOutputInputRatio
+	}
+
+	// Risk thresholds.
+	t := &bg.Thresholds
+	if t.WarnScore <= 0 {
+		t.WarnScore = defaults.Thresholds.WarnScore
+	}
+	if t.DegradeScore <= 0 {
+		t.DegradeScore = defaults.Thresholds.DegradeScore
+	}
+	if t.BlockScore <= 0 {
+		t.BlockScore = defaults.Thresholds.BlockScore
+	}
+	if t.WarnScore >= t.DegradeScore || t.DegradeScore >= t.BlockScore || t.BlockScore > 100 {
+		return compiledBehaviorGuard{}, fmt.Errorf("behavior_guard.thresholds must satisfy 0 < warn_score (%d) < degrade_score (%d) < block_score (%d) <= 100", t.WarnScore, t.DegradeScore, t.BlockScore)
+	}
+	if t.AutoBanMinutes < 0 {
+		t.AutoBanMinutes = defaults.Thresholds.AutoBanMinutes
+	}
+	if t.ScoreDecayMinutes <= 0 {
+		t.ScoreDecayMinutes = defaults.Thresholds.ScoreDecayMinutes
+	}
+
+	whitelist := make(map[string]struct{}, len(bg.WhitelistCallers))
+	for _, item := range bg.WhitelistCallers {
+		whitelist[strings.TrimSpace(item)] = struct{}{}
+	}
+
+	return compiledBehaviorGuard{
+		cfg:            *bg,
+		whitelistSet:   whitelist,
+		datacenterNets: parsedNets,
+	}, nil
+}
+
+func normalizeAndValidateAlertingConfig(ac *AlertingConfig) error {
+	defaults := defaultAlertingConfig()
+	ac.WebhookURL = strings.TrimSpace(ac.WebhookURL)
+	ac.MinLevel = normalizeEnum(ac.MinLevel, defaults.MinLevel)
+	if !isValidAlertLevel(ac.MinLevel) {
+		return fmt.Errorf("invalid alerting.min_level %q (expected warn, degrade, or block)", ac.MinLevel)
+	}
+	if ac.CooldownSeconds <= 0 {
+		ac.CooldownSeconds = defaults.CooldownSeconds
+	}
+	if ac.WebhookURL != "" {
+		parsed, errParse := url.Parse(ac.WebhookURL)
+		if errParse != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || strings.TrimSpace(parsed.Host) == "" {
+			return fmt.Errorf("invalid alerting.webhook_url %q (must be a valid http/https URL)", ac.WebhookURL)
+		}
+	}
+	return nil
 }
 
 func (c *compiledConfig) matchKeyRule(apiKey string) *compiledKeyRule {
@@ -563,6 +909,16 @@ func pluginConfigFields() []pluginapi.ConfigField {
 			Type:        pluginapi.ConfigFieldTypeArray,
 			Description: "Optional custom client detection definitions (UA regex / headers).",
 		},
+		{
+			Name:        "behavior_guard",
+			Type:        pluginapi.ConfigFieldTypeObject,
+			Description: "v2 behavioral risk control settings (concurrency, multi-IP, anti-proxy, anti-distillation).",
+		},
+		{
+			Name:        "alerting",
+			Type:        pluginapi.ConfigFieldTypeObject,
+			Description: "Optional asynchronous webhook alerting (Feishu/Lark cards or generic JSON).",
+		},
 	}
 }
 
@@ -640,4 +996,25 @@ func isValidUpstreamAction(v string) bool {
 
 func isValidScope(v string) bool {
 	return v == ScopeAll || v == ScopeOAuthOnly || v == ScopeOff
+}
+
+func isValidBehaviorMode(v string) bool {
+	return v == BehaviorModeAudit || v == BehaviorModeEnforce || v == BehaviorModeOff
+}
+
+func isValidAlertLevel(v string) bool {
+	return v == RiskLevelWarn || v == RiskLevelDegrade || v == RiskLevelBlock
+}
+
+func riskLevelRank(level string) int {
+	switch strings.ToLower(strings.TrimSpace(level)) {
+	case RiskLevelBlock:
+		return 3
+	case RiskLevelDegrade:
+		return 2
+	case RiskLevelWarn:
+		return 1
+	default:
+		return 0
+	}
 }

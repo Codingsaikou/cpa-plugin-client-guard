@@ -11,9 +11,15 @@ A native C ABI plugin for CLIProxyAPI v8 (`SchemaVersion = 10`) that detects dow
   - Built-in detectors for `claude-code`, `codex`, `gemini-cli`, and `generic`, plus configurable `custom_clients`.
   - Three strictness levels: `loose`, `standard` (aligned with CPA's native client detection including `/v1/messages/count_tokens` and Haiku helper requests), and `strict` (adds bounded cross-client prompt/tool conflict scanning to catch spoofed headers).
 - **Four Enforcement Actions**: `allow`, `audit` (observe-only logging), `reject` (protocol-adaptive HTTP `403`), and `fallback` (`TerminateScope: "credential"` to skip high-risk OAuth credentials without cooling them down).
-- **Embedded Management Console**:
+- **v2 Behavioral Risk Control Engine (`behavior_guard`)**:
+  - **Concurrency & Rate Limiting**: Per-caller in-flight concurrency slots, sliding RPM / 10s burst caps (HTTP `429` + `Retry-After`), and per-OAuth credential concurrency caps (`TerminateScope: "credential"` smooth fallback) with leak-safe lease reaping.
+  - **Multi-IP Concurrent Sharing Detection**: Tracks overlapping `/24` (IPv4) and `/48` (IPv6) subnets within a sliding window so normal serial roaming is never false-positived while concurrent multi-user sharing is caught immediately.
+  - **Sub-Proxy / Reselling Detection**: Detects `device_id` explosions (`metadata.user_id`), UA/client-type drift, downstream proxy headers (`Via`, `Forwarded`, `CF-Worker`, multi-hop public `X-Forwarded-For`), and configurable datacenter CIDRs.
+  - **Passive Anti-Distillation Scoring via `UsagePlugin`**: Uses CPA's native `usage.handle` hook (zero stream parsing overhead) to score low prompt cache hit ratios, high single-turn ratios, low tool usage, robotic request cadence, and output/input token inversion into a unified 0–100 risk score with tiered `warn` / `degrade` (evict off OAuth) / `block` + auto-ban actions.
+  - **Async Webhook Alerting**: Supports Feishu/Lark interactive cards (auto-detected) and generic JSON webhooks with per-caller cooldown deduplication.
+- **Embedded 5-Tab Management Console**:
   - Static UI shell served at `/v0/resource/plugins/client-guard/ui` (zero secrets in unauthenticated HTML).
-  - Authenticated runtime APIs under `/v0/management/plugins/client-guard/*` (`status`, `config`, `events`, `events/clear`, `credentials`, `simulate`).
+  - Authenticated runtime APIs under `/v0/management/plugins/client-guard/*` (`status`, `config`, `events`, `events/clear`, `credentials`, `simulate`, `risk/callers`, `risk/action`, `alert/test`).
   - Persists configuration directly to CPA's `config.yaml` via `/v8/management/config/plugins/configs/client-guard` with instant hot reload.
 
 ## Build & Test
