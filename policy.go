@@ -70,12 +70,124 @@ func (e *engine) handleRequestComplete(raw []byte) ([]byte, error) {
 		}
 	}
 	if req.RequestID != "" {
+		if cached, okCached := e.getRequestState(req.RequestID); okCached && !cached.terminatedLocally {
+			if req.StatusCode >= 400 || strings.TrimSpace(req.Error) != "" || strings.EqualFold(strings.TrimSpace(string(req.Outcome)), "error") {
+				e.recordUpstreamCompletion(req, cached)
+			}
+		}
 		if e.behavior != nil {
 			e.behavior.ReleaseRequestLeases(req.RequestID)
 		}
 		e.deleteRequestState(req.RequestID)
 	}
 	return okEnvelope(map[string]any{})
+}
+
+func (e *engine) recordUpstreamCompletion(req rpcCompletionRequest, cached cachedRequestState) {
+	cfg := e.currentConfig()
+	if cfg == nil || !cfg.raw.UpstreamMonitor.Enabled || e.upstream == nil {
+		return
+	}
+	inc, shouldIsolate := e.upstream.Record(cfg, e.currentNodeID(), req, cached)
+
+	autoIsolated := false
+	if shouldIsolate &&
+		cfg.raw.UpstreamMonitor.AutoIsolateEnabled &&
+		cfg.raw.GlobalMode == GlobalModeEnforce &&
+		cfg.raw.BehaviorGuard.Mode == BehaviorModeEnforce &&
+		inc.CallerID != "" &&
+		e.behavior != nil {
+		if _, whitelisted := cfg.behavior.whitelistSet[inc.CallerID]; !whitelisted {
+			dur := cfg.raw.UpstreamMonitor.IsolateDurationMinutes
+			if dur <= 0 {
+				dur = 10
+			}
+			banReason := fmt.Sprintf("auto-isolated: repeated upstream %s errors on %s (%s)", inc.Category, inc.TargetProvider, fallbackText(inc.TargetAuthID, "unknown-auth"))
+			if _, errBan := e.behavior.ApplyCallerAction(inc.CallerID, "ban", dur, banReason); errBan == nil {
+				autoIsolated = true
+				inc.AutoIsolated = true
+				e.upstream.MarkAutoIsolated(inc.ID)
+			}
+		}
+	}
+
+	// Persist poison, 4xx, and 5xx upstream failures into audit trail without double-counting total requests.
+	if inc.Category != UpstreamCategoryRateLimit {
+		effAction := "upstream_error"
+		riskLevel := RiskLevelWarn
+		if inc.Category == UpstreamCategoryPoison {
+			effAction = "upstream_poison"
+			riskLevel = RiskLevelBlock
+		}
+		reason := fmt.Sprintf("HTTP %d (%s): %s", inc.StatusCode, inc.Category, inc.ErrorSummary)
+		if autoIsolated {
+			reason += fmt.Sprintf(" [auto-isolated %dm]", cfg.raw.UpstreamMonitor.IsolateDurationMinutes)
+		}
+		evt := AuditEvent{
+			Timestamp:       inc.Timestamp,
+			RequestID:       req.RequestID,
+			TraceID:         req.TraceID,
+			Phase:           "complete",
+			GlobalMode:      cfg.raw.GlobalMode,
+			KeyMask:         cached.keyMask,
+			KeyFingerprint:  cached.keyFingerprint,
+			KeyLabel:        cached.keyLabel,
+			EntryProtocol:   cached.entryProtocol,
+			RequestedModel:  inc.RequestedModel,
+			UpstreamModel:   inc.UpstreamModel,
+			DetectedClient:  cached.profile.ClientType,
+			ClaimedClient:   cached.profile.ClaimedClient,
+			Subclient:       cached.profile.Subclient,
+			Confidence:      cached.profile.Confidence,
+			TargetProvider:  inc.TargetProvider,
+			TargetAuthID:    inc.TargetAuthID,
+			TargetAuthType:  inc.TargetAuthType,
+			MatchedRule:     "upstream_monitor:" + inc.Category,
+			RuleAction:      effAction,
+			EffectiveAction: effAction,
+			Reason:          reason,
+			CallerID:        inc.CallerID,
+			ClientIP:        inc.ClientIP,
+			DeviceID:        cached.deviceID,
+			RiskScore:       cached.riskScore,
+			RiskLevel:       riskLevel,
+			RiskTags:        []string{"upstream_" + inc.Category},
+		}
+		e.appendAuditEventOnly(evt)
+		e.emitHostLog(req.HostCallbackID, evt)
+	}
+
+	if cfg.raw.UpstreamMonitor.AlertOnPoison && (inc.Category == UpstreamCategoryPoison || autoIsolated) && e.alerts != nil {
+		callerDisp := fallbackText(inc.KeyMask, inc.CallerID)
+		if inc.KeyLabel != "" {
+			callerDisp = callerDisp + " (" + inc.KeyLabel + ")"
+		}
+		action := "upstream_poison"
+		if autoIsolated {
+			action = "upstream_poison_isolated"
+		}
+		e.alerts.Enqueue(cfg.raw.Alerting, alertEvent{
+			Timestamp:      inc.Timestamp,
+			PluginID:       e.currentPluginID(),
+			NodeID:         inc.NodeID,
+			CallerID:       inc.CallerID,
+			CallerDisplay:  callerDisp,
+			ClientIP:       inc.ClientIP,
+			RiskScore:      100,
+			RiskLevel:      RiskLevelBlock,
+			Action:         action,
+			RiskTags:       []string{"upstream_" + inc.Category},
+			Reason:         inc.ErrorSummary,
+			TargetProvider: inc.TargetProvider,
+			TargetAuthID:   inc.TargetAuthID,
+			TargetAuthType: inc.TargetAuthType,
+			TraceID:        inc.TraceID,
+			StatusCode:     inc.StatusCode,
+			DetectedClient: string(inc.DetectedClient),
+			UpstreamModel:  inc.UpstreamModel,
+			AutoIsolated:   autoIsolated,
+		})
+	}
 }
 
 func (e *engine) handleUsageRecord(raw []byte) ([]byte, error) {
@@ -362,6 +474,10 @@ func (e *engine) evaluateAfterAuth(req rpcInterceptRequest, simulated bool) eval
 		targetAuthType = "unknown"
 	}
 
+	if !simulated && req.RequestID != "" {
+		e.updateRequestUpstream(req.RequestID, targetProvider, selectedAuthID, targetAuthType, req.Model, false)
+	}
+
 	// Evaluate v2 AfterAuth controls (risk-degraded OAuth eviction + per-OAuth concurrency cap)
 	// before allowing an OAuth credential to execute.
 	if e.behavior != nil {
@@ -376,6 +492,9 @@ func (e *engine) evaluateAfterAuth(req rpcInterceptRequest, simulated bool) eval
 				e.emitHostLog(req.HostCallbackID, bEvt)
 			}
 			if bEffAction == ActionFallback && bScope == "credential" {
+				if !simulated && req.RequestID != "" {
+					e.updateRequestUpstream(req.RequestID, targetProvider, selectedAuthID, targetAuthType, req.Model, true)
+				}
 				return evalOutcome{
 					Event:          bEvt,
 					Terminate:      true,
@@ -465,8 +584,11 @@ func (e *engine) evaluateAfterAuth(req rpcInterceptRequest, simulated bool) eval
 
 	switch effectiveAction {
 	case ActionReject:
-		if !simulated && e.behavior != nil && req.RequestID != "" {
-			e.behavior.ReleaseRequestLeases(req.RequestID)
+		if !simulated && req.RequestID != "" {
+			e.updateRequestUpstream(req.RequestID, targetProvider, selectedAuthID, targetAuthType, req.Model, true)
+			if e.behavior != nil {
+				e.behavior.ReleaseRequestLeases(req.RequestID)
+			}
 		}
 		return evalOutcome{
 			Event:          evt,
@@ -477,10 +599,13 @@ func (e *engine) evaluateAfterAuth(req rpcInterceptRequest, simulated bool) eval
 			ResponseBody:   buildRejectResponseBody(req.SourceFormat, cfg.raw.ErrorDetailMode, reason),
 		}
 	case ActionFallback:
-		if !simulated && e.behavior != nil && req.RequestID != "" {
-			e.behavior.mu.Lock()
-			e.behavior.releaseAuthLeaseLocked(req.RequestID)
-			e.behavior.mu.Unlock()
+		if !simulated && req.RequestID != "" {
+			e.updateRequestUpstream(req.RequestID, targetProvider, selectedAuthID, targetAuthType, req.Model, true)
+			if e.behavior != nil {
+				e.behavior.mu.Lock()
+				e.behavior.releaseAuthLeaseLocked(req.RequestID)
+				e.behavior.mu.Unlock()
+			}
 		}
 		return evalOutcome{
 			Event:          evt,

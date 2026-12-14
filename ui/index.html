@@ -1038,7 +1038,7 @@
         </div>
         <div class="brand-text">
           <div class="brand-name">安全守卫</div>
-          <div id="brandVer" class="brand-ver">v2.1.0</div>
+          <div id="brandVer" class="brand-ver">v2.4.0</div>
         </div>
       </div>
 
@@ -1152,6 +1152,17 @@
 
         <!-- PAGE 1: 安全大盘 -->
         <section id="page-dashboard" class="page">
+          <div id="dashScopeBar" class="toolbar hidden" style="justify-content:space-between; margin-bottom:14px;">
+            <div class="seg-bar" id="dashScopeSeg">
+              <button type="button" class="seg-btn active" data-dscope="cluster" id="dashScopeClusterBtn">全集群汇总</button>
+              <button type="button" class="seg-btn" data-dscope="node" id="dashScopeNodeBtn">当前节点</button>
+            </div>
+            <div class="toolbar">
+              <span id="dashPoisonPill" class="badge b-muted" style="cursor:pointer;" data-jump="upstreams">上游投毒/异常 0</span>
+              <span id="dashPolicyRevPill" class="badge b-primary hidden" style="cursor:pointer;" data-jump="storage">集群策略 v0</span>
+            </div>
+          </div>
+
           <div class="grid-4">
             <div class="kpi-card" data-jump="logs">
               <div class="kpi-label"><span>请求总数</span><span class="badge b-muted">放行 <b id="kpiAllow" class="num">0</b></span></div>
@@ -1197,6 +1208,21 @@
                     <tbody id="dashCredBody"></tbody>
                   </table>
                 </div>
+              </div>
+            </div>
+          </div>
+
+          <div id="dashClusterCard" class="card hidden">
+            <div class="card-head">
+              <h2 class="card-title">集群节点明细</h2>
+              <button type="button" class="btn btn-ghost btn-sm" data-jump="storage">集群与同步 →</button>
+            </div>
+            <div class="card-body flush">
+              <div class="table-wrap">
+                <table>
+                  <thead><tr><th>节点标识</th><th>请求总数</th><th>放行</th><th>拦截 (403)</th><th>限流 (429)</th><th>最近上报</th></tr></thead>
+                  <tbody id="dashClusterBody"></tbody>
+                </table>
               </div>
             </div>
           </div>
@@ -1469,6 +1495,54 @@
             </div>
           </div>
 
+          <div class="card">
+            <div class="card-head">
+              <div class="toolbar">
+                <h2 class="card-title">上游 OAuth 异常溯源与防投毒</h2>
+                <span id="upPoisonBadge" class="badge b-muted">正常</span>
+              </div>
+              <div class="toolbar">
+                <label class="switch"><input id="upMonEnabled" type="checkbox" /><span class="switch-track"></span><span id="upMonEnabledLabel">已开启</span></label>
+                <button id="upMonEditBtn" type="button" class="btn btn-sm">配置参数</button>
+                <button id="upIncReloadBtn" type="button" class="btn btn-sm">刷新</button>
+              </div>
+            </div>
+            <div class="filter-bar" style="justify-content:space-between;">
+              <div class="toolbar" id="upMonSummaryPills">
+                <span class="mini-tag" id="upMonAlertTag">投毒秒告警：开启</span>
+                <span class="mini-tag" id="upMonIsoTag">自动隔离：关闭</span>
+                <span class="mini-tag" id="upMonErrCount">累计错误：0</span>
+                <span class="mini-tag" id="upMonPoisonCount">疑似投毒/吊销：0</span>
+              </div>
+              <select id="upIncCatFilter" style="min-width:120px;">
+                <option value="">全部分类</option>
+                <option value="poison">投毒 / 吊销</option>
+                <option value="client_400">客户端 4xx</option>
+                <option value="rate_limit">上游 429</option>
+                <option value="server_5xx">上游 5xx</option>
+              </select>
+            </div>
+            <div class="card-body flush">
+              <div class="table-wrap">
+                <table>
+                  <thead>
+                    <tr>
+                      <th>时间</th>
+                      <th>分类</th>
+                      <th>受害凭证</th>
+                      <th>肇事调用方</th>
+                      <th>客户端 / IP</th>
+                      <th>HTTP / 模型</th>
+                      <th>报错摘要</th>
+                      <th style="text-align:right;">操作</th>
+                    </tr>
+                  </thead>
+                  <tbody id="upIncidentsBody"></tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+
           <details class="adv-details">
             <summary>术语速查：两道关口与 OAuth 保护说明</summary>
             <div class="guide-grid">
@@ -1555,6 +1629,8 @@
                 <option value="degrade">降级</option>
                 <option value="fallback">切备用</option>
                 <option value="audit">仅记录</option>
+                <option value="upstream_poison">上游投毒/吊销</option>
+                <option value="upstream_error">上游异常</option>
               </select>
               <select id="logFilterClient">
                 <option value="">全部客户端</option>
@@ -1791,6 +1867,25 @@
               </div>
             </div>
           </div>
+
+          <div id="stPolicySyncCard" class="card">
+            <div class="card-head">
+              <div class="toolbar">
+                <h2 class="card-title">多节点策略统一同步</h2>
+                <span id="stPolicyRevBadge" class="badge b-muted">未推送</span>
+              </div>
+              <div class="toolbar">
+                <label class="switch"><input id="stSyncPolicyToggle" type="checkbox" /><span class="switch-track"></span><span>开启全集群策略同步</span></label>
+                <button id="stPullPolicyBtn" type="button" class="btn btn-sm">从集群拉取</button>
+                <button id="stPushPolicyBtn" type="button" class="btn btn-primary btn-sm">立即推送到全集群</button>
+              </div>
+            </div>
+            <div class="card-body">
+              <div id="stPolicyMeta" class="muted" style="font-size:13px; line-height:1.6;">
+                开启后，在本控制台点击「保存生效」会自动把风控策略写入共享数据库（<code>cg_shared_policy</code>），集群内所有 CPA 节点在 3 秒内自动热生效，无需逐台修改（各节点的 <code>node_id</code> 与数据库连接保持各自独立）。
+              </div>
+            </div>
+          </div>
         </section>
 
         <!-- PAGE 10: 通知告警 (System Settings) -->
@@ -1942,6 +2037,25 @@
               </div>
             </div>
           </div>
+
+          <div class="card">
+            <div class="card-head">
+              <h2 class="card-title">Prometheus 监控指标端点</h2>
+              <div class="toolbar">
+                <button id="sysCopyMetricsBtn" type="button" class="btn btn-sm">复制路径</button>
+                <button id="sysPreviewMetricsBtn" type="button" class="btn btn-primary btn-sm">预览实时指标</button>
+              </div>
+            </div>
+            <div class="card-body">
+              <div class="form-stack">
+                <div class="field">
+                  <label>抓取路径（需携带 <code>Authorization: Bearer &lt;management-key&gt;</code>）</label>
+                  <input id="sysMetricsURL" type="text" class="mono" readonly />
+                </div>
+                <div class="muted" style="font-size:12px;">暴露请求拦截计数、并发在途数、封禁数、上游 OAuth 投毒/异常分类计数、存储连接状态与集群策略版本号，可直接接入 Prometheus + Grafana + Alertmanager。</div>
+              </div>
+            </div>
+          </div>
         </section>
       </main>
     </div>
@@ -1995,7 +2109,8 @@
       const BUILTIN_CLIENTS = ['claude-code', 'codex', 'gemini-cli', 'generic'];
       const CLIENT_LABELS = { 'claude-code': 'Claude Code', codex: 'Codex', 'gemini-cli': 'Gemini CLI', generic: '通用/未知', '*': '全部' };
       const LEVEL_LABELS = { loose: '宽松', standard: '标准', strict: '严格' };
-      const ACTION_LABELS = { allow: '放行', audit: '仅记录', reject: '拒绝', fallback: '切备用', rate_limit: '限流', degrade: '降级' };
+      const ACTION_LABELS = { allow: '放行', audit: '仅记录', reject: '拒绝', fallback: '切备用', rate_limit: '限流', degrade: '降级', upstream_poison: '上游投毒', upstream_error: '上游异常' };
+      const UP_CAT_LABELS = { poison: '投毒 / 吊销', client_400: '客户端 4xx', rate_limit: '上游 429', server_5xx: '上游 5xx', other: '其他异常' };
       const SCOPE_LABELS = { all: '全部凭证', oauth_only: '仅 OAuth', off: '关闭' };
       const RISK_LEVEL_LABELS = { normal: '正常', warn: '关注', degrade: '降级', block: '封禁级', banned: '已封禁' };
       const RISK_TAG_LABELS = {
@@ -2048,6 +2163,9 @@
       const LOG_PAGE_SIZE = 50;
       let lastRiskCallers = [];
       let riskLevelFilter = '';
+      let dashScope = 'cluster';
+      let lastUpstreamIncidents = [];
+      let lastUpstreamTotals = { total_errors: 0, total_poisons: 0 };
       let dirty = false;
       let autoRefreshTimer = null;
 
@@ -2069,8 +2187,8 @@
       }
       function actionBadgeClass(a) {
         if (a === 'allow') return 'b-ok';
-        if (a === 'reject' || a === 'block' || a === 'banned') return 'b-danger';
-        if (a === 'rate_limit' || a === 'degrade' || a === 'warn' || a === 'fallback') return 'b-warn';
+        if (a === 'reject' || a === 'block' || a === 'banned' || a === 'upstream_poison' || a === 'poison') return 'b-danger';
+        if (a === 'rate_limit' || a === 'degrade' || a === 'warn' || a === 'fallback' || a === 'upstream_error' || a === 'client_400' || a === 'server_5xx') return 'b-warn';
         if (a === 'audit') return 'b-primary';
         return 'b-muted';
       }
@@ -2192,9 +2310,14 @@
             anti_distill: { enabled: true, min_samples: 20, window_size: 50, low_cache_hit_ratio: 0.10, high_single_turn_ratio: 0.75, low_tool_usage_ratio: 0.15, low_interval_cv: 0.25, max_active_hours_24h: 18, high_output_input_ratio: 0.60 },
             thresholds: { warn_score: 40, degrade_score: 65, block_score: 85, auto_ban_minutes: 30, score_decay_minutes: 60 },
           },
+          upstream_monitor: {
+            enabled: true, alert_on_poison: true, auto_isolate_enabled: false,
+            isolate_threshold_400: 3, isolate_window_minutes: 5, isolate_duration_minutes: 10,
+            poison_keywords: ['thinking blocks cannot be modified', 'invalid signature', 'thinking signature', 'revoked', 'on_hold', 'account_disabled', 'organization_disabled', 'invalid_grant', 'unauthorized_client', 'banned'],
+          },
           alerting: { enabled: false, webhook_url: '', min_level: 'degrade', cooldown_seconds: 300 },
           storage: {
-            driver: 'sqlite', node_id: '', sqlite_path: './logs/client-guard.db', retention_days: 30, sync_interval_seconds: 3,
+            driver: 'sqlite', node_id: '', sqlite_path: './logs/client-guard.db', retention_days: 30, sync_interval_seconds: 3, sync_policy: false,
             postgres: { dsn: '', host: '', port: 5432, user: '', password: '', password_env: '', database: '', schema: '', ssl_mode: 'disable', table_prefix: 'cg_', max_open_conns: 10, max_idle_conns: 4, conn_max_life_seconds: 300, params: '' },
             mysql: { dsn: '', host: '', port: 3306, user: '', password: '', password_env: '', database: '', table_prefix: 'cg_', max_open_conns: 10, max_idle_conns: 4, conn_max_life_seconds: 300, params: '' },
           },
@@ -2218,11 +2341,32 @@
         c.behavior_guard.anti_proxy = Object.assign({}, d.behavior_guard.anti_proxy, c.behavior_guard.anti_proxy || {});
         c.behavior_guard.anti_distill = Object.assign({}, d.behavior_guard.anti_distill, c.behavior_guard.anti_distill || {});
         c.behavior_guard.thresholds = Object.assign({}, d.behavior_guard.thresholds, c.behavior_guard.thresholds || {});
+        c.upstream_monitor = Object.assign({}, d.upstream_monitor, c.upstream_monitor || {});
+        if (!Array.isArray(c.upstream_monitor.poison_keywords)) c.upstream_monitor.poison_keywords = d.upstream_monitor.poison_keywords.slice();
         c.alerting = Object.assign({}, d.alerting, c.alerting || {});
         c.storage = Object.assign({}, d.storage, c.storage || {});
         c.storage.postgres = Object.assign({}, d.storage.postgres, c.storage.postgres || {});
         c.storage.mysql = Object.assign({}, d.storage.mysql, c.storage.mysql || {});
         return c;
+      }
+
+      function extractSharedPolicyClient(cfg) {
+        return {
+          global_mode: cfg.global_mode,
+          detection_level: cfg.detection_level,
+          error_detail_mode: cfg.error_detail_mode,
+          reject_status_code: cfg.reject_status_code,
+          audit_buffer_size: cfg.audit_buffer_size,
+          defaults: cfg.defaults,
+          key_groups: cfg.key_groups,
+          api_key_rules: cfg.api_key_rules,
+          upstream_rules: cfg.upstream_rules,
+          custom_clients: cfg.custom_clients,
+          custom_conflicts: cfg.custom_conflicts,
+          behavior_guard: cfg.behavior_guard,
+          upstream_monitor: cfg.upstream_monitor,
+          alerting: cfg.alerting,
+        };
       }
 
       function mergeCredSummary(baseSummary, cfgApiKeys) {
@@ -2265,8 +2409,21 @@
           savedSnapshot = deepClone(currentConfig);
           setDirty(false);
         }
-        await Promise.all([loadRiskCallers(), loadEvents()]);
+        await Promise.all([loadRiskCallers(), loadEvents(), loadUpstreamIncidents()]);
         renderAll();
+      }
+
+      async function loadUpstreamIncidents() {
+        const q = new URLSearchParams({ limit: '100' });
+        const cat = $('upIncCatFilter') ? $('upIncCatFilter').value : '';
+        if (cat) q.set('category', cat);
+        const data = await apiFetch(mgmtBase + '/upstream/incidents?' + q.toString()).catch(() => ({ incidents: [], total_errors: 0, total_poisons: 0 }));
+        lastUpstreamIncidents = (data && data.incidents) || [];
+        lastUpstreamTotals = {
+          total_errors: (data && data.total_errors) || 0,
+          total_poisons: (data && data.total_poisons) || 0,
+        };
+        renderUpstreamIncidents();
       }
 
       function buildLogQueryParams(forExport) {
@@ -2343,7 +2500,20 @@
           });
           savedSnapshot = deepClone(currentConfig);
           setDirty(false);
-          toast('策略已保存并立即生效', 'ok');
+          if (currentConfig.storage && currentConfig.storage.driver !== 'memory' && currentConfig.storage.sync_policy) {
+            try {
+              const pushRes = await apiFetch(mgmtBase + '/storage/push-policy', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(extractSharedPolicyClient(currentConfig)),
+              });
+              toast('策略已保存并推送至全集群（版本 v' + (pushRes.revision || 1) + '）', 'ok');
+            } catch (pushErr) {
+              toast('本地已保存，但集群策略推送失败：' + pushErr.message, 'warn');
+            }
+          } else {
+            toast('策略已保存并立即生效', 'ok');
+          }
           await loadAll(false);
         } catch (err) {
           toast('保存失败：' + err.message, 'err');
@@ -2415,7 +2585,32 @@
       /* --- Page 1: Dashboard --- */
       function renderDashboard() {
         const st = currentStatus || {};
-        const c = st.counters || {};
+        const cluster = st.cluster || null;
+        const hasCluster = !!(cluster && Array.isArray(cluster.nodes) && cluster.nodes.length > 0);
+        const useCluster = hasCluster && dashScope === 'cluster';
+
+        $('dashScopeBar').classList.remove('hidden');
+        $('dashScopeSeg').classList.toggle('hidden', !hasCluster);
+        if (hasCluster) {
+          $('dashScopeClusterBtn').textContent = '全集群汇总 (' + (cluster.total_nodes || cluster.nodes.length) + ' 节点)';
+          $('dashScopeNodeBtn').textContent = '当前节点 (' + ((st.storage && st.storage.node_id) || 'local') + ')';
+          document.querySelectorAll('#dashScopeSeg .seg-btn').forEach((b) => {
+            b.classList.toggle('active', b.dataset.dscope === (useCluster ? 'cluster' : 'node'));
+          });
+        }
+
+        const poisonCnt = st.upstream_poisons || 0;
+        const upErrCnt = st.upstream_errors || 0;
+        const pp = $('dashPoisonPill');
+        pp.className = 'badge ' + (poisonCnt > 0 ? 'b-danger' : (upErrCnt > 0 ? 'b-warn' : 'b-muted'));
+        pp.textContent = poisonCnt > 0 ? ('上游投毒/吊销 ' + poisonCnt + ' · 异常 ' + upErrCnt) : ('上游异常 ' + upErrCnt);
+
+        const rev = (st.storage && st.storage.policy_revision) || 0;
+        const rp = $('dashPolicyRevPill');
+        rp.classList.toggle('hidden', rev <= 0);
+        if (rev > 0) rp.textContent = '集群策略 v' + rev;
+
+        const c = (useCluster ? cluster.counters : st.counters) || {};
         $('kpiTotal').textContent = c.total || 0;
         $('kpiAllow').textContent = c.allowed || 0;
         $('kpiInFlight').textContent = st.in_flight_calls || 0;
@@ -2428,7 +2623,22 @@
         $('kpiBanned').textContent = st.banned_callers || 0;
         $('kpiHighRisk').textContent = st.high_risk_callers || 0;
 
-        const byClient = st.by_client || {};
+        $('dashClusterCard').classList.toggle('hidden', !useCluster);
+        if (useCluster) {
+          $('dashClusterBody').innerHTML = cluster.nodes.map((n) => {
+            const nc = n.counters || {};
+            return '<tr>' +
+              '<td class="mono" style="font-weight:700;">' + esc(n.node_id) + (n.is_self ? ' <span class="badge b-primary">本节点</span>' : '') + '</td>' +
+              '<td class="num"><b>' + (nc.total || 0) + '</b></td>' +
+              '<td class="num">' + (nc.allowed || 0) + '</td>' +
+              '<td class="num" style="color:' + ((nc.rejected || 0) > 0 ? 'var(--danger)' : 'inherit') + ';">' + (nc.rejected || 0) + '</td>' +
+              '<td class="num" style="color:' + ((nc.rate_limited || 0) > 0 ? 'var(--warn)' : 'inherit') + ';">' + (nc.rate_limited || 0) + '</td>' +
+              '<td class="faint">' + esc(fmtTime(n.updated_at)) + '</td>' +
+            '</tr>';
+          }).join('');
+        }
+
+        const byClient = (useCluster ? cluster.by_client : st.by_client) || {};
         const entries = Object.entries(byClient).sort((a, b) => b[1] - a[1]);
         const sum = entries.reduce((a, b) => a + b[1], 0) || 1;
         const max = entries.length ? Math.max(...entries.map((e) => e[1]), 1) : 1;
@@ -2800,6 +3010,80 @@
               '</div></td>' +
             '</tr>';
           }).join('');
+        renderUpstreamIncidents();
+      }
+
+      function renderUpstreamIncidents() {
+        if (!currentConfig) return;
+        const um = currentConfig.upstream_monitor || {};
+        $('upMonEnabled').checked = !!um.enabled;
+        $('upMonEnabledLabel').textContent = um.enabled ? '已开启' : '已关闭';
+        $('upMonAlertTag').textContent = '投毒秒告警：' + (um.alert_on_poison ? '开启' : '关闭');
+        $('upMonIsoTag').textContent = um.auto_isolate_enabled
+          ? ('自动隔离：开启（' + (um.isolate_window_minutes || 5) + '分钟 ' + (um.isolate_threshold_400 || 3) + '次 → 封 ' + (um.isolate_duration_minutes || 10) + 'm）')
+          : '自动隔离：关闭（仅记录与告警）';
+        const totalErr = lastUpstreamTotals.total_errors || (currentStatus && currentStatus.upstream_errors) || 0;
+        const totalPoison = lastUpstreamTotals.total_poisons || (currentStatus && currentStatus.upstream_poisons) || 0;
+        $('upMonErrCount').textContent = '累计错误：' + totalErr;
+        $('upMonPoisonCount').textContent = '疑似投毒/吊销：' + totalPoison;
+        const pb = $('upPoisonBadge');
+        if (totalPoison > 0) { pb.className = 'badge b-danger'; pb.textContent = '发现 ' + totalPoison + ' 次高危异常'; }
+        else if (totalErr > 0) { pb.className = 'badge b-warn'; pb.textContent = '累计异常 ' + totalErr; }
+        else { pb.className = 'badge b-ok'; pb.textContent = '运行健康'; }
+
+        $('upIncidentsBody').innerHTML = !lastUpstreamIncidents.length
+          ? '<tr><td colspan="8" class="empty">暂无上游异常记录（发生上游 4xx / 5xx / OAuth 吊销或 Thinking 签名破坏时自动归因定位）</td></tr>'
+          : lastUpstreamIncidents.map((inc) => {
+            const catLbl = UP_CAT_LABELS[inc.category] || inc.category || '-';
+            const authTxt = (inc.target_provider || '-') + (inc.target_auth_id ? ' / ' + inc.target_auth_id : '');
+            const callerDisp = inc.key_mask || inc.caller_id || '-';
+            const banBtn = inc.caller_id
+              ? '<button type="button" class="btn btn-danger-ghost btn-sm" data-quick-risk="ban" data-cid="' + esc(inc.caller_id) + '">封禁</button>'
+              : '<span class="faint">-</span>';
+            return '<tr>' +
+              '<td class="faint" style="white-space:nowrap;">' + esc(fmtTime(inc.timestamp)) + '</td>' +
+              '<td><span class="badge ' + actionBadgeClass(inc.category) + '">' + esc(catLbl) + '</span>' + (inc.auto_isolated ? ' <span class="badge b-danger">已隔离</span>' : '') + '</td>' +
+              '<td class="mono" style="font-size:12px;">' + esc(authTxt) + (inc.target_auth_type ? '<div class="faint">' + esc(inc.target_auth_type) + '</div>' : '') + '</td>' +
+              '<td class="mono" style="font-size:12px;"><strong>' + esc(callerDisp) + '</strong>' + (inc.caller_id && inc.caller_id !== callerDisp ? '<div class="faint">' + esc(inc.caller_id) + '</div>' : '') + '</td>' +
+              '<td><span>' + esc(fmtClient(inc.detected_client)) + '</span><div class="mono faint" style="font-size:11px;">' + esc(inc.client_ip || '-') + '</div></td>' +
+              '<td class="mono" style="font-size:12px;"><b>HTTP ' + (inc.status_code || 0) + '</b><div class="faint">' + esc(inc.upstream_model || inc.requested_model || '-') + '</div></td>' +
+              '<td style="max-width:260px; font-size:12px; word-break:break-word;">' + esc(inc.error_summary || '-') + '</td>' +
+              '<td style="text-align:right; white-space:nowrap;">' + banBtn + '</td>' +
+            '</tr>';
+          }).join('');
+      }
+
+      function openUpstreamMonitorDrawer() {
+        const um = currentConfig.upstream_monitor;
+        let kws = (um.poison_keywords || []).slice();
+        const body =
+          '<div class="drawer-intro">监控上游返回 4xx/5xx、Thinking 签名破坏或 OAuth 吊销事件，秒级精准定位「受害凭证 + 肇事调用方 + 来源 IP」，可选触发飞书秒告警与全集群自动临时隔离。</div>' +
+          '<div class="form-stack">' +
+            '<div class="field"><label class="switch"><input id="umAlertPoison" type="checkbox"' + (um.alert_on_poison ? ' checked' : '') + ' /><span class="switch-track"></span><span>发现疑似投毒 / OAuth 吊销立即发飞书/Webhook 溯源告警</span></label></div>' +
+            '<div class="field"><label class="switch"><input id="umAutoIso" type="checkbox"' + (um.auto_isolate_enabled ? ' checked' : '') + ' /><span class="switch-track"></span><span>开启高频 4xx/投毒调用方自动临时隔离（仅全局与风控均为拦截生效时触发）</span></label></div>' +
+            '<div class="form-grid">' +
+              '<div class="field"><label>触发隔离次数阈值</label><input id="umThresh" type="number" min="1" max="100" value="' + (um.isolate_threshold_400 || 3) + '" /></div>' +
+              '<div class="field"><label>统计窗口（分钟）</label><input id="umWin" type="number" min="1" max="120" value="' + (um.isolate_window_minutes || 5) + '" /></div>' +
+              '<div class="field full"><label>自动隔离时长（分钟，全集群 3 秒同步）</label><input id="umDur" type="number" min="1" max="1440" value="' + (um.isolate_duration_minutes || 10) + '" /></div>' +
+            '</div>' +
+            '<div class="field"><label>投毒 / 吊销判定关键词（命中即标红溯源，回车添加）</label><div id="umKeywords" class="tag-editor"></div></div>' +
+          '</div>';
+        openDrawer('配置上游 OAuth 异常溯源', body,
+          '<button type="button" class="btn" id="drwCancel">取消</button><button type="button" class="btn btn-primary" id="drwSave">确定</button>');
+        mountTagEditor($('umKeywords'), kws, '输入错误关键词按回车', (next) => { kws = next; });
+        $('drwCancel').onclick = closeDrawer;
+        $('drwSave').onclick = () => {
+          um.alert_on_poison = $('umAlertPoison').checked;
+          um.auto_isolate_enabled = $('umAutoIso').checked;
+          um.isolate_threshold_400 = Math.max(1, parseInt($('umThresh').value, 10) || 3);
+          um.isolate_window_minutes = Math.max(1, parseInt($('umWin').value, 10) || 5);
+          um.isolate_duration_minutes = Math.max(1, parseInt($('umDur').value, 10) || 10);
+          um.poison_keywords = kws;
+          setDirty(true);
+          renderUpstreamIncidents();
+          closeDrawer();
+          toast('溯源参数已暂存，记得保存生效', 'ok');
+        };
       }
 
       function openUpstreamDrawer(provider) {
@@ -3220,6 +3504,23 @@
         $('stMySyncSec').value = sc.sync_interval_seconds || 3;
         $('stMyParams').value = m.params || '';
         $('stMyDSN').value = m.dsn || '';
+
+        // Policy sync card
+        const canSync = activeDrv !== 'memory';
+        $('stPolicySyncCard').classList.toggle('hidden', drv === 'memory' && !canSync);
+        $('stSyncPolicyToggle').checked = !!sc.sync_policy;
+        $('stPushPolicyBtn').disabled = !canSync;
+        $('stPullPolicyBtn').disabled = !canSync;
+        const pBadge = $('stPolicyRevBadge');
+        if (st.policy_revision > 0) {
+          pBadge.className = 'badge b-ok';
+          pBadge.textContent = '集群版本 v' + st.policy_revision;
+          $('stPolicyMeta').innerHTML = '当前集群共享策略版本 <strong>v' + st.policy_revision + '</strong>（由节点 <code>' + esc(st.policy_updated_by || '-') + '</code> 于 ' + esc(fmtTime(st.policy_updated_at)) + ' 发布）。开启自动同步后，保存策略会自动广播至所有连接同一数据库的 CPA 节点，3 秒内热生效。';
+        } else {
+          pBadge.className = 'badge b-muted';
+          pBadge.textContent = '尚未推送';
+          $('stPolicyMeta').innerHTML = '开启后，在本控制台点击「保存生效」会自动把风控策略写入共享数据库（<code>cg_shared_policy</code>），集群内所有 CPA 节点在 3 秒内自动热生效，无需逐台修改（各节点的 <code>node_id</code> 与数据库连接保持各自独立）。';
+        }
       }
 
       /* --- Page 10: Alerts (System Settings) --- */
@@ -3297,6 +3598,9 @@
         $('sysRejectStatus').value = String(currentConfig.reject_status_code || 403);
         $('sysErrorDetail').value = currentConfig.error_detail_mode || 'detailed';
         $('sysAuditBuffer').value = currentConfig.audit_buffer_size || 500;
+        if ($('sysMetricsURL')) {
+          $('sysMetricsURL').value = window.location.origin + mgmtBase + '/metrics';
+        }
       }
 
       /* --- Event Wiring --- */
@@ -3363,6 +3667,18 @@
       $('syncCpaKeysBtn').onclick = () => apiFetch(v8AccessKeysURL).then((list) => { cpaKeys = Array.isArray(list) ? list : []; renderQuickBindKeys(); toast('已同步密钥列表', 'ok'); });
       $('quickKeySearch').addEventListener('input', renderQuickBindKeys);
       $('addUpstreamBtn').onclick = () => openUpstreamDrawer('');
+      $('upMonEnabled').onchange = (e) => { currentConfig.upstream_monitor.enabled = e.target.checked; setDirty(true); renderUpstreamIncidents(); };
+      $('upMonEditBtn').onclick = openUpstreamMonitorDrawer;
+      $('upIncReloadBtn').onclick = () => loadUpstreamIncidents().then(() => toast('已刷新上游异常记录', 'ok'));
+      $('upIncCatFilter').addEventListener('change', loadUpstreamIncidents);
+
+      // Dashboard cluster vs node scope switcher
+      $('dashScopeSeg').addEventListener('click', (e) => {
+        const btn = e.target.closest('.seg-btn');
+        if (!btn) return;
+        dashScope = btn.dataset.dscope || 'cluster';
+        renderDashboard();
+      });
 
       // Behavior master switch & mode
       $('behMasterToggle').onchange = (e) => { currentConfig.behavior_guard.enabled = e.target.checked; setDirty(true); renderBehaviorModules(); };
@@ -3449,6 +3765,70 @@
           toast('同步失败：' + err.message, 'err');
         } finally {
           btn.disabled = false; btn.textContent = '同步当前封禁到库';
+        }
+      };
+      $('stSyncPolicyToggle').onchange = (e) => { currentConfig.storage.sync_policy = e.target.checked; setDirty(true); };
+      $('stPushPolicyBtn').onclick = () => {
+        openConfirm({
+          title: '推送当前策略到全集群',
+          message: '将把当前所有风控规则与阈值写入共享数据库，所有开启同步的 CPA 节点将在 3 秒内热更新生效。',
+          okText: '立即推送',
+          onConfirm: async () => {
+            const res = await apiFetch(mgmtBase + '/storage/push-policy', {
+              method: 'POST', headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify(extractSharedPolicyClient(currentConfig)),
+            });
+            toast('已推送集群策略版本 v' + (res.revision || 1), 'ok');
+            await loadAll(dirty);
+          },
+        });
+      };
+      $('stPullPolicyBtn').onclick = async () => {
+        const btn = $('stPullPolicyBtn');
+        btn.disabled = true; btn.textContent = '拉取中...';
+        try {
+          const res = await apiFetch(mgmtBase + '/storage/pull-policy', { method: 'POST' });
+          if (!res.found) {
+            toast('共享数据库中暂无已发布的集群策略', 'warn');
+          } else {
+            toast('已拉取并应用集群策略版本 v' + res.revision, 'ok');
+            await loadAll(false);
+          }
+        } catch (err) {
+          toast('拉取失败：' + err.message, 'err');
+        } finally {
+          btn.disabled = false; btn.textContent = '从集群拉取';
+        }
+      };
+
+      // Prometheus metrics actions
+      $('sysCopyMetricsBtn').onclick = async () => {
+        const txt = $('sysMetricsURL').value;
+        try {
+          await navigator.clipboard.writeText(txt);
+          toast('已复制 Prometheus 抓取路径', 'ok');
+        } catch (_) {
+          $('sysMetricsURL').select();
+          document.execCommand('copy');
+          toast('已复制 Prometheus 抓取路径', 'ok');
+        }
+      };
+      $('sysPreviewMetricsBtn').onclick = async () => {
+        const btn = $('sysPreviewMetricsBtn');
+        btn.disabled = true; btn.textContent = '加载中...';
+        try {
+          const res = await fetch(mgmtBase + '/metrics', {
+            headers: { 'Authorization': 'Bearer ' + mgmtKey, 'X-Management-Key': mgmtKey },
+          });
+          const text = await res.text();
+          if (!res.ok) throw new Error('HTTP ' + res.status);
+          openDrawer('Prometheus 实时指标预览', '<pre class="code-box" style="max-height:72vh; margin-top:0;">' + esc(text) + '</pre>',
+            '<button type="button" class="btn" id="drwCancel">关闭</button>');
+          $('drwCancel').onclick = closeDrawer;
+        } catch (err) {
+          toast('获取指标失败：' + err.message, 'err');
+        } finally {
+          btn.disabled = false; btn.textContent = '预览实时指标';
         }
       };
 

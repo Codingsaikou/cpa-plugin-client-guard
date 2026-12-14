@@ -13,7 +13,7 @@ import (
 
 const (
 	pluginDisplayName = "client-guard"
-	pluginVersion     = "2.3.0"
+	pluginVersion     = "2.4.0"
 
 	StorageDriverMemory   = "memory"
 	StorageDriverSQLite   = "sqlite"
@@ -74,8 +74,39 @@ type PluginConfig struct {
 	CustomClients   []CustomClientRule      `yaml:"custom_clients,omitempty" json:"custom_clients,omitempty"`
 	CustomConflicts []CustomConflictRule    `yaml:"custom_conflicts,omitempty" json:"custom_conflicts,omitempty"`
 	BehaviorGuard   BehaviorGuardConfig     `yaml:"behavior_guard" json:"behavior_guard"`
+	UpstreamMonitor UpstreamMonitorConfig   `yaml:"upstream_monitor" json:"upstream_monitor"`
 	Alerting        AlertingConfig          `yaml:"alerting" json:"alerting"`
 	Storage         StorageConfig           `yaml:"storage" json:"storage"`
+}
+
+// SharedPolicyPayload holds the cluster-synced policy subset of PluginConfig
+// (excluding local node-specific enabled/priority/storage settings).
+type SharedPolicyPayload struct {
+	GlobalMode      string                  `yaml:"global_mode" json:"global_mode"`
+	DetectionLevel  string                  `yaml:"detection_level" json:"detection_level"`
+	ErrorDetailMode string                  `yaml:"error_detail_mode" json:"error_detail_mode"`
+	RejectStatus    int                     `yaml:"reject_status_code" json:"reject_status_code"`
+	AuditBufferSize int                     `yaml:"audit_buffer_size" json:"audit_buffer_size"`
+	Defaults        DefaultPolicyConfig     `yaml:"defaults" json:"defaults"`
+	KeyGroups       []KeyGroupRule          `yaml:"key_groups" json:"key_groups"`
+	APIKeyRules     []APIKeyRule            `yaml:"api_key_rules" json:"api_key_rules"`
+	UpstreamRules   map[string]UpstreamRule `yaml:"upstream_rules" json:"upstream_rules"`
+	CustomClients   []CustomClientRule      `yaml:"custom_clients,omitempty" json:"custom_clients,omitempty"`
+	CustomConflicts []CustomConflictRule    `yaml:"custom_conflicts,omitempty" json:"custom_conflicts,omitempty"`
+	BehaviorGuard   BehaviorGuardConfig     `yaml:"behavior_guard" json:"behavior_guard"`
+	UpstreamMonitor UpstreamMonitorConfig   `yaml:"upstream_monitor" json:"upstream_monitor"`
+	Alerting        AlertingConfig          `yaml:"alerting" json:"alerting"`
+}
+
+// UpstreamMonitorConfig controls real-time OAuth poison/error attribution and optional auto-isolation.
+type UpstreamMonitorConfig struct {
+	Enabled                bool     `yaml:"enabled" json:"enabled"`
+	AlertOnPoison          bool     `yaml:"alert_on_poison" json:"alert_on_poison"`
+	AutoIsolateEnabled     bool     `yaml:"auto_isolate_enabled" json:"auto_isolate_enabled"`
+	IsolateThreshold400    int      `yaml:"isolate_threshold_400" json:"isolate_threshold_400"`
+	IsolateWindowMinutes   int      `yaml:"isolate_window_minutes" json:"isolate_window_minutes"`
+	IsolateDurationMinutes int      `yaml:"isolate_duration_minutes" json:"isolate_duration_minutes"`
+	PoisonKeywords         []string `yaml:"poison_keywords,omitempty" json:"poison_keywords,omitempty"`
 }
 
 // StorageConfig configures audit event, ban, and node-stats persistence.
@@ -88,6 +119,7 @@ type StorageConfig struct {
 	MySQL           MySQLStoreConfig    `yaml:"mysql,omitempty" json:"mysql,omitempty"`
 	RetentionDays   int                 `yaml:"retention_days" json:"retention_days"`
 	SyncIntervalSec int                 `yaml:"sync_interval_seconds" json:"sync_interval_seconds"`
+	SyncPolicy      bool                `yaml:"sync_policy" json:"sync_policy"`
 }
 
 // PostgresStoreConfig defines PostgreSQL connection settings for multi-CPA clusters.
@@ -418,10 +450,72 @@ func defaultPluginConfig() PluginConfig {
 				Action:          ActionAllow,
 			},
 		},
-		BehaviorGuard: defaultBehaviorGuardConfig(),
-		Alerting:      defaultAlertingConfig(),
-		Storage:       defaultStorageConfig(),
+		BehaviorGuard:   defaultBehaviorGuardConfig(),
+		UpstreamMonitor: defaultUpstreamMonitorConfig(),
+		Alerting:        defaultAlertingConfig(),
+		Storage:         defaultStorageConfig(),
 	}
+}
+
+func defaultUpstreamMonitorConfig() UpstreamMonitorConfig {
+	return UpstreamMonitorConfig{
+		Enabled:                true,
+		AlertOnPoison:          true,
+		AutoIsolateEnabled:     false,
+		IsolateThreshold400:    3,
+		IsolateWindowMinutes:   5,
+		IsolateDurationMinutes: 10,
+		PoisonKeywords: []string{
+			"thinking blocks cannot be modified",
+			"invalid signature",
+			"thinking signature",
+			"revoked",
+			"on_hold",
+			"account_disabled",
+			"organization_disabled",
+			"invalid_grant",
+			"unauthorized_client",
+			"banned",
+		},
+	}
+}
+
+func extractSharedPolicy(cfg PluginConfig) SharedPolicyPayload {
+	return SharedPolicyPayload{
+		GlobalMode:      cfg.GlobalMode,
+		DetectionLevel:  cfg.DetectionLevel,
+		ErrorDetailMode: cfg.ErrorDetailMode,
+		RejectStatus:    cfg.RejectStatus,
+		AuditBufferSize: cfg.AuditBufferSize,
+		Defaults:        cfg.Defaults,
+		KeyGroups:       cfg.KeyGroups,
+		APIKeyRules:     cfg.APIKeyRules,
+		UpstreamRules:   cfg.UpstreamRules,
+		CustomClients:   cfg.CustomClients,
+		CustomConflicts: cfg.CustomConflicts,
+		BehaviorGuard:   cfg.BehaviorGuard,
+		UpstreamMonitor: cfg.UpstreamMonitor,
+		Alerting:        cfg.Alerting,
+	}
+}
+
+func mergeSharedPolicy(local PluginConfig, shared SharedPolicyPayload) PluginConfig {
+	out := local
+	out.GlobalMode = shared.GlobalMode
+	out.DetectionLevel = shared.DetectionLevel
+	out.ErrorDetailMode = shared.ErrorDetailMode
+	out.RejectStatus = shared.RejectStatus
+	out.AuditBufferSize = shared.AuditBufferSize
+	out.Defaults = shared.Defaults
+	out.KeyGroups = shared.KeyGroups
+	out.APIKeyRules = shared.APIKeyRules
+	out.UpstreamRules = shared.UpstreamRules
+	out.CustomClients = shared.CustomClients
+	out.CustomConflicts = shared.CustomConflicts
+	out.BehaviorGuard = shared.BehaviorGuard
+	out.UpstreamMonitor = shared.UpstreamMonitor
+	out.Alerting = shared.Alerting
+	return out
 }
 
 func defaultStorageConfig() StorageConfig {
@@ -698,6 +792,8 @@ func compileConfig(cfg PluginConfig) (*compiledConfig, error) {
 	}
 	out.behavior = compiledBehavior
 
+	normalizeUpstreamMonitorConfig(&cfg.UpstreamMonitor)
+
 	if errAlert := normalizeAndValidateAlertingConfig(&cfg.Alerting); errAlert != nil {
 		return nil, errAlert
 	}
@@ -863,6 +959,30 @@ func compileBehaviorGuardConfig(bg *BehaviorGuardConfig) (compiledBehaviorGuard,
 		whitelistSet:   whitelist,
 		datacenterNets: parsedNets,
 	}, nil
+}
+
+func normalizeUpstreamMonitorConfig(um *UpstreamMonitorConfig) {
+	defaults := defaultUpstreamMonitorConfig()
+	if um.IsolateThreshold400 <= 0 {
+		um.IsolateThreshold400 = defaults.IsolateThreshold400
+	}
+	if um.IsolateWindowMinutes <= 0 {
+		um.IsolateWindowMinutes = defaults.IsolateWindowMinutes
+	}
+	if um.IsolateDurationMinutes <= 0 {
+		um.IsolateDurationMinutes = defaults.IsolateDurationMinutes
+	}
+	cleaned := make([]string, 0, len(um.PoisonKeywords))
+	for _, kw := range um.PoisonKeywords {
+		kw = strings.ToLower(strings.TrimSpace(kw))
+		if kw != "" {
+			cleaned = append(cleaned, kw)
+		}
+	}
+	if len(cleaned) == 0 {
+		cleaned = append([]string(nil), defaults.PoisonKeywords...)
+	}
+	um.PoisonKeywords = cleaned
 }
 
 func normalizeAndValidateAlertingConfig(ac *AlertingConfig) error {

@@ -141,6 +141,10 @@ func (e *engine) handleManagementRegister(raw []byte) ([]byte, error) {
 			{Method: http.MethodGet, Path: prefix + "/storage/status"},
 			{Method: http.MethodPost, Path: prefix + "/storage/test"},
 			{Method: http.MethodPost, Path: prefix + "/storage/sync-bans"},
+			{Method: http.MethodPost, Path: prefix + "/storage/push-policy"},
+			{Method: http.MethodPost, Path: prefix + "/storage/pull-policy"},
+			{Method: http.MethodGet, Path: prefix + "/upstream/incidents"},
+			{Method: http.MethodGet, Path: prefix + "/metrics"},
 		},
 	}
 	return okEnvelope(reg)
@@ -208,6 +212,14 @@ func (e *engine) handleManagementRequest(raw []byte) ([]byte, error) {
 		return okEnvelope(e.handleStorageTest(req.Body))
 	case method == http.MethodPost && path == mgmtPrefix+"/storage/sync-bans":
 		return okEnvelope(e.handleStorageSyncBans())
+	case method == http.MethodPost && path == mgmtPrefix+"/storage/push-policy":
+		return okEnvelope(e.handleStoragePushPolicy(req.Body))
+	case method == http.MethodPost && path == mgmtPrefix+"/storage/pull-policy":
+		return okEnvelope(e.handleStoragePullPolicy())
+	case method == http.MethodGet && path == mgmtPrefix+"/upstream/incidents":
+		return okEnvelope(e.handleUpstreamIncidents(req.Query))
+	case method == http.MethodGet && path == mgmtPrefix+"/metrics":
+		return okEnvelope(e.handleMetrics())
 	default:
 		return okEnvelope(jsonMgmtResponse(http.StatusNotFound, map[string]any{
 			"error": "route not found",
@@ -343,6 +355,86 @@ func (e *engine) handleStorageSyncBans() rpcManagementResp {
 		"pushed": pushed,
 		"pulled": pulled,
 	})
+}
+
+func (e *engine) handleStoragePushPolicy(body []byte) rpcManagementResp {
+	var override *SharedPolicyPayload
+	if len(strings.TrimSpace(string(body))) > 0 {
+		var payload SharedPolicyPayload
+		if errU := json.Unmarshal(body, &payload); errU != nil {
+			return jsonMgmtResponse(http.StatusBadRequest, map[string]any{
+				"ok":    false,
+				"error": "invalid shared policy JSON: " + errU.Error(),
+			})
+		}
+		override = &payload
+	}
+	rec, errPush := e.pushSharedPolicy(override)
+	if errPush != nil {
+		return jsonMgmtResponse(http.StatusBadRequest, map[string]any{
+			"ok":    false,
+			"error": errPush.Error(),
+		})
+	}
+	return jsonMgmtResponse(http.StatusOK, map[string]any{
+		"ok":              true,
+		"revision":        rec.Revision,
+		"updated_by_node": rec.UpdatedByNode,
+		"updated_at":      rec.UpdatedAt,
+	})
+}
+
+func (e *engine) handleStoragePullPolicy() rpcManagementResp {
+	rec, errPull := e.pullSharedPolicy()
+	if errPull != nil {
+		return jsonMgmtResponse(http.StatusBadRequest, map[string]any{
+			"ok":    false,
+			"error": errPull.Error(),
+		})
+	}
+	if rec == nil {
+		return jsonMgmtResponse(http.StatusOK, map[string]any{
+			"ok":    true,
+			"found": false,
+		})
+	}
+	return jsonMgmtResponse(http.StatusOK, map[string]any{
+		"ok":              true,
+		"found":           true,
+		"revision":        rec.Revision,
+		"updated_by_node": rec.UpdatedByNode,
+		"updated_at":      rec.UpdatedAt,
+	})
+}
+
+func (e *engine) handleUpstreamIncidents(query url.Values) rpcManagementResp {
+	limit := 100
+	if rawLimit := strings.TrimSpace(query.Get("limit")); rawLimit != "" {
+		if parsed, errParse := strconv.Atoi(rawLimit); errParse == nil && parsed > 0 {
+			limit = parsed
+		}
+	}
+	incidents := e.upstream.List(query.Get("category"), query.Get("provider"), limit)
+	snap := e.upstream.Snapshot()
+	return jsonMgmtResponse(http.StatusOK, map[string]any{
+		"incidents":     incidents,
+		"count":         len(incidents),
+		"total_errors":  snap.TotalErrors,
+		"total_poisons": snap.TotalPoisons,
+		"by_category":   snap.ByCategory,
+	})
+}
+
+func (e *engine) handleMetrics() rpcManagementResp {
+	text := formatPrometheusMetrics(e)
+	return rpcManagementResp{
+		StatusCode: http.StatusOK,
+		Headers: http.Header{
+			"Content-Type":  []string{"text/plain; version=0.0.4; charset=utf-8"},
+			"Cache-Control": []string{"no-store"},
+		},
+		Body: []byte(text),
+	}
 }
 
 func (e *engine) handleListCredentials() rpcManagementResp {

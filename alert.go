@@ -22,6 +22,7 @@ type alertEvent struct {
 	WebhookURL     string
 	Timestamp      time.Time
 	PluginID       string
+	NodeID         string
 	CallerID       string
 	CallerDisplay  string
 	ClientIP       string
@@ -36,6 +37,14 @@ type alertEvent struct {
 	DeviceIDs24h   int
 	CacheHitRatio  float64
 	SingleTurnRate float64
+	TargetProvider string
+	TargetAuthID   string
+	TargetAuthType string
+	TraceID        string
+	StatusCode     int
+	DetectedClient string
+	UpstreamModel  string
+	AutoIsolated   bool
 }
 
 type alertDispatcher struct {
@@ -106,6 +115,9 @@ func (d *alertDispatcher) Enqueue(cfg AlertingConfig, evt alertEvent) bool {
 		cooldown = 5 * time.Minute
 	}
 	dedupKey := evt.CallerID + "|" + evt.RiskLevel
+	if evt.Action == "upstream_poison" || evt.Action == "upstream_poison_isolated" {
+		dedupKey = evt.Action + "|" + evt.CallerID + "|" + evt.TargetAuthID
+	}
 	now := d.nowFunc()
 
 	d.mu.Lock()
@@ -211,21 +223,48 @@ func buildAlertPayload(evt alertEvent) ([]byte, error) {
 			templateColor = "blue"
 			titlePrefix = "Webhook 连通性测试"
 		}
-		tagsStr := "-"
-		if len(evt.RiskTags) > 0 {
-			tagsStr = strings.Join(evt.RiskTags, ", ")
+		var md string
+		if evt.Action == "upstream_poison" || evt.Action == "upstream_poison_isolated" {
+			templateColor = "red"
+			titlePrefix = "上游 OAuth 异常/投毒溯源告警"
+			isoText := "仅告警（未自动封禁）"
+			if evt.AutoIsolated {
+				isoText = "已触发自动临时隔离并全集群广播"
+			}
+			md = fmt.Sprintf(
+				"**节点**: `%s`\n**受害上游凭证**: `%s` (`%s` / `%s`)\n**肇事调用方**: `%s` (`%s`)\n**客户端与来源 IP**: `%s` · `%s`\n**模型 / HTTP 状态 / TraceID**: `%s` · `HTTP %d` · `%s`\n**自动隔离状态**: %s\n**上游报错摘要**: %s\n**时间 (UTC)**: `%s`",
+				fallbackText(evt.NodeID, "-"),
+				fallbackText(evt.TargetAuthID, "-"),
+				fallbackText(evt.TargetProvider, "-"),
+				fallbackText(evt.TargetAuthType, "-"),
+				fallbackText(evt.CallerDisplay, "-"),
+				fallbackText(evt.CallerID, "-"),
+				fallbackText(evt.DetectedClient, "-"),
+				fallbackText(evt.ClientIP, "-"),
+				fallbackText(evt.UpstreamModel, "-"),
+				evt.StatusCode,
+				fallbackText(evt.TraceID, "-"),
+				isoText,
+				fallbackText(evt.Reason, "-"),
+				evt.Timestamp.Format(time.RFC3339),
+			)
+		} else {
+			tagsStr := "-"
+			if len(evt.RiskTags) > 0 {
+				tagsStr = strings.Join(evt.RiskTags, ", ")
+			}
+			md = fmt.Sprintf(
+				"**调用方**: `%s`\n**风险评分**: `%d / 100`（级别: **%s** | 处置: `%s`）\n**触发特征**: `%s`\n**实时画像**: 并发 `%d` · RPM `%d` · 10m子网 `%d` · 24h设备 `%d` · Cache `%.0f%%` · 单轮 `%.0f%%`\n**来源 IP**: `%s`\n**原因详情**: %s\n**时间 (UTC)**: `%s`",
+				evt.CallerDisplay,
+				evt.RiskScore, evt.RiskLevel, evt.Action,
+				tagsStr,
+				evt.InFlight, evt.RPM, evt.ActiveSubnets, evt.DeviceIDs24h,
+				evt.CacheHitRatio*100, evt.SingleTurnRate*100,
+				fallbackText(evt.ClientIP, "-"),
+				fallbackText(evt.Reason, "-"),
+				evt.Timestamp.Format(time.RFC3339),
+			)
 		}
-		md := fmt.Sprintf(
-			"**调用方**: `%s`\n**风险评分**: `%d / 100`（级别: **%s** | 处置: `%s`）\n**触发特征**: `%s`\n**实时画像**: 并发 `%d` · RPM `%d` · 10m子网 `%d` · 24h设备 `%d` · Cache `%.0f%%` · 单轮 `%.0f%%`\n**来源 IP**: `%s`\n**原因详情**: %s\n**时间 (UTC)**: `%s`",
-			evt.CallerDisplay,
-			evt.RiskScore, evt.RiskLevel, evt.Action,
-			tagsStr,
-			evt.InFlight, evt.RPM, evt.ActiveSubnets, evt.DeviceIDs24h,
-			evt.CacheHitRatio*100, evt.SingleTurnRate*100,
-			fallbackText(evt.ClientIP, "-"),
-			fallbackText(evt.Reason, "-"),
-			evt.Timestamp.Format(time.RFC3339),
-		)
 		card := map[string]any{
 			"msg_type": "interactive",
 			"card": map[string]any{
@@ -254,6 +293,7 @@ func buildAlertPayload(evt alertEvent) ([]byte, error) {
 		"source":           "client-guard",
 		"version":          pluginVersion,
 		"plugin_id":        evt.PluginID,
+		"node_id":          evt.NodeID,
 		"timestamp":        evt.Timestamp.Format(time.RFC3339),
 		"caller_id":        evt.CallerID,
 		"caller_display":   evt.CallerDisplay,
@@ -269,6 +309,30 @@ func buildAlertPayload(evt alertEvent) ([]byte, error) {
 		"device_ids_24h":   evt.DeviceIDs24h,
 		"cache_hit_ratio":  evt.CacheHitRatio,
 		"single_turn_rate": evt.SingleTurnRate,
+	}
+	if evt.TargetProvider != "" {
+		generic["target_provider"] = evt.TargetProvider
+	}
+	if evt.TargetAuthID != "" {
+		generic["target_auth_id"] = evt.TargetAuthID
+	}
+	if evt.TargetAuthType != "" {
+		generic["target_auth_type"] = evt.TargetAuthType
+	}
+	if evt.TraceID != "" {
+		generic["trace_id"] = evt.TraceID
+	}
+	if evt.StatusCode > 0 {
+		generic["status_code"] = evt.StatusCode
+	}
+	if evt.DetectedClient != "" {
+		generic["detected_client"] = evt.DetectedClient
+	}
+	if evt.UpstreamModel != "" {
+		generic["upstream_model"] = evt.UpstreamModel
+	}
+	if evt.AutoIsolated {
+		generic["auto_isolated"] = true
 	}
 	return json.Marshal(generic)
 }

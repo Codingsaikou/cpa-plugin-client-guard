@@ -279,3 +279,132 @@ func TestBuildPostgresDSNRebindAndAliases(t *testing.T) {
 		t.Fatal("expected invalid postgres schema to be rejected")
 	}
 }
+
+func TestSharedPolicySyncAndClusterAggregatedStats(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "cluster.db")
+	now := time.Now().UTC().Truncate(time.Second)
+
+	cfgNode1 := []byte(`
+global_mode: audit
+detection_level: standard
+storage:
+  driver: sqlite
+  node_id: cpa-a
+  sqlite_path: ` + dbPath + `
+  sync_interval_seconds: 1
+  sync_policy: true
+`)
+	cfgNode2 := []byte(`
+global_mode: audit
+detection_level: loose
+storage:
+  driver: sqlite
+  node_id: cpa-b
+  sqlite_path: ` + dbPath + `
+  sync_interval_seconds: 1
+  sync_policy: true
+`)
+
+	engA := newGuardEngine(nil)
+	engA.nowFunc = func() time.Time { return now }
+	defer engA.Shutdown()
+	if _, err := engA.HandleRPC(pluginabi.MethodPluginRegister, mustJSON(t, lifecycleRequest{ConfigYAML: cfgNode1})); err != nil {
+		t.Fatalf("engA register failed: %v", err)
+	}
+
+	engB := newGuardEngine(nil)
+	engB.nowFunc = func() time.Time { return now }
+	defer engB.Shutdown()
+	if _, err := engB.HandleRPC(pluginabi.MethodPluginRegister, mustJSON(t, lifecycleRequest{ConfigYAML: cfgNode2})); err != nil {
+		t.Fatalf("engB register failed: %v", err)
+	}
+
+	// Node A pushes an updated shared policy (global_mode=enforce, detection_level=strict) via management API.
+	shared := extractSharedPolicy(engA.currentConfig().raw)
+	shared.GlobalMode = GlobalModeEnforce
+	shared.DetectionLevel = DetectionStrict
+	shared.UpstreamMonitor.AutoIsolateEnabled = true
+
+	pushRaw, errPush := engA.HandleRPC(pluginabi.MethodManagementHandle, mustJSON(t, rpcManagementReq{
+		Method: http.MethodPost,
+		Path:   "/v0/management/plugins/client-guard/storage/push-policy",
+		Body:   mustJSON(t, shared),
+	}))
+	if errPush != nil {
+		t.Fatalf("push-policy rpc failed: %v", errPush)
+	}
+	pushResp := decodeResult[rpcManagementResp](t, pushRaw)
+	if pushResp.StatusCode != http.StatusOK {
+		t.Fatalf("push-policy status=%d body=%s", pushResp.StatusCode, string(pushResp.Body))
+	}
+
+	// Trigger Node B sync and verify it adopted Node A's shared policy while preserving its local node_id!
+	engB.activeStore().syncRemotePolicy()
+	if gotMode := engB.currentConfig().raw.GlobalMode; gotMode != GlobalModeEnforce {
+		t.Fatalf("expected Node B global_mode=enforce after sync, got %q", gotMode)
+	}
+	if gotLevel := engB.currentConfig().raw.DetectionLevel; gotLevel != DetectionStrict {
+		t.Fatalf("expected Node B detection_level=strict after sync, got %q", gotLevel)
+	}
+	if !engB.currentConfig().raw.UpstreamMonitor.AutoIsolateEnabled {
+		t.Fatal("expected Node B upstream_monitor.auto_isolate_enabled=true after sync")
+	}
+	if gotNodeID := engB.currentConfig().raw.Storage.NodeID; gotNodeID != "cpa-b" {
+		t.Fatalf("expected Node B local node_id preserved as cpa-b, got %q", gotNodeID)
+	}
+
+	// Verify Node C booting fresh with sync_policy=true pulls rev 1 immediately on startup.
+	cfgNode3 := []byte(`
+global_mode: audit
+storage:
+  driver: sqlite
+  node_id: cpa-c
+  sqlite_path: ` + dbPath + `
+  sync_policy: true
+`)
+	engC := newGuardEngine(nil)
+	engC.nowFunc = func() time.Time { return now }
+	defer engC.Shutdown()
+	if _, err := engC.HandleRPC(pluginabi.MethodPluginRegister, mustJSON(t, lifecycleRequest{ConfigYAML: cfgNode3})); err != nil {
+		t.Fatalf("engC register failed: %v", err)
+	}
+	if got := engC.currentConfig().raw.GlobalMode; got != GlobalModeEnforce {
+		t.Fatalf("expected freshly booted Node C to inherit cluster global_mode=enforce, got %q", got)
+	}
+	if rev := engC.storageStatus().PolicyRevision; rev != 1 {
+		t.Fatalf("expected Node C policy_revision=1, got %d", rev)
+	}
+
+	// Record traffic on Node A and Node B, flush Node A stats to DB, then check Cluster aggregate on Node B.
+	engA.recordDecision(AuditEvent{
+		DetectedClient:  ClientClaudeCode,
+		TargetProvider:  "claude",
+		EffectiveAction: ActionAllow,
+	}, false)
+	engA.recordDecision(AuditEvent{
+		DetectedClient:  ClientCodex,
+		TargetProvider:  "claude",
+		EffectiveAction: ActionReject,
+	}, false)
+	engA.activeStore().flushStats()
+
+	engB.recordDecision(AuditEvent{
+		DetectedClient:  ClientCodex,
+		TargetProvider:  "codex",
+		EffectiveAction: ActionAllow,
+	}, false)
+
+	stB := engB.getStatus()
+	if stB.Cluster == nil {
+		t.Fatal("expected non-nil Cluster status summary")
+	}
+	if stB.Cluster.TotalNodes != 2 {
+		t.Fatalf("expected 2 cluster nodes with stats (cpa-a + cpa-b), got %d (%+v)", stB.Cluster.TotalNodes, stB.Cluster.Nodes)
+	}
+	if stB.Cluster.Counters.Total != 3 || stB.Cluster.Counters.Allowed != 2 || stB.Cluster.Counters.Rejected != 1 {
+		t.Fatalf("unexpected cluster counters: %+v", stB.Cluster.Counters)
+	}
+	if stB.Cluster.ByClient["codex"] != 2 || stB.Cluster.ByClient["claude-code"] != 1 {
+		t.Fatalf("unexpected cluster by_client: %+v", stB.Cluster.ByClient)
+	}
+}

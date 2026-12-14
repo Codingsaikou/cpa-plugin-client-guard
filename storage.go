@@ -54,22 +54,35 @@ type PersistedNodeStats struct {
 	UpdatedAt  time.Time
 }
 
+// SharedPolicyRecord stores the cluster-synchronized policy document in SQL storage.
+type SharedPolicyRecord struct {
+	PolicyKey     string    `json:"policy_key"`
+	Revision      int64     `json:"revision"`
+	PolicyJSON    string    `json:"policy_json"`
+	UpdatedByNode string    `json:"updated_by_node"`
+	UpdatedAt     time.Time `json:"updated_at"`
+}
+
 // StorageStatusSnapshot reports live persistence health and cluster metadata for the UI.
 type StorageStatusSnapshot struct {
-	ConfiguredDriver string     `json:"configured_driver"`
-	ActiveDriver     string     `json:"active_driver"`
-	Connected        bool       `json:"connected"`
-	Degraded         bool       `json:"degraded"`
-	NodeID           string     `json:"node_id"`
-	Target           string     `json:"target,omitempty"`
-	TablePrefix      string     `json:"table_prefix,omitempty"`
-	RetentionDays    int        `json:"retention_days"`
-	PersistedEvents  int64      `json:"persisted_events"`
-	ActiveBans       int        `json:"active_bans"`
-	ClusterNodes     []string   `json:"cluster_nodes,omitempty"`
-	DroppedEvents    int64      `json:"dropped_events"`
-	LastSyncAt       *time.Time `json:"last_sync_at,omitempty"`
-	LastError        string     `json:"last_error,omitempty"`
+	ConfiguredDriver  string     `json:"configured_driver"`
+	ActiveDriver      string     `json:"active_driver"`
+	Connected         bool       `json:"connected"`
+	Degraded          bool       `json:"degraded"`
+	NodeID            string     `json:"node_id"`
+	Target            string     `json:"target,omitempty"`
+	TablePrefix       string     `json:"table_prefix,omitempty"`
+	RetentionDays     int        `json:"retention_days"`
+	PersistedEvents   int64      `json:"persisted_events"`
+	ActiveBans        int        `json:"active_bans"`
+	ClusterNodes      []string   `json:"cluster_nodes,omitempty"`
+	DroppedEvents     int64      `json:"dropped_events"`
+	SyncPolicyEnabled bool       `json:"sync_policy_enabled"`
+	PolicyRevision    int64      `json:"policy_revision"`
+	PolicyUpdatedBy   string     `json:"policy_updated_by,omitempty"`
+	PolicyUpdatedAt   *time.Time `json:"policy_updated_at,omitempty"`
+	LastSyncAt        *time.Time `json:"last_sync_at,omitempty"`
+	LastError         string     `json:"last_error,omitempty"`
 }
 
 // StorageTestResult reports the result of testing a draft storage configuration.
@@ -102,12 +115,14 @@ type persistentStore struct {
 	targetDisplay string
 	retentionDays int
 	syncInterval  time.Duration
+	syncPolicy    bool
 	cfgKey        string
 
 	db *sql.DB
 
-	onRemoteBans  func([]CallerBanRecord)
-	statsProvider func() PersistedNodeStats
+	onRemoteBans   func([]CallerBanRecord)
+	onRemotePolicy func(SharedPolicyRecord)
+	statsProvider  func() PersistedNodeStats
 
 	eventCh       chan AuditEvent
 	stopCh        chan struct{}
@@ -115,12 +130,15 @@ type persistentStore struct {
 	wg            sync.WaitGroup
 	droppedEvents atomic.Int64
 
-	mu         sync.RWMutex
-	connected  bool
-	degraded   bool
-	lastError  string
-	lastSyncAt time.Time
-	lastBanMS  int64
+	mu              sync.RWMutex
+	connected       bool
+	degraded        bool
+	lastError       string
+	lastSyncAt      time.Time
+	lastBanMS       int64
+	lastPolicyRev   int64
+	policyUpdatedBy string
+	policyUpdatedAt time.Time
 }
 
 func resolveNodeID(configured string) string {
@@ -142,6 +160,7 @@ func storageConfigFingerprint(cfg StorageConfig) string {
 func openPersistentStore(
 	cfg StorageConfig,
 	onRemoteBans func([]CallerBanRecord),
+	onRemotePolicy func(SharedPolicyRecord),
 	statsProvider func() PersistedNodeStats,
 ) (*persistentStore, error) {
 	if errVal := normalizeAndValidateStorageConfig(&cfg); errVal != nil {
@@ -159,19 +178,21 @@ func openPersistentStore(
 	prefix := storageTablePrefix(cfg)
 
 	s := &persistentStore{
-		driver:        cfg.Driver,
-		nodeID:        resolveNodeID(cfg.NodeID),
-		tablePrefix:   prefix,
-		targetDisplay: target,
-		retentionDays: cfg.RetentionDays,
-		syncInterval:  time.Duration(cfg.SyncIntervalSec) * time.Second,
-		cfgKey:        storageConfigFingerprint(cfg),
-		db:            db,
-		onRemoteBans:  onRemoteBans,
-		statsProvider: statsProvider,
-		eventCh:       make(chan AuditEvent, storeEventQueueSize),
-		stopCh:        make(chan struct{}),
-		connected:     true,
+		driver:         cfg.Driver,
+		nodeID:         resolveNodeID(cfg.NodeID),
+		tablePrefix:    prefix,
+		targetDisplay:  target,
+		retentionDays:  cfg.RetentionDays,
+		syncInterval:   time.Duration(cfg.SyncIntervalSec) * time.Second,
+		syncPolicy:     cfg.SyncPolicy,
+		cfgKey:         storageConfigFingerprint(cfg),
+		db:             db,
+		onRemoteBans:   onRemoteBans,
+		onRemotePolicy: onRemotePolicy,
+		statsProvider:  statsProvider,
+		eventCh:        make(chan AuditEvent, storeEventQueueSize),
+		stopCh:         make(chan struct{}),
+		connected:      true,
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), storeOpTimeout)
@@ -489,6 +510,7 @@ func expandEnvPlaceholders(s string) string {
 func (s *persistentStore) tableEvents() string { return s.tablePrefix + "audit_events" }
 func (s *persistentStore) tableBans() string   { return s.tablePrefix + "caller_bans" }
 func (s *persistentStore) tableStats() string  { return s.tablePrefix + "node_stats" }
+func (s *persistentStore) tablePolicy() string { return s.tablePrefix + "shared_policy" }
 
 func (s *persistentStore) initSchema(ctx context.Context) error {
 	if s.driver == StorageDriverPostgres {
@@ -551,6 +573,13 @@ func (s *persistentStore) initSchema(ctx context.Context) error {
 				by_provider_json TEXT NOT NULL,
 				updated_at BIGINT NOT NULL
 			)`, s.tableStats()),
+			fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s (
+				policy_key TEXT PRIMARY KEY,
+				revision BIGINT NOT NULL DEFAULT 1,
+				policy_json TEXT NOT NULL,
+				updated_by_node TEXT NOT NULL DEFAULT '',
+				updated_at BIGINT NOT NULL
+			)`, s.tablePolicy()),
 		}
 		for _, stmt := range stmts {
 			if _, errExec := s.db.ExecContext(ctx, stmt); errExec != nil {
@@ -620,6 +649,13 @@ func (s *persistentStore) initSchema(ctx context.Context) error {
 				by_provider_json TEXT NOT NULL,
 				updated_at BIGINT NOT NULL
 			) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`, s.tableStats()),
+			fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s (
+				policy_key VARCHAR(64) NOT NULL PRIMARY KEY,
+				revision BIGINT NOT NULL DEFAULT 1,
+				policy_json MEDIUMTEXT NOT NULL,
+				updated_by_node VARCHAR(128) NOT NULL DEFAULT '',
+				updated_at BIGINT NOT NULL
+			) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`, s.tablePolicy()),
 		}
 		for _, stmt := range stmts {
 			if _, errExec := s.db.ExecContext(ctx, stmt); errExec != nil {
@@ -688,6 +724,13 @@ func (s *persistentStore) initSchema(ctx context.Context) error {
 			by_provider_json TEXT NOT NULL,
 			updated_at INTEGER NOT NULL
 		)`, s.tableStats()),
+		fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s (
+			policy_key TEXT PRIMARY KEY,
+			revision INTEGER NOT NULL DEFAULT 1,
+			policy_json TEXT NOT NULL,
+			updated_by_node TEXT NOT NULL DEFAULT '',
+			updated_at INTEGER NOT NULL
+		)`, s.tablePolicy()),
 	}
 	for _, stmt := range stmts {
 		if _, errExec := s.db.ExecContext(ctx, stmt); errExec != nil {
@@ -770,6 +813,9 @@ func (s *persistentStore) runWorker() {
 			flush()
 		case <-syncTicker.C:
 			s.syncRemoteBans()
+			if s.syncPolicy {
+				s.syncRemotePolicy()
+			}
 		case <-statsTicker.C:
 			s.flushStats()
 		case <-cleanupTicker.C:
@@ -1122,6 +1168,150 @@ func (s *persistentStore) LoadNodeStats() (*PersistedNodeStats, error) {
 	return out, nil
 }
 
+// LoadAllNodeStats returns persisted counter snapshots for every CPA node in the cluster.
+func (s *persistentStore) LoadAllNodeStats() ([]PersistedNodeStats, error) {
+	if s == nil || s.db == nil {
+		return nil, nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), storeOpTimeout)
+	defer cancel()
+
+	q := fmt.Sprintf(`SELECT node_id, counters_json, by_client_json, by_provider_json, updated_at FROM %s ORDER BY node_id ASC`, s.tableStats())
+	rows, errQ := s.db.QueryContext(ctx, q)
+	if errQ != nil {
+		return nil, errQ
+	}
+	defer func() { _ = rows.Close() }()
+
+	var out []PersistedNodeStats
+	for rows.Next() {
+		var nodeID, cJSON, clJSON, prJSON string
+		var updatedMS int64
+		if errScan := rows.Scan(&nodeID, &cJSON, &clJSON, &prJSON, &updatedMS); errScan != nil {
+			return nil, errScan
+		}
+		item := PersistedNodeStats{
+			NodeID:     nodeID,
+			ByClient:   make(map[string]int64),
+			ByProvider: make(map[string]int64),
+			UpdatedAt:  time.UnixMilli(updatedMS).UTC(),
+		}
+		_ = json.Unmarshal([]byte(cJSON), &item.Counters)
+		_ = json.Unmarshal([]byte(clJSON), &item.ByClient)
+		_ = json.Unmarshal([]byte(prJSON), &item.ByProvider)
+		out = append(out, item)
+	}
+	return out, rows.Err()
+}
+
+// PushSharedPolicy publishes the node's policy subset into the cluster shared table
+// with a monotonically increasing revision so all sibling CPA nodes hot-reload it.
+func (s *persistentStore) PushSharedPolicy(policy SharedPolicyPayload) (SharedPolicyRecord, error) {
+	if s == nil || s.db == nil {
+		return SharedPolicyRecord{}, fmt.Errorf("persistent store not active")
+	}
+	raw, errM := json.Marshal(policy)
+	if errM != nil {
+		return SharedPolicyRecord{}, fmt.Errorf("marshal shared policy: %w", errM)
+	}
+	now := time.Now().UTC()
+	nowMS := now.UnixMilli()
+	ctx, cancel := context.WithTimeout(context.Background(), storeOpTimeout)
+	defer cancel()
+
+	var q string
+	if s.driver == StorageDriverMySQL {
+		q = fmt.Sprintf(`INSERT INTO %s (policy_key, revision, policy_json, updated_by_node, updated_at)
+			VALUES ('default', 1, ?, ?, ?)
+			ON DUPLICATE KEY UPDATE
+				revision = revision + 1,
+				policy_json = VALUES(policy_json),
+				updated_by_node = VALUES(updated_by_node),
+				updated_at = VALUES(updated_at)`, s.tablePolicy())
+	} else {
+		q = fmt.Sprintf(`INSERT INTO %s (policy_key, revision, policy_json, updated_by_node, updated_at)
+			VALUES ('default', 1, ?, ?, ?)
+			ON CONFLICT(policy_key) DO UPDATE SET
+				revision = %s.revision + 1,
+				policy_json = excluded.policy_json,
+				updated_by_node = excluded.updated_by_node,
+				updated_at = excluded.updated_at`, s.tablePolicy(), s.tablePolicy())
+	}
+	if _, errExec := s.db.ExecContext(ctx, s.rebind(q), string(raw), s.nodeID, nowMS); errExec != nil {
+		s.recordError(errExec)
+		return SharedPolicyRecord{}, errExec
+	}
+
+	rec, errLoad := s.LoadSharedPolicy()
+	if errLoad != nil || rec == nil {
+		return SharedPolicyRecord{
+			PolicyKey:     "default",
+			Revision:      1,
+			PolicyJSON:    string(raw),
+			UpdatedByNode: s.nodeID,
+			UpdatedAt:     now,
+		}, errLoad
+	}
+	s.mu.Lock()
+	s.lastPolicyRev = rec.Revision
+	s.policyUpdatedBy = rec.UpdatedByNode
+	s.policyUpdatedAt = rec.UpdatedAt
+	s.lastSyncAt = time.Now().UTC()
+	s.mu.Unlock()
+	s.recordError(nil)
+	return *rec, nil
+}
+
+// LoadSharedPolicy reads the current cluster shared policy row if one exists.
+func (s *persistentStore) LoadSharedPolicy() (*SharedPolicyRecord, error) {
+	if s == nil || s.db == nil {
+		return nil, nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), storeOpTimeout)
+	defer cancel()
+
+	q := fmt.Sprintf(`SELECT policy_key, revision, policy_json, updated_by_node, updated_at FROM %s WHERE policy_key = 'default'`, s.tablePolicy())
+	var rec SharedPolicyRecord
+	var updatedMS int64
+	errRow := s.db.QueryRowContext(ctx, q).Scan(&rec.PolicyKey, &rec.Revision, &rec.PolicyJSON, &rec.UpdatedByNode, &updatedMS)
+	if errRow == sql.ErrNoRows {
+		return nil, nil
+	}
+	if errRow != nil {
+		return nil, errRow
+	}
+	rec.UpdatedAt = time.UnixMilli(updatedMS).UTC()
+	return &rec, nil
+}
+
+func (s *persistentStore) syncRemotePolicy() {
+	if s == nil || s.db == nil || s.onRemotePolicy == nil {
+		return
+	}
+	rec, errLoad := s.LoadSharedPolicy()
+	if errLoad != nil {
+		s.recordError(errLoad)
+		return
+	}
+	if rec == nil {
+		return
+	}
+	s.mu.Lock()
+	changed := rec.Revision > s.lastPolicyRev
+	if changed {
+		s.lastPolicyRev = rec.Revision
+		s.policyUpdatedBy = rec.UpdatedByNode
+		s.policyUpdatedAt = rec.UpdatedAt
+	}
+	s.lastSyncAt = time.Now().UTC()
+	s.mu.Unlock()
+	s.recordError(nil)
+
+	if changed {
+		s.onRemotePolicy(*rec)
+	}
+}
+
 // QueryEvents queries persisted audit events with flexible filters and pagination.
 func (s *persistentStore) QueryEvents(filter auditQueryFilter) (AuditQueryResult, error) {
 	if s == nil || s.db == nil {
@@ -1309,16 +1499,23 @@ func (s *persistentStore) StatusSnapshot(configuredDriver string) StorageStatusS
 	}
 	s.mu.RLock()
 	snap := StorageStatusSnapshot{
-		ConfiguredDriver: configuredDriver,
-		ActiveDriver:     s.driver,
-		Connected:        s.connected,
-		Degraded:         s.degraded,
-		NodeID:           s.nodeID,
-		Target:           s.targetDisplay,
-		TablePrefix:      s.tablePrefix,
-		RetentionDays:    s.retentionDays,
-		DroppedEvents:    s.droppedEvents.Load(),
-		LastError:        s.lastError,
+		ConfiguredDriver:  configuredDriver,
+		ActiveDriver:      s.driver,
+		Connected:         s.connected,
+		Degraded:          s.degraded,
+		NodeID:            s.nodeID,
+		Target:            s.targetDisplay,
+		TablePrefix:       s.tablePrefix,
+		RetentionDays:     s.retentionDays,
+		DroppedEvents:     s.droppedEvents.Load(),
+		SyncPolicyEnabled: s.syncPolicy,
+		PolicyRevision:    s.lastPolicyRev,
+		PolicyUpdatedBy:   s.policyUpdatedBy,
+		LastError:         s.lastError,
+	}
+	if !s.policyUpdatedAt.IsZero() {
+		pt := s.policyUpdatedAt
+		snap.PolicyUpdatedAt = &pt
 	}
 	if !s.lastSyncAt.IsZero() {
 		t := s.lastSyncAt
