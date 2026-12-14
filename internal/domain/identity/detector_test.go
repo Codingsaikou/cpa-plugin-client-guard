@@ -1,0 +1,161 @@
+package identity_test
+
+import (
+	"net/http"
+	"strings"
+	"testing"
+
+	"github.com/Codingsaikou/cpa-plugin-client-guard/internal/domain/config"
+	"github.com/Codingsaikou/cpa-plugin-client-guard/internal/domain/identity"
+)
+
+func sampleValidClaudeUserID() string {
+	return `{"device_id":"` + strings.Repeat("a", 64) + `","account_uuid":"11111111-2222-3333-4444-555555555555","session_id":"66666666-7777-8888-9999-aaaaaaaaaaaa"}`
+}
+
+func sampleClaudeHeaders() http.Header {
+	return http.Header{
+		"User-Agent":        []string{"claude-cli/2.1.321 (external, cli)"},
+		"X-App":             []string{"cli"},
+		"Anthropic-Version": []string{"2023-06-01"},
+		"Anthropic-Beta":    []string{"claude-code-20250219,oauth-2025-04-20"},
+	}
+}
+
+func sampleCodexHeaders() http.Header {
+	return http.Header{
+		"User-Agent": []string{"codex-tui/0.154.0 (Mac OS 26.5.2; arm64) iTerm.app/3.6.11"},
+		"Originator": []string{"codex-tui"},
+		"Session-Id": []string{"66666666-7777-8888-9999-aaaaaaaaaaaa"},
+	}
+}
+
+func quoteJSONString(s string) string {
+	return `"` + strings.ReplaceAll(strings.ReplaceAll(s, `\`, `\\`), `"`, `\"`) + `"`
+}
+
+func TestDetectClaudeCodeStandardAndVariants(t *testing.T) {
+	cfg, err := config.Compile(config.DefaultPluginConfig())
+	if err != nil {
+		t.Fatalf("Compile: %v", err)
+	}
+
+	body := []byte(`{"model":"claude-sonnet-5-5","metadata":{"user_id":` + quoteJSONString(sampleValidClaudeUserID()) + `},"messages":[{"role":"user","content":"hi"}]}`)
+	profile := identity.Detect("claude", "/v1/messages", sampleClaudeHeaders(), body, config.DetectionStandard, cfg)
+	if profile.ClientType != config.ClientClaudeCode || profile.Confidence != "high" {
+		t.Fatalf("got %+v, want claude-code (high)", profile)
+	}
+
+	legacyUID := "user_" + strings.Repeat("b", 64) + "_account_11111111-2222-3333-4444-555555555555_session_66666666-7777-8888-9999-aaaaaaaaaaaa"
+	legacyBody := []byte(`{"model":"claude-sonnet-5-5","metadata":{"user_id":"` + legacyUID + `"},"messages":[{"role":"user","content":"hi"}]}`)
+	legacyProfile := identity.Detect("claude", "/v1/messages", sampleClaudeHeaders(), legacyBody, config.DetectionStandard, cfg)
+	if legacyProfile.ClientType != config.ClientClaudeCode {
+		t.Fatalf("legacy user_id got %+v, want claude-code", legacyProfile)
+	}
+
+	countTokensBody := []byte(`{"model":"claude-sonnet-5-5","messages":[{"role":"user","content":"hi"}]}`)
+	ctProfile := identity.Detect("claude", "/v1/messages/count_tokens", sampleClaudeHeaders(), countTokensBody, config.DetectionStandard, cfg)
+	if ctProfile.ClientType != config.ClientClaudeCode || !ctProfile.IsHelperRequest {
+		t.Fatalf("count_tokens got %+v, want claude-code helper", ctProfile)
+	}
+
+	helperHeaders := http.Header{
+		"User-Agent":        []string{"claude-cli/2.1.321 (external, cli)"},
+		"X-App":             []string{"cli"},
+		"Anthropic-Version": []string{"2023-06-01"},
+		"Anthropic-Beta":    []string{"oauth-2025-04-20,interleaved-thinking-2025-05-14,context-management-2025-06-27,prompt-caching-scope-2026-01-05"},
+	}
+	helperBody := []byte(`{"model":"claude-haiku-4-5-20251001","metadata":{"user_id":` + quoteJSONString(sampleValidClaudeUserID()) + `},"messages":[{"role":"user","content":"title"}]}`)
+	helperProfile := identity.Detect("claude", "/v1/messages", helperHeaders, helperBody, config.DetectionStandard, cfg)
+	if helperProfile.ClientType != config.ClientClaudeCode || !helperProfile.IsHelperRequest {
+		t.Fatalf("haiku helper got %+v, want claude-code helper", helperProfile)
+	}
+}
+
+func TestDetectClaudeCodeSpoofedHeaderAndStrictConflicts(t *testing.T) {
+	cfg, err := config.Compile(config.DefaultPluginConfig())
+	if err != nil {
+		t.Fatalf("Compile: %v", err)
+	}
+
+	uaOnlyHeaders := http.Header{"User-Agent": []string{"claude-cli/2.1.321 (external, cli)"}}
+	looseP := identity.Detect("claude", "/v1/messages", uaOnlyHeaders, []byte(`{"model":"claude-sonnet-5-5"}`), config.DetectionLoose, cfg)
+	if looseP.ClientType != config.ClientClaudeCode {
+		t.Fatalf("loose ua-only got %+v, want claude-code", looseP)
+	}
+	stdP := identity.Detect("claude", "/v1/messages", uaOnlyHeaders, []byte(`{"model":"claude-sonnet-5-5"}`), config.DetectionStandard, cfg)
+	if stdP.ClientType != config.ClientGeneric {
+		t.Fatalf("standard ua-only got %+v, want generic", stdP)
+	}
+
+	spoofedBody := []byte(`{"model":"claude-sonnet-5-5","metadata":{"user_id":` + quoteJSONString(sampleValidClaudeUserID()) + `},"system":[{"type":"text","text":"You are Codex, based on GPT-6."}],"tools":[{"name":"apply_patch"},{"name":"shell_command"}],"messages":[{"role":"user","content":"fix"}]}`)
+	stdSpoof := identity.Detect("claude", "/v1/messages", sampleClaudeHeaders(), spoofedBody, config.DetectionStandard, cfg)
+	if stdSpoof.ClientType != config.ClientClaudeCode {
+		t.Fatalf("standard spoof got %+v, want claude-code", stdSpoof)
+	}
+	strictSpoof := identity.Detect("claude", "/v1/messages", sampleClaudeHeaders(), spoofedBody, config.DetectionStrict, cfg)
+	if strictSpoof.ClientType != config.ClientGeneric || strictSpoof.ClaimedClient != config.ClientClaudeCode || len(strictSpoof.ConflictSignals) == 0 {
+		t.Fatalf("strict spoof got %+v, want downgraded generic with conflict signals", strictSpoof)
+	}
+}
+
+func TestDetectCodexAndStrictConflict(t *testing.T) {
+	cfg, err := config.Compile(config.DefaultPluginConfig())
+	if err != nil {
+		t.Fatalf("Compile: %v", err)
+	}
+
+	codexBody := []byte(`{"model":"gpt-6-astra","instructions":"You are Codex.","input":[{"role":"user","content":"hi"}]}`)
+	p := identity.Detect("openai-response", "/v1/responses", sampleCodexHeaders(), codexBody, config.DetectionStandard, cfg)
+	if p.ClientType != config.ClientCodex || p.Confidence != "high" {
+		t.Fatalf("codex got %+v, want codex (high)", p)
+	}
+
+	spoofedCodexBody := []byte(`{"model":"gpt-6-astra","instructions":"You are Claude Code, Anthropic's official CLI for Claude.","input":[{"role":"user","content":"hi"}]}`)
+	strictP := identity.Detect("openai-response", "/v1/responses", sampleCodexHeaders(), spoofedCodexBody, config.DetectionStrict, cfg)
+	if strictP.ClientType != config.ClientGeneric || strictP.ClaimedClient != config.ClientCodex || len(strictP.ConflictSignals) == 0 {
+		t.Fatalf("strict codex spoof got %+v, want downgraded generic", strictP)
+	}
+}
+
+func TestDetectGeminiCLIAndCustomClient(t *testing.T) {
+	rawCfg := config.DefaultPluginConfig()
+	rawCfg.CustomClients = []config.CustomClientRule{
+		{
+			ClientType:       "cursor",
+			UserAgentPattern: `(?i)cursor/`,
+			EntryProtocols:   []string{"openai", "claude"},
+		},
+	}
+	cfg, err := config.Compile(rawCfg)
+	if err != nil {
+		t.Fatalf("Compile: %v", err)
+	}
+
+	geminiHeaders := http.Header{
+		"User-Agent":        []string{"GeminiCLI/0.5.0 (darwin; arm64)"},
+		"X-Goog-Api-Client": []string{"gl-node/22.0.0"},
+	}
+	geminiBody := []byte(`{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}`)
+	gp := identity.Detect("gemini", "/v1beta/models/gemini-3-flash:generateContent", geminiHeaders, geminiBody, config.DetectionStandard, cfg)
+	if gp.ClientType != config.ClientGeminiCLI {
+		t.Fatalf("gemini got %+v, want gemini-cli", gp)
+	}
+
+	cursorHeaders := http.Header{"User-Agent": []string{"Cursor/0.49.1"}}
+	cp := identity.Detect("openai", "/v1/chat/completions", cursorHeaders, []byte(`{"messages":[]}`), config.DetectionStandard, cfg)
+	if cp.ClientType != config.ClientType("cursor") {
+		t.Fatalf("cursor got %+v, want cursor", cp)
+	}
+}
+
+func TestInferAuthFromIDConfigAPIKeyAndOAuthFile(t *testing.T) {
+	p, kind := identity.InferAuthFromID("claude:apikey:e43228d99c97")
+	if p != "claude" || kind != "api_key" {
+		t.Fatalf("got (%q, %q), want (claude, api_key)", p, kind)
+	}
+	p2, kind2 := identity.InferAuthFromID("claude-user@example.com.json")
+	if p2 != "" || kind2 != "oauth" {
+		t.Fatalf("got (%q, %q), want ('', oauth)", p2, kind2)
+	}
+}

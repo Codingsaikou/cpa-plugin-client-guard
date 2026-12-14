@@ -1,12 +1,43 @@
 # `client-guard` — Client & Upstream Consistency Guard Plugin for CLIProxyAPI v8
 
-A native C ABI plugin (`v2.4.0`) for CLIProxyAPI v8 (`v8.0.80+`, `SchemaVersion = 10`) that detects downstream client identity, enforces client-to-key and client-to-upstream consistency policies (such as Claude Code OAuth and Codex OAuth), provides behavioral risk control, real-time upstream OAuth poison/error attribution, Prometheus `/metrics`, multi-CPA cluster policy & ban sync over PostgreSQL/MySQL/SQLite, and an embedded 12-page management console with a dry-run rule simulator.
+A native C ABI plugin (`v2.5.0`) for CLIProxyAPI v8 (`v8.0.80+`, `SchemaVersion = 10`) built with a layered DDD Go architecture and a modular Vite + TypeScript embedded console. It detects downstream client identity, enforces client-to-key and client-to-upstream consistency policies (such as Claude Code OAuth and Codex OAuth), provides behavioral risk control, real-time upstream OAuth poison/error attribution, Prometheus `/metrics`, multi-CPA cluster policy & ban sync over PostgreSQL/MySQL/SQLite, and an embedded 12-page management console with a dry-run rule simulator.
 
 ## Documentation
 
-- 📖 **[Usage Guide (中文)](./docs/USAGE_GUIDE.md)** — Architecture overview, plain-language glossary, L1–L3 tiered guides, 12-page Web console walkthrough, and complete `v2.2.0` YAML configuration reference.
-- 🚀 **[Deployment & Rollout Guide (中文)](./docs/DEPLOYMENT_GUIDE.md)** — Production installation, must-configure checklist, 3-phase progressive rollout (`audit` → `enforce` → cluster), single-node SQLite to multi-CPA MySQL migration, verification, and rollback SOP.
+- 🏗️ **[Architecture Guide](./docs/ARCHITECTURE.md)** — Four-layer DDD Go backend architecture, dependency inversion rules, modular Vite + TypeScript single-file UI embedding, and contributor extension guide.
+- 📖 **[Usage Guide (中文)](./docs/USAGE_GUIDE.md)** — Architecture overview, plain-language glossary, L1–L3 tiered guides, 12-page Web console walkthrough, and complete YAML configuration reference.
+- 🚀 **[Deployment & Rollout Guide (中文)](./docs/DEPLOYMENT_GUIDE.md)** — Production installation, must-configure checklist, 3-phase progressive rollout (`audit` → `enforce` → cluster), single-node SQLite to multi-CPA PostgreSQL/MySQL migration, verification, and rollback SOP.
 - 🔀 **[Proxy & Header Passthrough Guide (中文)](./docs/PROXY_PASSTHROUGH_GUIDE.md)** — Nginx & NewAPI header passthrough guide (real IP, caller ID, native client headers) with code-verified proof on outbound header isolation for Claude Code and Codex.
+
+## Project Layout
+
+```text
+cpa-plugin-client-guard/
+├── cmd/plugin/                # C-ABI shared-library entrypoint & composition root
+├── internal/
+│   ├── domain/                # Pure business domains (zero SQL/HTTP/CGO deps)
+│   │   ├── config/            #   Config schema, defaults, validation & compiler
+│   │   ├── identity/          #   Client fingerprint detectors (Claude/Codex/Gemini/custom)
+│   │   ├── policy/            #   Rule A (BeforeAuth) & Rule B (AfterAuth) evaluator
+│   │   ├── behavior/          #   Concurrency leases, multi-IP, anti-proxy, anti-distill, bans
+│   │   ├── upstream/          #   OAuth poison / error attribution & incident ring buffer
+│   │   ├── audit/             #   Audit event, counters, cluster stats & Store port
+│   │   └── alert/             #   Alert event DTO & Notifier port
+│   ├── app/                   # Application services (Engine, intercept, cluster sync, simulator)
+│   ├── infra/                 # Infrastructure adapters implementing domain/app ports
+│   │   ├── persistence/sqlstore/  # SQLite / PostgreSQL / MySQL store & CSV/JSONL export
+│   │   ├── alert/webhook/     #   Feishu/Lark interactive cards & generic JSON webhooks
+│   │   ├── cpa/               #   CPA Host RPC client (auth summaries)
+│   │   └── metrics/           #   Prometheus text exposition renderer
+│   └── interfaces/            # Inbound delivery adapters
+│       ├── rpc/               #   CPA plugin ABI JSON-RPC dispatcher & integration tests
+│       └── management/        #   17 management HTTP route handlers
+├── web/                       # Modular Vite + TypeScript Web Console
+│   ├── embed.go               #   //go:embed dist/index.html
+│   ├── src/                   #   styles/, types/, utils/, api/, store/, components/, pages/ (12 pages)
+│   └── dist/index.html        #   Built single-file bundle embedded into the Go shared library
+└── docs/                      # Architecture, usage, deployment & proxy guides
+```
 
 ## Features
 
@@ -32,21 +63,25 @@ A native C ABI plugin (`v2.4.0`) for CLIProxyAPI v8 (`v8.0.80+`, `SchemaVersion 
   - Fires instant Feishu/Webhook attribution cards on suspected poisoning/revocation (`alert_on_poison: true`) and optionally auto-isolates repeat offenders cluster-wide (`auto_isolate_enabled`, default `false`).
   - Exposes standard Prometheus text exposition metrics at `GET /v0/management/plugins/client-guard/metrics` for direct integration with Prometheus + Grafana + Alertmanager.
 - **Embedded 12-Page Management Console**:
-  - Static UI shell served at `/v0/resource/plugins/client-guard/ui` organized into 4 sidebar groups and 12 pages (**Monitoring**: Cluster/Node Dashboard, Risk Callers; **Protection Policies**: Global Policy, Key Bindings, Upstream Protection + OAuth Poison Attribution, Behavior Guard; **Audit Tools**: Intercept Logs with CSV/JSONL export up to 5,000 rows, Rule Simulator; **System Settings**: Data Storage + Cluster Policy Sync, Alerting, Access & Recognition, Basic Settings + Prometheus `/metrics`) — zero secrets in unauthenticated HTML.
+  - Static single-file UI bundle served at `/v0/resource/plugins/client-guard/ui` (compiled from modular Vite + TypeScript sources under `web/src/`) organized into 4 sidebar groups and 12 pages (**Monitoring**: Cluster/Node Dashboard, Risk Callers; **Protection Policies**: Global Policy, Key Bindings, Upstream Protection + OAuth Poison Attribution, Behavior Guard; **Audit Tools**: Intercept Logs with CSV/JSONL export up to 5,000 rows, Rule Simulator; **System Settings**: Data Storage + Cluster Policy Sync, Alerting, Access & Recognition, Basic Settings + Prometheus `/metrics`) — zero secrets in unauthenticated HTML.
   - 17 authenticated runtime APIs under `/v0/management/plugins/client-guard/*`: `status`, `config`, `events`, `events/export`, `events/clear`, `credentials`, `simulate`, `risk/callers`, `risk/action`, `alert/test`, `storage/status`, `storage/test`, `storage/sync-bans`, `storage/push-policy`, `storage/pull-policy`, `upstream/incidents`, `metrics`.
   - Persists configuration directly to CPA's `config.yaml` via `PUT /v8/management/config/plugins/configs/client-guard` with instant hot reload.
 
 ## Build & Test
 
 ```bash
-make test     # Run unit tests with race detector
-make build    # Compile shared library to ./dist/client-guard.{dylib,so,dll}
+make test       # Run go vet + unit/integration tests with race detector
+make build      # Compile C-ABI shared library from ./cmd/plugin (uses committed web/dist/index.html)
+make ui-install # Install Node dependencies in web/ (first time when developing UI)
+make all        # Typecheck & bundle web/ UI + compile Go shared library
 make install CPA_PLUGINS_DIR=/path/to/CLIProxyAPI/plugins
 ```
 
+> Go-only builders do **not** need Node.js installed to run `make build` or `make test`, because `web/dist/index.html` is committed and kept in sync by CI. When editing frontend code under `web/src/`, run `make ui` before building or committing.
+
 ## Multi-Platform Releases (GitHub Actions)
 
-Tagging a release (e.g. `git tag v2.4.0 && git push origin v2.4.0`) automatically runs tests and publishes prebuilt shared libraries to GitHub Releases:
+Tagging a release (e.g. `git tag v2.5.0 && git push origin v2.5.0`) automatically typechecks & bundles `web/`, runs `go vet` and `go test -race ./...`, and publishes prebuilt shared libraries to GitHub Releases:
 
 - `client-guard-linux-amd64.so`
 - `client-guard-linux-arm64.so`

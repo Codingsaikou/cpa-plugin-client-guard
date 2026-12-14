@@ -23,18 +23,27 @@ endif
 
 OUT_BIN := $(OUT_DIR)/$(PLUGIN_NAME).$(PLUGIN_EXT)
 
-.PHONY: build install test fmt clean
+.PHONY: ui-install ui build all install test fmt clean
+
+ui-install:
+	cd web && npm ci
+
+ui:
+	cd web && npm run typecheck && npm run build
 
 build:
 	mkdir -p $(OUT_DIR)
-	CGO_ENABLED=1 GOARCH=$(GOARCH) GOAMD64=$(GOAMD64) GOARM64=$(GOARM64) CGO_CFLAGS="$(strip $(GO_PLUGIN_CGO_CFLAGS) $(CGO_CFLAGS))" go build -buildmode=c-shared -o $(OUT_BIN) .
+	CGO_ENABLED=1 GOARCH=$(GOARCH) GOAMD64=$(GOAMD64) GOARM64=$(GOARM64) CGO_CFLAGS="$(strip $(GO_PLUGIN_CGO_CFLAGS) $(CGO_CFLAGS))" go build -buildmode=c-shared -o $(OUT_BIN) ./cmd/plugin
 	rm -f $(OUT_DIR)/$(PLUGIN_NAME).h
+
+all: ui build
 
 install: build
 	mkdir -p $(CPA_PLUGINS_DIR)
 	cp $(OUT_BIN) $(CPA_PLUGINS_DIR)/$(PLUGIN_NAME).$(PLUGIN_EXT)
 
 test:
+	go vet ./...
 	go test -v -race ./...
 
 fmt:

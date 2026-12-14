@@ -1,4 +1,5 @@
-dist/
+/dist/
+web/node_modules/
 *.so
 *.dylib
 *.dll
@@ -10,4 +11,3 @@ logs/
 *.db
 *.db-shm
 *.db-wal
-

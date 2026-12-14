@@ -13,6 +13,21 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: web/package-lock.json
+
+      - name: Typecheck & build embedded Web UI
+        working-directory: web
+        run: |
+          npm ci
+          npm run typecheck
+          npm run build
+          ls -lh dist/index.html
+
       - name: Set up Go
         uses: actions/setup-go@v5
         with:
@@ -30,13 +45,13 @@ jobs:
       - name: Vet
         run: go vet ./...
 
-      - name: Unit tests (with race detector)
+      - name: Unit & integration tests (with race detector)
         run: go test -v -race ./...
 
       - name: Build Linux amd64 shared library
         run: |
           mkdir -p dist
           CGO_ENABLED=1 GOARCH=amd64 GOAMD64=v1 CGO_CFLAGS="-march=x86-64" \
-            go build -buildmode=c-shared -o dist/client-guard-linux-amd64.so .
+            go build -buildmode=c-shared -o dist/client-guard-linux-amd64.so ./cmd/plugin
           rm -f dist/client-guard-linux-amd64.h
           ls -lh dist/
