@@ -202,4 +202,27 @@ func TestSideChannelClientHeadersBehindNewAPI(t *testing.T) {
 	if gotCodex.ClientType != config.ClientCodex {
 		t.Fatalf("side-channel codex-acp failed: got %+v", gotCodex)
 	}
+
+	// Claude Code Haiku helper (e.g. claude-haiku-5-5 title/probe) without claude-code-20250219 or legacy 2025 betas.
+	haikuBody := []byte(`{"model":"claude-haiku-5-5","metadata":{"user_id":"{\"device_id\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\",\"session_id\":\"a2069366-a9bf-4180-9e7b-93cf155f91f5\"}"},"messages":[{"role":"user","content":"Generate title"}]}`)
+	haikuHdrs := http.Header{
+		"User-Agent":          []string{"Go-http-client/1.1"},
+		"X-Guard-Client-UA":   []string{"claude-cli/2.1.346 (external, claude-vscode, agent-sdk/0.3.346)"},
+		"X-Guard-Client-App":  []string{"cli"},
+		"X-Guard-Client-Beta": []string{"{client_header:Anthropic-Beta}"},
+		"Anthropic-Version":   []string{"2023-06-01"},
+	}
+	gotHaiku := identity.Detect("claude", "/v1/messages", haikuHdrs, haikuBody, config.DetectionStrict, cfg)
+	if gotHaiku.ClientType != config.ClientClaudeCode || !gotHaiku.IsHelperRequest {
+		t.Fatalf("side-channel haiku helper failed: got %+v", gotHaiku)
+	}
+
+	// Missing X-App on Haiku must still fail strict/standard detection.
+	haikuNoXApp := http.Header{
+		"X-Guard-Client-UA": []string{"claude-cli/2.1.347 (external, cli)"},
+	}
+	gotNoXApp := identity.Detect("claude", "/v1/messages", haikuNoXApp, haikuBody, config.DetectionStrict, cfg)
+	if gotNoXApp.ClientType != config.ClientGeneric {
+		t.Fatalf("haiku without X-App should be generic, got %+v", gotNoXApp)
+	}
 }

@@ -212,10 +212,14 @@ func isClaudeHelperProfile(headers http.Header, body []byte, betaHeader string) 
 	if !strings.Contains(model, "haiku") {
 		return false
 	}
-	if !HeaderTokensContain(betaHeader, "interleaved-thinking-2025-05-14") ||
-		!HeaderTokensContain(betaHeader, "context-management-2025-06-27") ||
-		!HeaderTokensContain(betaHeader, "prompt-caching-scope-2026-01-05") {
+	// Official Claude Code Haiku helper calls (title generation, subagent probes, summaries)
+	// omit claude-code-20250219 and vary beta headers across versions (e.g. 2.1.346/2.1.347 +
+	// claude-haiku-5-5). Caller still requires validFullUA, native entrypoint, X-App, and valid
+	// metadata.user_id, plus strict body conflict scanning.
+	ver := strings.TrimSpace(HeaderGetCI(headers, "Anthropic-Version"))
+	if ver != "" && ver != "2023-06-01" {
 		return false
 	}
-	return strings.TrimSpace(HeaderGetCI(headers, "Anthropic-Version")) == "2023-06-01"
+	_ = betaHeader
+	return true
 }
