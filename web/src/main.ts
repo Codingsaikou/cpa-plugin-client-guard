@@ -176,7 +176,7 @@ async function boot(): Promise<void> {
   });
 
   $button('collapseBtn').onclick = () => {
-    document.querySelector('.sidebar')?.classList.toggle('collapsed');
+    $el('app').classList.toggle('collapsed');
   };
   $button('topRefreshBtn').onclick = () => {
     void refreshAll().then(() => toast('已刷新全集群数据', 'ok'));

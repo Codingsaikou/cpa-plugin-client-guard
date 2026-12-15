@@ -1,4 +1,4 @@
-import { apiRequest, resolveBasePrefix } from '../api/client';
+import { apiRequest } from '../api/client';
 import { toast } from '../components/toast';
 import { markDirty, state } from '../store/state';
 import { esc } from '../utils/dom';
@@ -11,7 +11,7 @@ export function renderSettings(container: HTMLElement): void {
     return;
   }
 
-  const metricsURL = `${window.location.origin}${resolveBasePrefix()}/metrics`;
+  const metricsURL = 'http://127.0.0.1:9180/metrics';
 
   container.innerHTML = `
     <div class="grid-2">
@@ -88,12 +88,13 @@ export function renderSettings(container: HTMLElement): void {
       <div class="card-head">
         <div>
           <h3 class="card-title">Prometheus 监控指标接入</h3>
-          <p class="card-desc">供线上 Prometheus 抓取并配置 Grafana 仪表盘 / Alertmanager 告警</p>
+          <p class="card-desc">仅限内网 Prometheus 抓取（外网 /guard/metrics 已按安全边界强制返回 404）</p>
         </div>
+        <span class="badge badge-ok">仅内网开放</span>
       </div>
       <div style="display:flex;gap:10px;align-items:center;">
         <input type="text" readonly class="mono" value="${esc(metricsURL)}" style="flex:1;" />
-        <button type="button" class="btn btn-sm" id="copyMetricsBtn">复制地址</button>
+        <button type="button" class="btn btn-sm" id="copyMetricsBtn">复制内网地址</button>
       </div>
     </div>
   `;
