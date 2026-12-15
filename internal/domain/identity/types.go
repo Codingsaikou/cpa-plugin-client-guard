@@ -107,3 +107,27 @@ func HeaderTokensContain(joined, target string) bool {
 	}
 	return false
 }
+
+// isUnresolvedTemplate guards against gateway header templates (e.g. NewAPI "{client_header:...}")
+// when the original downstream client did not send that header.
+func isUnresolvedTemplate(val string) bool {
+	return strings.HasPrefix(val, "{client_header:") && strings.HasSuffix(val, "}")
+}
+
+// HeaderWithFallbackCI prefers a gateway side-channel header (e.g. X-Guard-Client-UA) when present
+// and valid, falling back to the standard HTTP header for direct CPA connections.
+func HeaderWithFallbackCI(headers http.Header, primary, fallback string) string {
+	if v := strings.TrimSpace(HeaderGetCI(headers, primary)); v != "" && !isUnresolvedTemplate(v) {
+		return v
+	}
+	return strings.TrimSpace(HeaderGetCI(headers, fallback))
+}
+
+// JoinedHeaderWithFallbackCI joins values from a gateway side-channel header when present and valid,
+// falling back to the standard HTTP header.
+func JoinedHeaderWithFallbackCI(headers http.Header, primary, fallback string) string {
+	if v := strings.TrimSpace(JoinedHeaderValuesCI(headers, primary)); v != "" && !isUnresolvedTemplate(v) {
+		return v
+	}
+	return strings.TrimSpace(JoinedHeaderValuesCI(headers, fallback))
+}

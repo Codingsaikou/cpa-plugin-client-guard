@@ -159,3 +159,47 @@ func TestInferAuthFromIDConfigAPIKeyAndOAuthFile(t *testing.T) {
 		t.Fatalf("got (%q, %q), want ('', oauth)", p2, kind2)
 	}
 }
+
+func TestSideChannelClientHeadersBehindNewAPI(t *testing.T) {
+	cfg, err := config.Compile(config.DefaultPluginConfig())
+	if err != nil {
+		t.Fatalf("compile default config failed: %v", err)
+	}
+	validBody := []byte(`{"model":"claude-opus-5-5","metadata":{"user_id":"{\"device_id\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\",\"session_id\":\"a2069366-a9bf-4180-9e7b-93cf155f91f5\"}"},"messages":[{"role":"user","content":"hi"}]}`)
+
+	// NewAPI replaces User-Agent with Go-http-client/1.1, while forwarding real headers in X-Guard-Client-*.
+	claudeHdrs := http.Header{
+		"User-Agent":          []string{"Go-http-client/1.1"},
+		"X-Guard-Client-UA":   []string{"claude-cli/2.1.347 (external, cli)"},
+		"X-Guard-Client-App":  []string{"cli"},
+		"X-Guard-Client-Beta": []string{"claude-code-20250219,interleaved-thinking-2025-05-14"},
+	}
+	got := identity.Detect("claude", "/v1/messages", claudeHdrs, validBody, config.DetectionStrict, cfg)
+	if got.ClientType != config.ClientClaudeCode || got.Subclient != "claude-code-cli" || got.Confidence != "high" {
+		t.Fatalf("side-channel claude-code failed: got %+v", got)
+	}
+
+	// Approved Orca key behind NewAPI side-channel headers.
+	orcaHdrs := http.Header{
+		"User-Agent":          []string{"Go-http-client/1.1"},
+		"X-Guard-Client-UA":   []string{"claude-cli/2.1.336 (external, orca, agent-sdk/0.3.330)"},
+		"X-Guard-Client-App":  []string{"cli"},
+		"X-Guard-Client-Beta": []string{"claude-code-20250219"},
+	}
+	gotOrca := identity.Detect("claude", "/v1/messages", orcaHdrs, validBody, config.DetectionStrict, cfg)
+	if gotOrca.ClientType != config.ClientClaudeCode || gotOrca.Subclient != "claude-code-orca" {
+		t.Fatalf("side-channel orca failed: got %+v", gotOrca)
+	}
+
+	// Codex ACP behind NewAPI with unresolved placeholder in optional header.
+	codexHdrs := http.Header{
+		"User-Agent":                []string{"Go-http-client/1.1"},
+		"X-Guard-Client-UA":         []string{"@agentclientprotocol/codex-acp/0.4.2"},
+		"X-Guard-Client-Originator": []string{"{client_header:originator}"},
+		"X-Guard-Client-Session":    []string{"sess-123"},
+	}
+	gotCodex := identity.Detect("openai-response", "/v1/responses", codexHdrs, []byte(`{"input":"hello"}`), config.DetectionStrict, cfg)
+	if gotCodex.ClientType != config.ClientCodex {
+		t.Fatalf("side-channel codex-acp failed: got %+v", gotCodex)
+	}
+}

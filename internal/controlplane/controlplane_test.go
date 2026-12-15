@@ -294,3 +294,97 @@ func TestHTTPAPIAuthSnapshotETagGzipAndManualNewAPIBan(t *testing.T) {
 		t.Fatalf("expected 200 from /metrics, got %d", respMet.StatusCode)
 	}
 }
+
+func TestCachedClaudeCodeOutputInputRatioNoFalsePositive(t *testing.T) {
+	svc := newTestService(t, "")
+	pol, _, _, _ := svc.GetPolicy()
+	pol.AntiDistill.Enabled = true
+	pol.AntiDistill.MinSamples = 5
+	pol.AntiDistill.LowCacheHitRatio = 0.25
+	pol.AntiDistill.HighOutputInputRatio = 0.60
+	if _, err := svc.UpdatePolicy(context.Background(), pol, "tester"); err != nil {
+		t.Fatalf("UpdatePolicy failed: %v", err)
+	}
+
+	now := time.Now()
+	// 1. Realistic cached Claude Code session: uncached input=2, cache_read=140000, cache_creation=3000, output=600.
+	// Previously output/input divided by input=2 -> ratio 300.0 (false positive output_input_inversion!).
+	var events []protocol.TelemetryEvent
+	for i := 0; i < 6; i++ {
+		reqID := fmt.Sprintf("cc-req-%d", i)
+		ts := now.Add(time.Duration(i*15) * time.Second)
+		events = append(events,
+			protocol.TelemetryEvent{
+				Kind: protocol.EventKindRequest, NodeID: "cpa-c", Timestamp: ts,
+				RequestID: reqID, CallerID: "user:17", CallerDisplay: "zhujunwei_dxm",
+				ClientIP: "223.223.178.6", Subnet: "223.223.178.0/24",
+				DetectedClient: config.ClientClaudeCode, DeviceIDHash: "dev-cc",
+				UAVariant:    "claude-cli/2.1.347 (external, cli)",
+				MessageCount: 40 + i, HasTools: true, HasToolResult: true,
+				EffectiveAction: config.ActionAllow,
+			},
+			protocol.TelemetryEvent{
+				Kind: protocol.EventKindUsage, NodeID: "cpa-c", Timestamp: ts.Add(3 * time.Second),
+				RequestID: reqID, InputTokens: 2, OutputTokens: 600,
+				CacheRead: 140000, CacheCreation: 3000,
+			},
+		)
+	}
+
+	// 2. Genuine uncached distiller: input=150, cache_read=0, cache_creation=0, output=600 (ratio=4.0).
+	for i := 0; i < 6; i++ {
+		reqID := fmt.Sprintf("dist-req-%d", i)
+		ts := now.Add(time.Duration(i*10) * time.Second)
+		events = append(events,
+			protocol.TelemetryEvent{
+				Kind: protocol.EventKindRequest, NodeID: "cpa-c", Timestamp: ts,
+				RequestID: reqID, CallerID: "user:99", CallerDisplay: "distiller",
+				ClientIP: "198.51.100.10", Subnet: "198.51.100.0/24",
+				DetectedClient: config.ClientGeneric, DeviceIDHash: "dev-dist",
+				UAVariant:    "python-requests/2.31",
+				MessageCount: 1, SingleTurn: true, HasTools: false, HasToolResult: false,
+				EffectiveAction: config.ActionAudit,
+			},
+			protocol.TelemetryEvent{
+				Kind: protocol.EventKindUsage, NodeID: "cpa-c", Timestamp: ts.Add(2 * time.Second),
+				RequestID: reqID, InputTokens: 150, OutputTokens: 600,
+				CacheRead: 0, CacheCreation: 0,
+			},
+		)
+	}
+
+	svc.IngestEvents(context.Background(), events)
+
+	ccList := svc.ListCallers("", "zhujunwei", 10)
+	if len(ccList) != 1 {
+		t.Fatalf("expected 1 Claude Code caller, got %d", len(ccList))
+	}
+	cc := ccList[0]
+	if cc.RiskScore != 0 {
+		t.Fatalf("expected 0 risk score for genuine cached Claude Code user, got score=%d tags=%v ratio=%.4f", cc.RiskScore, cc.RiskTags, cc.OutputInputRatio)
+	}
+	if cc.CacheHitRatio < 0.95 || cc.CacheHitRatio > 0.99 {
+		t.Fatalf("expected realistic cache hit ratio ~0.979 including cache_creation, got %.4f", cc.CacheHitRatio)
+	}
+	if cc.OutputInputRatio >= 0.01 {
+		t.Fatalf("expected tiny output/input ratio ~0.0042, got %.4f", cc.OutputInputRatio)
+	}
+
+	distList := svc.ListCallers("", "distiller", 10)
+	if len(distList) != 1 {
+		t.Fatalf("expected 1 distiller caller, got %d", len(distList))
+	}
+	dist := distList[0]
+	if dist.OutputInputRatio < 3.9 {
+		t.Fatalf("expected distiller output/input ratio ~4.0, got %.4f", dist.OutputInputRatio)
+	}
+	hasInv := false
+	for _, tag := range dist.RiskTags {
+		if tag == "output_input_inversion" {
+			hasInv = true
+		}
+	}
+	if !hasInv {
+		t.Fatalf("expected distiller to trigger output_input_inversion, got tags=%v", dist.RiskTags)
+	}
+}

@@ -25,6 +25,7 @@ var (
 		"local-agent":       true,
 		"local_agent":       true,
 		"t3-code":           true,
+		"orca":              true,
 	}
 	claudeKnownEntrypoints = map[string]string{
 		"cli":                       "claude-code-cli",
@@ -40,6 +41,7 @@ var (
 		"local-agent":               "claude-local-agent",
 		"local_agent":               "claude-local-agent",
 		"t3-code":                   "t3-code",
+		"orca":                      "claude-code-orca",
 	}
 )
 
@@ -54,9 +56,9 @@ func detectClaudeCode(proto, pathLower string, headers http.Header, body []byte,
 		return ClientProfile{}, false
 	}
 
-	ua := HeaderGetCI(headers, "User-Agent")
-	xApp := strings.TrimSpace(HeaderGetCI(headers, "X-App"))
-	betaHeader := JoinedHeaderValuesCI(headers, "Anthropic-Beta")
+	ua := HeaderWithFallbackCI(headers, "X-Guard-Client-UA", "User-Agent")
+	xApp := HeaderWithFallbackCI(headers, "X-Guard-Client-App", "X-App")
+	betaHeader := JoinedHeaderWithFallbackCI(headers, "X-Guard-Client-Beta", "Anthropic-Beta")
 
 	parsedUA, validFullUA := parseClaudeUA(ua)
 	hasUAPrefix := claudeUAPrefixRegex.MatchString(strings.TrimSpace(ua))

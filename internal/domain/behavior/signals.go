@@ -143,7 +143,7 @@ func isDatacenterIP(ipStr string, cidrs []*net.IPNet) bool {
 func extractBodyBehaviorSignals(sourceFormat string, headers http.Header, body []byte, xffPublicCount int) bodySignals {
 	var sig bodySignals
 
-	if ua := strings.TrimSpace(identity.HeaderGetCI(headers, "User-Agent")); ua != "" {
+	if ua := identity.HeaderWithFallbackCI(headers, "X-Guard-Client-UA", "User-Agent"); ua != "" {
 		if len(ua) > 64 {
 			ua = ua[:64]
 		}
@@ -159,8 +159,8 @@ func extractBodyBehaviorSignals(sourceFormat string, headers http.Header, body [
 		sig.proxyHeaders = append(sig.proxyHeaders, fmt.Sprintf("xff_multi_hop(%d)", xffPublicCount))
 	}
 
-	for _, hdr := range []string{"X-Claude-Code-Session-Id", "X-OpenCode-Session-Id", "Session_id", "X-Session-Id"} {
-		if v := strings.TrimSpace(identity.HeaderGetCI(headers, hdr)); v != "" {
+	for _, hdr := range []string{"X-Claude-Code-Session-Id", "X-OpenCode-Session-Id", "X-Guard-Client-Session", "Session_id", "X-Session-Id"} {
+		if v := strings.TrimSpace(identity.HeaderGetCI(headers, hdr)); v != "" && !strings.HasPrefix(v, "{client_header:") {
 			sig.sessionID = v
 			break
 		}

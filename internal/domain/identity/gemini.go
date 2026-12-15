@@ -16,7 +16,7 @@ func detectGeminiCLI(proto string, headers http.Header, body []byte, level strin
 		return ClientProfile{}, false
 	}
 
-	ua := strings.TrimSpace(HeaderGetCI(headers, "User-Agent"))
+	ua := HeaderWithFallbackCI(headers, "X-Guard-Client-UA", "User-Agent")
 	if ua == "" || !geminiCLIUAPattern.MatchString(ua) {
 		return ClientProfile{}, false
 	}
@@ -62,7 +62,7 @@ func detectGeminiCLI(proto string, headers http.Header, body []byte, level strin
 }
 
 func detectCustomClient(proto string, headers http.Header, rules []config.CompiledCustomClient) (ClientProfile, bool) {
-	ua := strings.TrimSpace(HeaderGetCI(headers, "User-Agent"))
+	ua := HeaderWithFallbackCI(headers, "X-Guard-Client-UA", "User-Agent")
 	for _, rule := range rules {
 		if len(rule.EntryProtocols) > 0 {
 			if _, ok := rule.EntryProtocols[proto]; !ok {

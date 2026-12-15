@@ -100,6 +100,7 @@ type Engine struct {
 	totalRequests  atomic.Int64
 	totalBlocked   atomic.Int64
 	totalFallbacks atomic.Int64
+	totalAudited   atomic.Int64
 }
 
 func NewEngine(host HostGateway, nowFunc func() time.Time) *Engine {
@@ -216,6 +217,7 @@ func (e *Engine) buildHeartbeat() protocol.NodeHeartbeat {
 		TotalRequests:    e.totalRequests.Load(),
 		TotalBlocked:     e.totalBlocked.Load(),
 		TotalFallbacks:   e.totalFallbacks.Load(),
+		TotalAudited:     e.totalAudited.Load(),
 		Timestamp:        e.nowFunc().UTC(),
 	}
 }
@@ -281,6 +283,7 @@ func (e *Engine) EvaluateBeforeAuth(req InterceptRequest) InterceptOutcome {
 				}
 			}
 			// Audit mode: observe only.
+			e.totalAudited.Add(1)
 			e.storePending(req.RequestID, st)
 			e.enqueueEvent(e.buildTelemetryEvent(protocol.EventKindRequest, req.RequestID, req.TraceID, st, config.ActionAudit, "audit(isolated): "+reason, false))
 			return InterceptOutcome{}
@@ -351,6 +354,7 @@ func (e *Engine) EvaluateAfterAuth(req InterceptRequest) InterceptOutcome {
 					ResponseBody:   policy.BuildRejectResponseBody(req.SourceFormat, snap.Raw.ErrorDetailMode, reason),
 				}
 			}
+			e.totalAudited.Add(1)
 			e.enqueueEvent(e.buildTelemetryEvent(protocol.EventKindRequest, req.RequestID, req.TraceID, st, config.ActionAudit, "audit(degrade): "+reason, false))
 		}
 	}
@@ -389,6 +393,7 @@ func (e *Engine) EvaluateAfterAuth(req InterceptRequest) InterceptOutcome {
 						}
 					}
 					// Audit mode: record & allow.
+					e.totalAudited.Add(1)
 					e.enqueueEvent(e.buildTelemetryEvent(protocol.EventKindRequest, req.RequestID, req.TraceID, st, config.ActionAudit, reason, false))
 					return InterceptOutcome{}
 				}
@@ -427,6 +432,7 @@ func (e *Engine) EvaluateAfterAuth(req InterceptRequest) InterceptOutcome {
 					ResponseBody:   policy.BuildRateLimitResponseBody(req.SourceFormat, snap.Raw.ErrorDetailMode, reason),
 				}
 			}
+			e.totalAudited.Add(1)
 			e.enqueueEvent(e.buildTelemetryEvent(protocol.EventKindRequest, req.RequestID, req.TraceID, st, config.ActionAudit, "audit(oauth_cap): "+reason, false))
 			return InterceptOutcome{}
 		}

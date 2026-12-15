@@ -152,6 +152,8 @@ function openCallerDrawer(c: CallerProfileView, newapiReady: boolean, onRefresh:
       <div class="kv-item"><span>最近 IP / 客户端</span><strong class="mono">${esc(c.last_ip || '—')} / ${esc(c.last_client_type || '—')}</strong></div>
       <div class="kv-item"><span>并发网段 / 24h 设备</span><strong class="mono">${c.overlap_subnets_10m} / ${c.device_ids_24h}</strong></div>
       <div class="kv-item"><span>Prompt 缓存 / 单轮占比</span><strong class="mono">${Math.round((c.cache_hit_ratio || 0) * 100)}% / ${Math.round((c.single_turn_ratio || 0) * 100)}%</strong></div>
+      <div class="kv-item"><span>工具占比 / 输出输入比</span><strong class="mono">${Math.round((c.tool_usage_ratio || 0) * 100)}% / ${(c.output_input_ratio || 0).toFixed(3)}</strong></div>
+      <div class="kv-item"><span>10m UA 变体 / 24h 活跃小时</span><strong class="mono">${c.ua_variants_10m} 种 / ${c.active_hours_24h} 小时</strong></div>
     </div>
 
     <h4 style="margin:0 0 8px;font-size:13px;color:var(--text-2);">全集群风险扣分明细</h4>

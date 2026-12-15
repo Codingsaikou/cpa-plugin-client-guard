@@ -141,6 +141,7 @@ function renderPolicyEditor(container: HTMLElement, onRerender: () => void): voi
           <div class="field"><label>低工具调用红线</label><input id="adTool" type="number" step="0.05" min="0" max="1" value="${pol.anti_distill.low_tool_usage_ratio}" /></div>
           <div class="field"><label>机械节奏 CV 红线</label><input id="adCV" type="number" step="0.05" min="0" max="1" value="${pol.anti_distill.low_interval_cv}" /></div>
           <div class="field"><label>24h 活跃小时红线</label><input id="adHrs" type="number" min="6" max="24" value="${pol.anti_distill.max_active_hours_24h}" /></div>
+          <div class="field"><label>高输出/输入比红线（含缓存总 Prompt）</label><input id="adOutIn" type="number" step="0.05" min="0.05" max="10" value="${pol.anti_distill.high_output_input_ratio}" /></div>
         </div>
       </div>
 
@@ -210,6 +211,7 @@ function renderPolicyEditor(container: HTMLElement, onRerender: () => void): voi
   bindNum('adTool', (v) => (pol.anti_distill.low_tool_usage_ratio = v));
   bindNum('adCV', (v) => (pol.anti_distill.low_interval_cv = v));
   bindNum('adHrs', (v) => (pol.anti_distill.max_active_hours_24h = Math.max(6, v || 18)));
+  bindNum('adOutIn', (v) => (pol.anti_distill.high_output_input_ratio = v || 0.6));
 
   bindNum('thWarn', (v) => (pol.thresholds.warn_score = Math.max(1, v || 40)));
   bindNum('thDeg', (v) => (pol.thresholds.degrade_score = Math.max(1, v || 60)));

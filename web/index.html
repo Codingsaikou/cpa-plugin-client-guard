@@ -90,12 +90,22 @@
           <span id="nodeFocusTag" class="badge badge-info hidden" style="margin-left:8px;"></span>
         </div>
         <div class="topbar-right">
+          <div class="refresh-ctrl" title="页面隐藏、编辑策略、输入筛选或查看详情时自动暂停，切回标签页立即刷新">
+            <span id="autoRefreshDot" class="refresh-dot active"></span>
+            <select id="autoRefreshSel" class="refresh-select" aria-label="自动刷新频率">
+              <option value="0">自动刷新：关</option>
+              <option value="5">每 5 秒刷新</option>
+              <option value="10" selected>每 10 秒刷新</option>
+              <option value="30">每 30 秒刷新</option>
+            </select>
+            <span id="lastRefreshText" class="refresh-ts">--:--:--</span>
+          </div>
           <button id="topModePill" type="button" class="mode-pill mp-audit" title="点击切换总模式">
             <span class="mode-dot"></span>
             <span id="topModeText">仅观察</span>
           </button>
           <span id="topSnapPill" class="badge badge-neutral" title="当前广播快照版本">rev-0</span>
-          <button id="topRefreshBtn" type="button" class="btn btn-icon" title="刷新全集群数据">
+          <button id="topRefreshBtn" type="button" class="btn btn-icon" title="立即刷新全集群数据">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
           </button>
         </div>

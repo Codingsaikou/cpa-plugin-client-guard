@@ -10,7 +10,7 @@ import (
 )
 
 var (
-	codexUAPattern         = regexp.MustCompile(`(?i)(^codex[-_/ ]|codex-tui/|codex_cli_rs/|codex_vscode/|codex-cli/|chatgpt-codex/)`)
+	codexUAPattern         = regexp.MustCompile(`(?i)(^codex[-_/ ]|codex-tui/|codex_cli_rs/|codex_vscode/|codex-cli/|codex-acp/|chatgpt-codex/)`)
 	codexOriginatorPattern = regexp.MustCompile(`(?i)^codex([-_].*)?$`)
 )
 
@@ -19,8 +19,8 @@ func detectCodex(proto, pathLower string, headers http.Header, body []byte, leve
 		return ClientProfile{}, false
 	}
 
-	ua := strings.TrimSpace(HeaderGetCI(headers, "User-Agent"))
-	originator := strings.TrimSpace(HeaderGetCI(headers, "Originator"))
+	ua := HeaderWithFallbackCI(headers, "X-Guard-Client-UA", "User-Agent")
+	originator := HeaderWithFallbackCI(headers, "X-Guard-Client-Originator", "Originator")
 	hasCodexUA := ua != "" && codexUAPattern.MatchString(ua)
 	hasCodexOriginator := originator != "" && codexOriginatorPattern.MatchString(originator)
 
@@ -45,9 +45,10 @@ func detectCodex(proto, pathLower string, headers http.Header, body []byte, leve
 		"Version",
 		"Session-Id",
 		"session_id",
+		"X-Guard-Client-Session",
 		"Thread-Id",
 	} {
-		if strings.TrimSpace(HeaderGetCI(headers, hdr)) != "" {
+		if v := strings.TrimSpace(HeaderGetCI(headers, hdr)); v != "" && !isUnresolvedTemplate(v) {
 			secondarySignals++
 			signals = append(signals, "header:"+strings.ToLower(hdr))
 		}

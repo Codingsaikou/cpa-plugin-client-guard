@@ -4,8 +4,8 @@ import './styles/components.css';
 import './styles/overlays.css';
 
 import { apiRequest, refreshNewAPIAdminSession, saveToken, UnauthorizedError } from './api/client';
-import { initDrawerBindings } from './components/drawer';
-import { initModalBindings } from './components/modal';
+import { initDrawerBindings, isDrawerOpen } from './components/drawer';
+import { initModalBindings, isModalOpen } from './components/modal';
 import { toast } from './components/toast';
 import { renderDashboard, renderRisk, renderRulesLogs, renderSettings, renderUpstreams } from './pages';
 import { clearDirty, discardDraft, registerDirtyListener, setPolicyLoaded, state } from './store/state';
@@ -121,23 +121,140 @@ async function queryEvents(): Promise<void> {
   }
 }
 
-async function refreshAll(): Promise<void> {
-  const cq = new URLSearchParams({ limit: '150' });
-  if (state.riskFilterLevel) cq.set('level', state.riskFilterLevel);
-  if (state.riskFilterSearch) cq.set('search', state.riskFilterSearch);
+const AUTO_REFRESH_KEY = 'cg_v3_auto_refresh_sec';
+let autoRefreshSec = 10;
+let autoRefreshTimer: number | null = null;
+let refreshInFlight = false;
 
-  const [ov, polResp, callersResp, incResp] = await Promise.all([
-    apiRequest<OverviewPayload>('/api/v1/admin/overview'),
-    apiRequest<PolicyResponse>('/api/v1/admin/policy'),
-    apiRequest<{ callers: CallerProfileView[] }>('/api/v1/admin/callers?' + cq.toString()),
-    apiRequest<{ incidents: UpstreamIncident[] }>('/api/v1/admin/incidents?limit=100'),
-  ]);
+function loadAutoRefreshSec(): number {
+  try {
+    const raw = window.localStorage.getItem(AUTO_REFRESH_KEY);
+    if (raw === null) return 10;
+    const n = Number(raw);
+    return n === 0 || n === 5 || n === 10 || n === 30 ? n : 10;
+  } catch {
+    return 10;
+  }
+}
 
-  state.overview = ov;
-  setPolicyLoaded(polResp.policy, polResp.revision, polResp.updated_by, polResp.updated_at);
-  state.callers = callersResp.callers || [];
-  state.incidents = incResp.incidents || [];
-  renderCurrentPage();
+function saveAutoRefreshSec(sec: number): void {
+  try {
+    window.localStorage.setItem(AUTO_REFRESH_KEY, String(sec));
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function isEditingInsidePages(): boolean {
+  const active = document.activeElement;
+  if (!active) return false;
+  const root = document.getElementById('pagesRoot');
+  if (!root || !root.contains(active)) return false;
+  const tag = active.tagName;
+  return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
+}
+
+function shouldPauseAutoRefresh(): boolean {
+  if (document.hidden) return true;
+  if (!$el('authGate').classList.contains('hidden')) return true;
+  if (state.dirty) return true;
+  if (isDrawerOpen() || isModalOpen()) return true;
+  if (isEditingInsidePages()) return true;
+  return false;
+}
+
+function updateRefreshIndicator(paused = false): void {
+  const dot = document.getElementById('autoRefreshDot');
+  if (!dot) return;
+  dot.classList.remove('active', 'paused');
+  if (autoRefreshSec <= 0) return;
+  dot.classList.add(paused ? 'paused' : 'active');
+}
+
+function markRefreshedNow(): void {
+  const ts = document.getElementById('lastRefreshText');
+  if (ts) {
+    ts.textContent = new Date().toLocaleTimeString('zh-CN', { hour12: false });
+  }
+}
+
+function restartAutoRefreshTimer(): void {
+  if (autoRefreshTimer !== null) {
+    window.clearInterval(autoRefreshTimer);
+    autoRefreshTimer = null;
+  }
+  updateRefreshIndicator(false);
+  if (autoRefreshSec <= 0) return;
+  autoRefreshTimer = window.setInterval(() => {
+    if (shouldPauseAutoRefresh()) {
+      updateRefreshIndicator(true);
+      return;
+    }
+    updateRefreshIndicator(false);
+    void refreshAll(true);
+  }, autoRefreshSec * 1000);
+}
+
+async function refreshAll(silent = false): Promise<void> {
+  if (refreshInFlight) return;
+  refreshInFlight = true;
+  try {
+    const cq = new URLSearchParams({ limit: '150' });
+    if (state.riskFilterLevel) cq.set('level', state.riskFilterLevel);
+    if (state.riskFilterSearch) cq.set('search', state.riskFilterSearch);
+
+    const refreshLogs = state.currentPage === 'rules_logs' && state.rulesLogsTab === 'logs' && state.logOffset === 0;
+    const tasks: [
+      Promise<OverviewPayload>,
+      Promise<PolicyResponse>,
+      Promise<{ callers: CallerProfileView[] }>,
+      Promise<{ incidents: UpstreamIncident[] }>,
+      Promise<AuditEventPage | null>,
+    ] = [
+      apiRequest<OverviewPayload>('/api/v1/admin/overview'),
+      apiRequest<PolicyResponse>('/api/v1/admin/policy'),
+      apiRequest<{ callers: CallerProfileView[] }>('/api/v1/admin/callers?' + cq.toString()),
+      apiRequest<{ incidents: UpstreamIncident[] }>('/api/v1/admin/incidents?limit=100'),
+      refreshLogs
+        ? (() => {
+            const q = new URLSearchParams();
+            q.set('limit', '50');
+            q.set('offset', '0');
+            if (state.logFilterNode) q.set('node_id', state.logFilterNode);
+            if (state.logFilterAction) q.set('action', state.logFilterAction);
+            if (state.logFilterQuery) q.set('q', state.logFilterQuery);
+            return apiRequest<AuditEventPage>('/api/v1/admin/events?' + q.toString());
+          })()
+        : Promise.resolve(null),
+    ];
+
+    const [ov, polResp, callersResp, incResp, evPage] = await Promise.all(tasks);
+
+    // If user started editing or opened a drawer while silent refresh was in flight, avoid clobbering UI state.
+    if (silent && (state.dirty || isDrawerOpen() || isModalOpen() || isEditingInsidePages())) {
+      state.overview = ov;
+      updateChrome();
+      updateRefreshIndicator(true);
+      return;
+    }
+
+    state.overview = ov;
+    if (!state.dirty) {
+      setPolicyLoaded(polResp.policy, polResp.revision, polResp.updated_by, polResp.updated_at);
+    }
+    state.callers = callersResp.callers || [];
+    state.incidents = incResp.incidents || [];
+    if (evPage) {
+      state.eventsPage = evPage;
+    }
+    markRefreshedNow();
+    updateRefreshIndicator(false);
+    renderCurrentPage();
+  } catch (err) {
+    if (!silent) throw err;
+  } finally {
+    refreshInFlight = false;
+  }
 }
 
 async function savePolicy(): Promise<void> {
@@ -179,8 +296,26 @@ async function boot(): Promise<void> {
     $el('app').classList.toggle('collapsed');
   };
   $button('topRefreshBtn').onclick = () => {
-    void refreshAll().then(() => toast('已刷新全集群数据', 'ok'));
+    void refreshAll().then(() => toast('已刷新全集群数据', 'ok')).catch((err) => toast(err instanceof Error ? err.message : '刷新失败', 'err'));
   };
+
+  autoRefreshSec = loadAutoRefreshSec();
+  const refreshSel = document.getElementById('autoRefreshSel') as HTMLSelectElement | null;
+  if (refreshSel) {
+    refreshSel.value = String(autoRefreshSec);
+    refreshSel.onchange = () => {
+      autoRefreshSec = Number(refreshSel.value) || 0;
+      saveAutoRefreshSec(autoRefreshSec);
+      restartAutoRefreshTimer();
+      toast(autoRefreshSec > 0 ? `已开启每 ${autoRefreshSec} 秒自动刷新` : '已关闭自动刷新', 'ok');
+    };
+  }
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden && autoRefreshSec > 0 && !shouldPauseAutoRefresh()) {
+      void refreshAll(true);
+    }
+  });
+  restartAutoRefreshTimer();
   $button('topModePill').onclick = () => {
     state.rulesLogsTab = 'rules';
     navigateTo('rules_logs');

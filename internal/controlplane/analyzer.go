@@ -860,18 +860,20 @@ func computeUsageRatios(samples []tokSample) (cacheHitRatio float64, outputInput
 	if len(samples) == 0 {
 		return 0, 0
 	}
-	var totalIn, totalOut, totalCacheRead int64
+	var totalIn, totalOut, totalCacheRead, totalCacheCreate int64
 	for _, s := range samples {
 		totalIn += s.inputTokens
 		totalOut += s.outputTokens
 		totalCacheRead += s.cacheRead
+		totalCacheCreate += s.cacheCreation
 	}
-	denom := totalIn + totalCacheRead
-	if denom > 0 {
-		cacheHitRatio = float64(totalCacheRead) / float64(denom)
-	}
-	if totalIn > 0 {
-		outputInputRatio = float64(totalOut) / float64(totalIn)
+	// Anthropic's input_tokens only reports uncached tail tokens; total prompt size includes
+	// both cache-read and cache-creation tokens so high-cache coding sessions do not trigger
+	// false output/input inversion alerts.
+	totalPrompt := totalIn + totalCacheRead + totalCacheCreate
+	if totalPrompt > 0 {
+		cacheHitRatio = float64(totalCacheRead) / float64(totalPrompt)
+		outputInputRatio = float64(totalOut) / float64(totalPrompt)
 	}
 	return cacheHitRatio, outputInputRatio
 }
