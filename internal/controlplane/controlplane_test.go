@@ -1,0 +1,296 @@
+package controlplane
+
+import (
+	"bytes"
+	"compress/gzip"
+	"context"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/Codingsaikou/cpa-plugin-client-guard/internal/domain/config"
+	"github.com/Codingsaikou/cpa-plugin-client-guard/internal/protocol"
+	"github.com/MoeForge/moego/json"
+)
+
+func newTestService(t *testing.T, newapiURL string) *Service {
+	t.Helper()
+	cfg := ServerConfig{
+		ListenAddr:       ":0",
+		SQLitePath:       filepath.Join(t.TempDir(), "guard-cp.db"),
+		AgentToken:       "agent-secret-token",
+		AdminToken:       "admin-secret-token",
+		TrustProxyAuth:   true,
+		NewAPIBaseURL:    newapiURL,
+		NewAPIAdminToken: "newapi-root-token",
+		NewAPIAdminUser:  "1",
+	}
+	svc, err := NewService(cfg)
+	if err != nil {
+		t.Fatalf("NewService failed: %v", err)
+	}
+	t.Cleanup(svc.Close)
+	return svc
+}
+
+func TestTokenFingerprintParity(t *testing.T) {
+	// Must produce identical tk_<sha256_16> whether raw key has sk- prefix or not.
+	raw := "0123456789abcdef0123456789abcdef0123456789abcdef"
+	fpNoPrefix := TokenFingerprint(raw)
+	fpWithPrefix := TokenFingerprint("sk-" + raw)
+	if fpNoPrefix == "" || fpNoPrefix != fpWithPrefix {
+		t.Fatalf("expected identical fingerprint, got %q vs %q", fpNoPrefix, fpWithPrefix)
+	}
+	if !strings.HasPrefix(fpNoPrefix, "tk_") || len(fpNoPrefix) != 19 {
+		t.Fatalf("unexpected fingerprint shape: %q", fpNoPrefix)
+	}
+}
+
+func TestMultiNodeAggregationEnricherAndSnapshotExpansion(t *testing.T) {
+	svc := newTestService(t, "")
+
+	fp1 := TokenFingerprint("sk-user42-key-alpha")
+	fp2 := TokenFingerprint("sk-user42-key-beta")
+	svc.enricher.SeedForTest([]UserMeta{
+		{TokenFP: fp1, TokenID: 101, TokenName: "laptop-key", UserID: 42, Username: "alice_reseller", UserGroup: "vip"},
+		{TokenFP: fp2, TokenID: 102, TokenName: "server-key", UserID: 42, Username: "alice_reseller", UserGroup: "vip"},
+	})
+
+	// Switch policy to enforce so high risk auto-triggers block/degrade snapshot entries.
+	pol, _, _, _ := svc.GetPolicy()
+	pol.GlobalMode = config.GlobalModeEnforce
+	pol.AntiProxy.MaxDeviceIDs24h = 2
+	pol.AntiProxy.DetectProxyHeaders = true
+	pol.MultiIP.AbuseConcurrentSubnets = 3
+	if _, err := svc.UpdatePolicy(context.Background(), pol, "tester"); err != nil {
+		t.Fatalf("UpdatePolicy failed: %v", err)
+	}
+
+	now := time.Now()
+	// Send events from 3 different CPA nodes using 2 different tokens belonging to user:42.
+	events := []protocol.TelemetryEvent{
+		{
+			Kind: protocol.EventKindRequest, NodeID: "cpa-a", Timestamp: now,
+			RequestID: "r1", CallerID: "hdr:" + fp1, ClientIP: "11.1.1.10", Subnet: "11.1.1.0/24",
+			DetectedClient: config.ClientClaudeCode, DeviceIDHash: "dev-1", UAVariant: "claude-cli/2.1.300",
+			ProxyHeaders: []string{"via"}, EffectiveAction: config.ActionAllow,
+		},
+		{
+			Kind: protocol.EventKindRequest, NodeID: "cpa-b", Timestamp: now.Add(5 * time.Second),
+			RequestID: "r2", CallerID: "hdr:" + fp2, ClientIP: "22.2.2.20", Subnet: "22.2.2.0/24",
+			DetectedClient: config.ClientClaudeCode, DeviceIDHash: "dev-2", UAVariant: "claude-cli/2.1.300",
+			EffectiveAction: config.ActionAllow,
+		},
+		{
+			Kind: protocol.EventKindRequest, NodeID: "cpa-z", Timestamp: now.Add(10 * time.Second),
+			RequestID: "r3", CallerID: "hdr:" + fp1, ClientIP: "33.3.3.30", Subnet: "33.3.3.0/24",
+			DetectedClient: config.ClientClaudeCode, DeviceIDHash: "dev-3", UAVariant: "claude-cli/2.1.300",
+			EffectiveAction: config.ActionAllow,
+		},
+	}
+
+	res := svc.IngestEvents(context.Background(), events)
+	if res.Accepted != 3 {
+		t.Fatalf("expected accepted=3, got %d", res.Accepted)
+	}
+
+	callers := svc.ListCallers("", "alice", 20)
+	if len(callers) != 1 {
+		t.Fatalf("expected 1 merged user profile, got %d", len(callers))
+	}
+	c := callers[0]
+	if c.CallerID != "user:42" || c.Username != "alice_reseller" {
+		t.Fatalf("expected canonical user:42 (alice_reseller), got %q (%q)", c.CallerID, c.Username)
+	}
+	if len(c.ActiveNodes) != 3 {
+		t.Fatalf("expected 3 active nodes, got %v", c.ActiveNodes)
+	}
+	if len(c.TokenNames) != 2 {
+		t.Fatalf("expected 2 merged token names, got %v", c.TokenNames)
+	}
+	// Multi-IP abuse (40) + device explosion (35) + proxy header (30) -> capped at 100 -> block.
+	if c.RiskScore < 80 || c.RiskLevel != config.RiskLevelBlock {
+		t.Fatalf("expected high risk block, got score=%d level=%s tags=%v", c.RiskScore, c.RiskLevel, c.RiskTags)
+	}
+
+	// Verify RuntimeSnapshot expands user:42 to BOTH token fingerprints (raw and hdr: prefixed).
+	snap := svc.RuntimeSnapshot()
+	for _, k := range []string{"user:42", fp1, "hdr:" + fp1, fp2, "hdr:" + fp2} {
+		if _, ok := snap.BannedCallers[k]; !ok {
+			t.Fatalf("expected key %q in BannedCallers snapshot, keys=%v", k, snap.BannedCallers)
+		}
+	}
+}
+
+func TestUpstreamPoisonAttributionAndPassiveDistill(t *testing.T) {
+	svc := newTestService(t, "")
+	pol, _, _, _ := svc.GetPolicy()
+	pol.GlobalMode = config.GlobalModeEnforce
+	pol.AntiDistill.MinSamples = 3
+	pol.UpstreamMonitor.Enabled = true
+	pol.UpstreamMonitor.AutoIsolateEnabled = true
+	if _, err := svc.UpdatePolicy(context.Background(), pol, "tester"); err != nil {
+		t.Fatalf("UpdatePolicy failed: %v", err)
+	}
+
+	now := time.Now()
+	// 1) Passive anti-distillation via request + usage correlation by RequestID.
+	var batch []protocol.TelemetryEvent
+	for i := 0; i < 4; i++ {
+		rid := fmt.Sprintf("distill-req-%d", i)
+		batch = append(batch,
+			protocol.TelemetryEvent{
+				Kind: protocol.EventKindRequest, NodeID: "cpa-z", Timestamp: now.Add(time.Duration(i*5) * time.Second),
+				RequestID: rid, CallerID: "hdr:tk_distiller000001", ClientIP: "44.4.4.1", Subnet: "44.4.4.0/24",
+				DetectedClient: config.ClientClaudeCode, SingleTurn: true, HasTools: false, EffectiveAction: config.ActionAllow,
+			},
+			protocol.TelemetryEvent{
+				Kind: protocol.EventKindUsage, NodeID: "cpa-z", Timestamp: now.Add(time.Duration(i*5+1) * time.Second),
+				RequestID: rid, InputTokens: 500, OutputTokens: 2000, CacheRead: 0, CacheCreation: 0,
+			},
+		)
+	}
+	svc.IngestEvents(context.Background(), batch)
+	callers := svc.ListCallers("", "distiller", 10)
+	if len(callers) != 1 {
+		t.Fatalf("expected distiller profile, got %d", len(callers))
+	}
+	if callers[0].UsageSampleCount != 4 || callers[0].RiskScore < 50 {
+		t.Fatalf("expected passive distill score >= 50 with 4 usage samples, got score=%d usage=%d tags=%v", callers[0].RiskScore, callers[0].UsageSampleCount, callers[0].RiskTags)
+	}
+
+	// 2) Upstream OAuth poison attribution -> incident recorded & caller isolated.
+	svc.IngestEvents(context.Background(), []protocol.TelemetryEvent{
+		{
+			Kind: protocol.EventKindCompletion, NodeID: "cpa-z", Timestamp: now.Add(30 * time.Second),
+			RequestID: "poison-1", CallerID: "hdr:tk_poisoner0000001", ClientIP: "55.5.5.1",
+			DetectedClient: config.ClientClaudeCode, TargetProvider: "claude", TargetAuthID: "oauth-acct-99",
+			TargetAuthType: "oauth", StatusCode: 403, ErrorSummary: "organization has been disabled due to policy violation",
+		},
+	})
+	incs, err := svc.ListIncidents(context.Background(), "", 20)
+	if err != nil {
+		t.Fatalf("ListIncidents failed: %v", err)
+	}
+	if len(incs) != 1 || incs[0].TargetAuthID != "oauth-acct-99" {
+		t.Fatalf("expected 1 poison incident for oauth-acct-99, got %+v", incs)
+	}
+	if _, banned := svc.RuntimeSnapshot().BannedCallers["hdr:tk_poisoner0000001"]; !banned {
+		t.Fatalf("expected poisoner caller to be auto-isolated in snapshot")
+	}
+}
+
+func TestHTTPAPIAuthSnapshotETagGzipAndManualNewAPIBan(t *testing.T) {
+	var newapiCalls atomic.Int32
+	mockNewAPI := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/user/manage" || r.Method != http.MethodPost {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		if r.Header.Get("Authorization") != "Bearer newapi-root-token" || r.Header.Get("New-Api-User") != "1" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		newapiCalls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"success":true,"message":""}`))
+	}))
+	defer mockNewAPI.Close()
+
+	svc := newTestService(t, mockNewAPI.URL)
+	srv := NewServer(svc, []byte("<html>v3 console</html>"))
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	// 1. Agent endpoint requires X-Guard-Agent-Token.
+	resp, err := http.Get(ts.URL + "/api/v1/runtime/snapshot")
+	if err != nil {
+		t.Fatalf("request failed: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 without agent token, got %d", resp.StatusCode)
+	}
+
+	// 2. Snapshot ETag & 304 Not Modified.
+	req, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/v1/runtime/snapshot", nil)
+	req.Header.Set("X-Guard-Agent-Token", "agent-secret-token")
+	resp, err = http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("snapshot request failed: %v", err)
+	}
+	etag := resp.Header.Get("ETag")
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || etag == "" {
+		t.Fatalf("expected 200 with ETag, got status=%d etag=%q", resp.StatusCode, etag)
+	}
+
+	req304, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/v1/runtime/snapshot", nil)
+	req304.Header.Set("X-Guard-Agent-Token", "agent-secret-token")
+	req304.Header.Set("If-None-Match", etag)
+	resp304, err := http.DefaultClient.Do(req304)
+	if err != nil {
+		t.Fatalf("snapshot 304 request failed: %v", err)
+	}
+	_ = resp304.Body.Close()
+	if resp304.StatusCode != http.StatusNotModified {
+		t.Fatalf("expected 304 Not Modified, got %d", resp304.StatusCode)
+	}
+
+	// 3. Gzip NDJSON batch ingestion + heartbeat.
+	var gzBuf bytes.Buffer
+	gw := gzip.NewWriter(&gzBuf)
+	evLine, _ := json.Marshal(protocol.TelemetryEvent{
+		Kind: protocol.EventKindBlock, NodeID: "cpa-z", CallerID: "hdr:tk_gz001",
+		DetectedClient: config.ClientClaudeCode, EffectiveAction: config.ActionReject, Reason: "spoofed_client",
+	})
+	_, _ = gw.Write(evLine)
+	_, _ = gw.Write([]byte("\n"))
+	_ = gw.Close()
+
+	reqIn, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/ingest/events", &gzBuf)
+	reqIn.Header.Set("X-Guard-Agent-Token", "agent-secret-token")
+	reqIn.Header.Set("Content-Encoding", "gzip")
+	respIn, err := http.DefaultClient.Do(reqIn)
+	if err != nil {
+		t.Fatalf("ingest failed: %v", err)
+	}
+	_ = respIn.Body.Close()
+	if respIn.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 from gzip ingest, got %d", respIn.StatusCode)
+	}
+
+	// 4. Admin API accepts Nginx proxy auth (X-Guard-Admin-Verified: 1) and enforces confirm=true on NewAPI ban.
+	reqBadConfirm, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/admin/newapi/user-action",
+		strings.NewReader(`{"user_id":42,"action":"disable","reason":"abuse","confirm":false}`))
+	reqBadConfirm.Header.Set("X-Guard-Admin-Verified", "1")
+	respBad, _ := http.DefaultClient.Do(reqBadConfirm)
+	_ = respBad.Body.Close()
+	if respBad.StatusCode != http.StatusBadRequest || newapiCalls.Load() != 0 {
+		t.Fatalf("expected 400 when confirm=false, got status=%d calls=%d", respBad.StatusCode, newapiCalls.Load())
+	}
+
+	reqConfirm, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/admin/newapi/user-action",
+		strings.NewReader(`{"user_id":42,"action":"disable","reason":"confirmed proxy reseller","confirm":true}`))
+	reqConfirm.Header.Set("X-Guard-Admin-Verified", "1")
+	respOK, _ := http.DefaultClient.Do(reqConfirm)
+	_ = respOK.Body.Close()
+	if respOK.StatusCode != http.StatusOK || newapiCalls.Load() != 1 {
+		t.Fatalf("expected 200 and 1 NewAPI call, got status=%d calls=%d", respOK.StatusCode, newapiCalls.Load())
+	}
+
+	// 5. Prometheus /metrics renders without error.
+	respMet, err := http.Get(ts.URL + "/metrics")
+	if err != nil {
+		t.Fatalf("metrics failed: %v", err)
+	}
+	_ = respMet.Body.Close()
+	if respMet.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 from /metrics, got %d", respMet.StatusCode)
+	}
+}

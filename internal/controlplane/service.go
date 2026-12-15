@@ -1,0 +1,577 @@
+package controlplane
+
+import (
+	"context"
+	"fmt"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/Codingsaikou/cpa-plugin-client-guard/internal/domain/config"
+	"github.com/Codingsaikou/cpa-plugin-client-guard/internal/domain/upstream"
+	"github.com/Codingsaikou/cpa-plugin-client-guard/internal/infra/alert/webhook"
+	"github.com/Codingsaikou/cpa-plugin-client-guard/internal/protocol"
+)
+
+// Service is the central application orchestrator of guard-control-plane.
+type Service struct {
+	cfg      ServerConfig
+	store    *Store
+	enricher *AppUserEnricher
+	analyzer *Analyzer
+	alerts   *webhook.Dispatcher
+	newapi   *NewAPIClient
+
+	mu              sync.RWMutex
+	policy          protocol.PolicyConfig
+	policyRev       int64
+	policyUpdatedBy string
+	policyUpdatedAt time.Time
+	decisions       map[string]protocol.DecisionEntry
+	nodes           map[string]protocol.NodeStatus
+	snapshotRev     int64
+	cachedSnap      protocol.RuntimeSnapshot
+	cachedSnapJSON  []byte
+
+	stopCh chan struct{}
+	wg     sync.WaitGroup
+}
+
+func NewService(cfg ServerConfig) (*Service, error) {
+	st, errStore := OpenStore(cfg.PGDSN, cfg.SQLitePath)
+	if errStore != nil {
+		return nil, errStore
+	}
+
+	s := &Service{
+		cfg:       cfg,
+		store:     st,
+		enricher:  NewAppUserEnricher(cfg.AppPGDSN),
+		analyzer:  NewAnalyzer(time.Now),
+		alerts:    webhook.NewDispatcher(time.Now),
+		newapi:    NewNewAPIClient(cfg.NewAPIBaseURL, cfg.NewAPIAdminToken, cfg.NewAPIAdminUser),
+		decisions: make(map[string]protocol.DecisionEntry),
+		nodes:     make(map[string]protocol.NodeStatus),
+		stopCh:    make(chan struct{}),
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	// Load latest policy from DB or seed v3 default policy.
+	rev, pol, upBy, upAt, found, errPol := st.LoadLatestPolicy(ctx)
+	if errPol != nil {
+		_ = st.Close()
+		return nil, fmt.Errorf("load policy: %w", errPol)
+	}
+	if !found {
+		pol = protocol.DefaultPolicyConfig()
+		newRev, errSave := st.SavePolicy(ctx, pol, "system:init")
+		if errSave != nil {
+			_ = st.Close()
+			return nil, fmt.Errorf("seed default policy: %w", errSave)
+		}
+		rev = newRev
+		upBy = "system:init"
+		upAt = time.Now()
+	}
+	s.policy = pol
+	s.policyRev = rev
+	s.policyUpdatedBy = upBy
+	s.policyUpdatedAt = upAt
+	s.analyzer.RefreshPolicy(pol)
+
+	// Load active decisions.
+	if decs, errDec := st.ListDecisions(ctx, false); errDec == nil {
+		now := time.Now()
+		for _, d := range decs {
+			if d.Active && (d.ExpiresAt == nil || d.ExpiresAt.After(now)) {
+				s.decisions[d.CallerID] = d
+			}
+		}
+	}
+
+	// Best-effort initial app DB enrichment (non-fatal if unavailable).
+	_ = s.enricher.Refresh(ctx)
+
+	s.rebuildSnapshotLocked()
+	s.startBackgroundLoops()
+	return s, nil
+}
+
+func (s *Service) Close() {
+	select {
+	case <-s.stopCh:
+	default:
+		close(s.stopCh)
+	}
+	s.wg.Wait()
+	s.alerts.Shutdown()
+	_ = s.enricher.Close()
+	_ = s.store.Close()
+}
+
+func (s *Service) startBackgroundLoops() {
+	s.wg.Add(1)
+	go func() {
+		defer s.wg.Done()
+		enrichTicker := time.NewTicker(60 * time.Second)
+		pruneTicker := time.NewTicker(10 * time.Minute)
+		defer enrichTicker.Stop()
+		defer pruneTicker.Stop()
+		for {
+			select {
+			case <-s.stopCh:
+				return
+			case <-enrichTicker.C:
+				_ = s.enricher.Refresh(context.Background())
+				s.expireDecisionsAndRebuild()
+			case <-pruneTicker.C:
+				s.mu.RLock()
+				ret := s.policy.RetentionDays
+				s.mu.RUnlock()
+				_ = s.store.PruneOldData(context.Background(), ret)
+			}
+		}
+	}()
+}
+
+func (s *Service) expireDecisionsAndRebuild() {
+	now := time.Now()
+	changed := false
+	s.mu.Lock()
+	for cid, d := range s.decisions {
+		if d.Active && d.ExpiresAt != nil && !d.ExpiresAt.After(now) {
+			d.Active = false
+			delete(s.decisions, cid)
+			_ = s.store.UpsertDecision(context.Background(), d)
+			changed = true
+		}
+	}
+	if changed {
+		s.rebuildSnapshotLocked()
+	}
+	s.mu.Unlock()
+}
+
+func (s *Service) rebuildSnapshotLocked() {
+	s.snapshotRev++
+	now := time.Now()
+	banned := make(map[string]protocol.DecisionEntry)
+	degraded := make(map[string]protocol.DecisionEntry)
+	for cid, d := range s.decisions {
+		if !d.Active {
+			continue
+		}
+		if d.ExpiresAt != nil && !d.ExpiresAt.After(now) {
+			continue
+		}
+		keys := s.enricher.ExpandDecisionKeys(cid)
+		for _, k := range keys {
+			if d.Action == protocol.DecisionBlock {
+				banned[k] = d
+			} else if d.Action == protocol.DecisionDegrade {
+				degraded[k] = d
+			}
+		}
+	}
+
+	snap := protocol.RuntimeSnapshot{
+		Revision:                 s.snapshotRev,
+		GeneratedAt:              now,
+		GlobalMode:               s.policy.GlobalMode,
+		DetectionLevel:           s.policy.DetectionLevel,
+		ErrorDetailMode:          s.policy.ErrorDetailMode,
+		RejectStatus:             s.policy.RejectStatus,
+		UpstreamRules:            s.policy.UpstreamRules,
+		OAuthAuthMaxConcurrency:  s.policy.OAuthAuthMaxConcurrency,
+		OAuthLeaseTTLSeconds:     s.policy.OAuthLeaseTTLSeconds,
+		OAuthConcurrencyFallback: s.policy.OAuthConcurrencyFallback,
+		CallerIDHeaders:          s.policy.CallerIDHeaders,
+		TrustedIPHeaders:         s.policy.TrustedIPHeaders,
+		WhitelistCallers:         s.policy.WhitelistCallers,
+		CustomClients:            s.policy.CustomClients,
+		CustomConflicts:          s.policy.CustomConflicts,
+		BannedCallers:            banned,
+		DegradedCallers:          degraded,
+	}
+	s.cachedSnap = snap
+}
+
+// RuntimeSnapshot returns the latest immutable runtime snapshot for thin CPA agents.
+func (s *Service) RuntimeSnapshot() protocol.RuntimeSnapshot {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.cachedSnap
+}
+
+// IngestEvents processes a batch of asynchronous telemetry events from a CPA agent.
+func (s *Service) IngestEvents(ctx context.Context, events []protocol.TelemetryEvent) protocol.IngestResponse {
+	s.mu.RLock()
+	pol := s.policy
+	s.mu.RUnlock()
+
+	auditBatch := make([]protocol.TelemetryEvent, 0, len(events)/2+1)
+	decisionChanged := false
+
+	for _, ev := range events {
+		out := s.analyzer.ProcessEvent(ev, pol, s.enricher)
+		if out.AuditEvent != nil {
+			auditBatch = append(auditBatch, *out.AuditEvent)
+		}
+		if out.Incident != nil {
+			_ = s.store.SaveIncident(ctx, *out.Incident)
+		}
+		if out.AlertEvent != nil {
+			s.alerts.Enqueue(pol.Alerting, *out.AlertEvent)
+		}
+		if out.NewDecision != nil {
+			s.mu.Lock()
+			existing, exists := s.decisions[out.NewDecision.CallerID]
+			// Do not downgrade an active manual block to an automatic degrade.
+			if !exists || !existing.Active || existing.Action != protocol.DecisionBlock || out.NewDecision.Action == protocol.DecisionBlock {
+				s.decisions[out.NewDecision.CallerID] = *out.NewDecision
+				_ = s.store.UpsertDecision(ctx, *out.NewDecision)
+				decisionChanged = true
+			}
+			s.mu.Unlock()
+		}
+	}
+
+	if len(auditBatch) > 0 {
+		_ = s.store.SaveAuditEvents(ctx, auditBatch)
+	}
+	if decisionChanged {
+		s.mu.Lock()
+		s.rebuildSnapshotLocked()
+		s.mu.Unlock()
+	}
+
+	s.mu.RLock()
+	rev := s.snapshotRev
+	s.mu.RUnlock()
+	return protocol.IngestResponse{Accepted: len(events), Revision: rev}
+}
+
+// RecordHeartbeat updates live node status for one CPA agent.
+func (s *Service) RecordHeartbeat(hb protocol.NodeHeartbeat) {
+	if strings.TrimSpace(hb.NodeID) == "" {
+		return
+	}
+	now := time.Now()
+	s.mu.Lock()
+	s.nodes[hb.NodeID] = protocol.NodeStatus{
+		NodeHeartbeat: hb,
+		LastSeen:      now,
+		Online:        true,
+	}
+	s.mu.Unlock()
+}
+
+// ListNodes returns all known CPA nodes with live online status (< 45s heartbeat age).
+func (s *Service) ListNodes() []protocol.NodeStatus {
+	now := time.Now()
+	s.mu.RLock()
+	out := make([]protocol.NodeStatus, 0, len(s.nodes))
+	for _, n := range s.nodes {
+		n.Online = now.Sub(n.LastSeen) <= 45*time.Second
+		out = append(out, n)
+	}
+	s.mu.RUnlock()
+	sort.Slice(out, func(i, j int) bool { return out[i].NodeID < out[j].NodeID })
+	return out
+}
+
+// GetPolicy returns the active policy config and revision metadata.
+func (s *Service) GetPolicy() (protocol.PolicyConfig, int64, string, time.Time) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.policy, s.policyRev, s.policyUpdatedBy, s.policyUpdatedAt
+}
+
+// UpdatePolicy validates, persists, and immediately broadcasts a new PolicyConfig.
+func (s *Service) UpdatePolicy(ctx context.Context, next protocol.PolicyConfig, updatedBy string) (int64, error) {
+	if next.GlobalMode == "" {
+		next.GlobalMode = config.GlobalModeAudit
+	}
+	if next.DetectionLevel == "" {
+		next.DetectionLevel = config.DetectionStrict
+	}
+	if next.RejectStatus <= 0 {
+		next.RejectStatus = config.DefaultRejectStatus
+	}
+	if next.UpstreamRules == nil {
+		next.UpstreamRules = map[string]protocol.UpstreamGuardRule{}
+	}
+	rev, errSave := s.store.SavePolicy(ctx, next, updatedBy)
+	if errSave != nil {
+		return 0, errSave
+	}
+	s.mu.Lock()
+	s.policy = next
+	s.policyRev = rev
+	s.policyUpdatedBy = updatedBy
+	s.policyUpdatedAt = time.Now()
+	s.analyzer.RefreshPolicy(next)
+	s.rebuildSnapshotLocked()
+	s.mu.Unlock()
+	return rev, nil
+}
+
+// ApplyDecisionAction executes manual ban, degrade, unban, or reset for a caller on CPA side.
+func (s *Service) ApplyDecisionAction(ctx context.Context, callerID, action, reason, actor string, durationMinutes int) error {
+	canonicalID, meta, _ := s.enricher.ResolveCaller(callerID)
+	now := time.Now()
+
+	switch strings.ToLower(strings.TrimSpace(action)) {
+	case "ban", "block":
+		var exp *time.Time
+		if durationMinutes > 0 {
+			t := now.Add(time.Duration(durationMinutes) * time.Minute)
+			exp = &t
+		}
+		d := protocol.DecisionEntry{
+			CallerID:  canonicalID,
+			UserID:    meta.UserID,
+			Username:  meta.Username,
+			Action:    protocol.DecisionBlock,
+			Source:    protocol.DecisionSourceManual,
+			Reason:    nonEmpty(reason, "管理员手动临时隔离"),
+			CreatedBy: nonEmpty(actor, "admin"),
+			CreatedAt: now,
+			ExpiresAt: exp,
+			Active:    true,
+		}
+		if err := s.store.UpsertDecision(ctx, d); err != nil {
+			return err
+		}
+		s.mu.Lock()
+		s.decisions[canonicalID] = d
+		s.rebuildSnapshotLocked()
+		s.mu.Unlock()
+		return nil
+
+	case "degrade":
+		var exp *time.Time
+		if durationMinutes > 0 {
+			t := now.Add(time.Duration(durationMinutes) * time.Minute)
+			exp = &t
+		}
+		d := protocol.DecisionEntry{
+			CallerID:  canonicalID,
+			UserID:    meta.UserID,
+			Username:  meta.Username,
+			Action:    protocol.DecisionDegrade,
+			Source:    protocol.DecisionSourceManual,
+			Reason:    nonEmpty(reason, "管理员手动降级（避让 OAuth）"),
+			CreatedBy: nonEmpty(actor, "admin"),
+			CreatedAt: now,
+			ExpiresAt: exp,
+			Active:    true,
+		}
+		if err := s.store.UpsertDecision(ctx, d); err != nil {
+			return err
+		}
+		s.mu.Lock()
+		s.decisions[canonicalID] = d
+		s.rebuildSnapshotLocked()
+		s.mu.Unlock()
+		return nil
+
+	case "unban", "clear":
+		s.mu.Lock()
+		d, exists := s.decisions[canonicalID]
+		delete(s.decisions, canonicalID)
+		if exists {
+			d.Active = false
+			_ = s.store.UpsertDecision(ctx, d)
+		}
+		s.rebuildSnapshotLocked()
+		s.mu.Unlock()
+		return nil
+
+	case "reset":
+		s.analyzer.ResetCaller(canonicalID)
+		s.mu.Lock()
+		if d, exists := s.decisions[canonicalID]; exists {
+			d.Active = false
+			delete(s.decisions, canonicalID)
+			_ = s.store.UpsertDecision(ctx, d)
+		}
+		s.rebuildSnapshotLocked()
+		s.mu.Unlock()
+		return nil
+
+	default:
+		return fmt.Errorf("unsupported action %q", action)
+	}
+}
+
+// ExecuteNewAPIUserAction invokes NewAPI /api/user/manage ONLY after explicit administrator confirmation.
+func (s *Service) ExecuteNewAPIUserAction(ctx context.Context, userID int64, action, reason, actor string) error {
+	if err := s.newapi.ManageUser(ctx, userID, action); err != nil {
+		return err
+	}
+	canonicalID := fmt.Sprintf("user:%d", userID)
+	_, meta, _ := s.enricher.ResolveCaller(canonicalID)
+	now := time.Now()
+
+	if strings.EqualFold(action, "disable") {
+		d := protocol.DecisionEntry{
+			CallerID:     canonicalID,
+			UserID:       userID,
+			Username:     meta.Username,
+			Action:       protocol.DecisionBlock,
+			Source:       protocol.DecisionSourceManual,
+			Reason:       nonEmpty(reason, "管理员确认联动 NewAPI 源头封号"),
+			CreatedBy:    nonEmpty(actor, "admin"),
+			CreatedAt:    now,
+			NewAPIBanned: true,
+			Active:       true,
+		}
+		_ = s.store.UpsertDecision(ctx, d)
+		s.mu.Lock()
+		s.decisions[canonicalID] = d
+		s.rebuildSnapshotLocked()
+		s.mu.Unlock()
+	} else if strings.EqualFold(action, "enable") {
+		s.mu.Lock()
+		if d, exists := s.decisions[canonicalID]; exists {
+			d.Active = false
+			d.NewAPIBanned = false
+			delete(s.decisions, canonicalID)
+			_ = s.store.UpsertDecision(ctx, d)
+		}
+		s.rebuildSnapshotLocked()
+		s.mu.Unlock()
+	}
+	return nil
+}
+
+// ListCallers returns cluster-merged caller risk profiles.
+func (s *Service) ListCallers(level, search string, limit int) []CallerProfileView {
+	s.mu.RLock()
+	decs := make(map[string]protocol.DecisionEntry, len(s.decisions))
+	for k, v := range s.decisions {
+		decs[k] = v
+	}
+	s.mu.RUnlock()
+	return s.analyzer.ListCallerViews(decs, level, search, limit)
+}
+
+// ListDecisions returns active (or all) decisions.
+func (s *Service) ListDecisions(ctx context.Context, includeInactive bool) ([]protocol.DecisionEntry, error) {
+	return s.store.ListDecisions(ctx, includeInactive)
+}
+
+// ListIncidents returns recent upstream OAuth poison/error incidents.
+func (s *Service) ListIncidents(ctx context.Context, category string, limit int) ([]upstream.Incident, error) {
+	return s.store.ListIncidents(ctx, category, limit)
+}
+
+// QueryEvents queries persisted audit events.
+func (s *Service) QueryEvents(ctx context.Context, f AuditEventFilter) (AuditEventPage, error) {
+	return s.store.QueryAuditEvents(ctx, f)
+}
+
+// TestAlert sends a synchronous test notification to webhookURL.
+func (s *Service) TestAlert(webhookURL string) error {
+	_, err := s.alerts.SendTest(webhookURL, config.PluginDisplayName)
+	return err
+}
+
+// OverviewPayload summarizes cluster health for Page 1 (全集群安全大盘) and Page 5 (系统集成设置).
+type OverviewPayload struct {
+	Version          string                `json:"version"`
+	GlobalMode       string                `json:"global_mode"`
+	PolicyRevision   int64                 `json:"policy_revision"`
+	SnapshotRevision int64                 `json:"snapshot_revision"`
+	StoreDriver      string                `json:"store_driver"`
+	Nodes            []protocol.NodeStatus `json:"nodes"`
+	OnlineNodes      int                   `json:"online_nodes"`
+	TotalRequests    int64                 `json:"total_requests"`
+	TotalBlocked     int64                 `json:"total_blocked"`
+	TotalAudited     int64                 `json:"total_audited"`
+	TotalFallbacks   int64                 `json:"total_fallbacks"`
+	TotalIngested    int64                 `json:"total_ingested"`
+	TrackedCallers   int                   `json:"tracked_callers"`
+	HighRiskCallers  int                   `json:"high_risk_callers"`
+	ActiveBans       int                   `json:"active_bans"`
+	ActiveDegrades   int                   `json:"active_degrades"`
+	UpstreamErrors   int64                 `json:"upstream_errors"`
+	UpstreamPoisons  int64                 `json:"upstream_poisons"`
+	ByClient         map[string]int64      `json:"by_client"`
+	EnricherEnabled  bool                  `json:"enricher_enabled"`
+	MappedTokens     int                   `json:"mapped_tokens"`
+	MappedUsers      int                   `json:"mapped_users"`
+	EnricherLastSync *time.Time            `json:"enricher_last_sync,omitempty"`
+	EnricherError    string                `json:"enricher_error,omitempty"`
+	NewAPIConfigured bool                  `json:"newapi_configured"`
+	TrustProxyAuth   bool                  `json:"trust_proxy_auth"`
+}
+
+func (s *Service) Overview() OverviewPayload {
+	stats := s.analyzer.Stats()
+	nodes := s.ListNodes()
+	online := 0
+	for _, n := range nodes {
+		if n.Online {
+			online++
+		}
+	}
+
+	now := time.Now()
+	s.mu.RLock()
+	mode := s.policy.GlobalMode
+	polRev := s.policyRev
+	snapRev := s.snapshotRev
+	bans, degrades := 0, 0
+	for _, d := range s.decisions {
+		if !d.Active || (d.ExpiresAt != nil && !d.ExpiresAt.After(now)) {
+			continue
+		}
+		if d.Action == protocol.DecisionBlock {
+			bans++
+		} else if d.Action == protocol.DecisionDegrade {
+			degrades++
+		}
+	}
+	s.mu.RUnlock()
+
+	enOK, tokCnt, usrCnt, enSync, enErr := s.enricher.Status()
+	var enSyncPtr *time.Time
+	if !enSync.IsZero() {
+		t := enSync
+		enSyncPtr = &t
+	}
+
+	return OverviewPayload{
+		Version:          config.PluginVersion,
+		GlobalMode:       mode,
+		PolicyRevision:   polRev,
+		SnapshotRevision: snapRev,
+		StoreDriver:      s.store.Driver(),
+		Nodes:            nodes,
+		OnlineNodes:      online,
+		TotalRequests:    stats.TotalRequests,
+		TotalBlocked:     stats.TotalBlocked,
+		TotalAudited:     stats.TotalAudited,
+		TotalFallbacks:   stats.TotalFallbacks,
+		TotalIngested:    stats.TotalIngested,
+		TrackedCallers:   stats.TrackedCallers,
+		HighRiskCallers:  stats.HighRiskCallers,
+		ActiveBans:       bans,
+		ActiveDegrades:   degrades,
+		UpstreamErrors:   stats.UpstreamMetrics.TotalErrors,
+		UpstreamPoisons:  stats.UpstreamMetrics.TotalPoisons,
+		ByClient:         stats.ByClient,
+		EnricherEnabled:  enOK,
+		MappedTokens:     tokCnt,
+		MappedUsers:      usrCnt,
+		EnricherLastSync: enSyncPtr,
+		EnricherError:    enErr,
+		NewAPIConfigured: s.newapi.Configured(),
+		TrustProxyAuth:   s.cfg.TrustProxyAuth,
+	}
+}

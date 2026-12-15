@@ -1,292 +1,161 @@
-import { store } from '../store/state';
-import { $el, esc } from '../utils/dom';
-import { RISK_LEVEL_LABELS, SCOPE_LABELS, actionBadgeClass, fmtClient, fmtTime } from '../utils/format';
+import { state } from '../store/state';
+import { esc } from '../utils/dom';
+import type { PageId } from '../types/guard';
 
-export function dashboardTemplate(): string {
-  return `
-<section id="page-dashboard" class="page">
-  <div id="dashScopeBar" class="toolbar hidden" style="justify-content:space-between; margin-bottom:14px;">
-    <div class="seg-bar" id="dashScopeSeg">
-      <button type="button" class="seg-btn active" data-dscope="cluster" id="dashScopeClusterBtn">全集群汇总</button>
-      <button type="button" class="seg-btn" data-dscope="node" id="dashScopeNodeBtn">当前节点</button>
-    </div>
-    <div class="toolbar">
-      <span id="dashPoisonPill" class="badge b-muted" style="cursor:pointer;" data-jump="upstreams">上游投毒/异常 0</span>
-      <span id="dashPolicyRevPill" class="badge b-primary hidden" style="cursor:pointer;" data-jump="storage">集群策略 v0</span>
-    </div>
-  </div>
+function fmtTime(iso?: string): string {
+  if (!iso) return '—';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  return d.toLocaleString('zh-CN', { hour12: false });
+}
 
-  <div class="grid-4">
-    <div class="kpi-card" data-jump="logs">
-      <div class="kpi-label"><span>请求总数</span><span class="badge b-muted">放行 <b id="kpiAllow" class="num">0</b></span></div>
-      <div id="kpiTotal" class="kpi-val">0</div>
-      <div class="kpi-sub">在途并发 <b id="kpiInFlight" class="num">0</b> · 已追踪 <b id="kpiTracked" class="num">0</b> 人</div>
-    </div>
-    <div class="kpi-card" data-jump="logs" data-filter-action="reject">
-      <div class="kpi-label"><span>拦截阻断</span><span class="badge b-danger">403</span></div>
-      <div id="kpiReject" class="kpi-val" style="color:var(--danger);">0</div>
-      <div class="kpi-sub">仅观察记录 <b id="kpiAudit" class="num">0</b> · 切备用 <b id="kpiFallback" class="num">0</b></div>
-    </div>
-    <div class="kpi-card" data-jump="logs" data-filter-action="rate_limit">
-      <div class="kpi-label"><span>并发限流</span><span class="badge b-warn">429</span></div>
-      <div id="kpiRateLimit" class="kpi-val" style="color:var(--warn);">0</div>
-      <div class="kpi-sub">风险封禁拦截 <b id="kpiRiskBlock" class="num">0</b></div>
-    </div>
-    <div class="kpi-card" data-jump="risk" data-filter-level="banned">
-      <div class="kpi-label"><span>封禁用户</span><span class="badge b-danger">高危</span></div>
-      <div id="kpiBanned" class="kpi-val" style="color:var(--danger);">0</div>
-      <div class="kpi-sub">当前高危用户 <b id="kpiHighRisk" class="num">0</b> 人</div>
-    </div>
-  </div>
+export function renderDashboard(container: HTMLElement, onNavigate: (p: PageId) => void): void {
+  const ov = state.overview;
+  if (!ov) {
+    container.innerHTML = '<div class="empty-state">正在加载全集群数据...</div>';
+    return;
+  }
 
-  <div class="grid-2">
+  const nodes = ov.nodes || [];
+  const byClient = ov.by_client || {};
+  const clientEntries = Object.entries(byClient).sort((a, b) => b[1] - a[1]);
+  const clientTotal = clientEntries.reduce((acc, [, v]) => acc + v, 0) || 1;
+  const topRisk = state.callers.filter((c) => c.risk_score > 0 || c.decision).slice(0, 6);
+
+  container.innerHTML = `
+    <div class="kpi-grid">
+      <div class="kpi-card">
+        <div class="kpi-label">在线 CPA 节点</div>
+        <div class="kpi-val">${ov.online_nodes} <span style="font-size:14px;color:var(--text-3);font-weight:500;">/ ${nodes.length}</span></div>
+        <div class="kpi-sub">快照版本 rev-${ov.snapshot_revision} · 存储 ${esc(ov.store_driver)}</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">集群拦截 / 放行</div>
+        <div class="kpi-val" style="color:${ov.total_blocked > 0 ? 'var(--danger)' : 'var(--text-1)'};">${ov.total_blocked}</div>
+        <div class="kpi-sub">总请求 ${ov.total_requests} · 仅记录 ${ov.total_audited} · 平滑回退 ${ov.total_fallbacks}</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">高风险用户 / 隔离中</div>
+        <div class="kpi-val" style="color:${ov.high_risk_callers > 0 ? 'var(--warn)' : 'var(--text-1)'};">${ov.high_risk_callers} <span style="font-size:14px;color:var(--danger);font-weight:600;">(${ov.active_bans} 隔离)</span></div>
+        <div class="kpi-sub">已归并 ${ov.mapped_users} 位 NewAPI 用户（${ov.mapped_tokens} 个密钥）</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">上游 OAuth 投毒 / 异常</div>
+        <div class="kpi-val" style="color:${ov.upstream_poisons > 0 ? 'var(--danger)' : 'var(--ok)'};">${ov.upstream_poisons}</div>
+        <div class="kpi-sub">累计上游错误 ${ov.upstream_errors} · 活跃降级 ${ov.active_degrades}</div>
+      </div>
+    </div>
+
     <div class="card">
       <div class="card-head">
-        <h2 class="card-title">客户端来源分布</h2>
-        <span class="faint" style="font-size:12px;">实时统计</span>
-      </div>
-      <div class="card-body">
-        <div id="dashClientDist" class="bar-list"></div>
-      </div>
-    </div>
-    <div class="card">
-      <div class="card-head">
-        <h2 class="card-title">上游凭证池</h2>
-        <button type="button" class="btn btn-ghost btn-sm" data-jump="upstreams">管理保护 →</button>
-      </div>
-      <div class="card-body flush">
-        <div class="table-wrap">
-          <table>
-            <thead><tr><th>渠道</th><th>OAuth</th><th>API Key</th><th>保护范围</th></tr></thead>
-            <tbody id="dashCredBody"></tbody>
-          </table>
+        <div>
+          <h3 class="card-title">CPA 集群节点运行状态</h3>
+          <p class="card-desc">每个 CPA 节点仅运行超薄内存探针，每 3 秒同步全集群快照并异步上报事件</p>
         </div>
+        <span class="badge ${ov.online_nodes > 0 ? 'badge-ok' : 'badge-warn'}">${ov.online_nodes} 节点在线</span>
+      </div>
+      ${
+        nodes.length === 0
+          ? '<div class="empty-state">尚未收到 CPA 节点心跳。请在 CPA 的 config.yaml 中启用 client-guard v3 插件并指向控制面地址。</div>'
+          : `<div class="table-wrap"><table>
+              <thead>
+                <tr>
+                  <th>节点名称</th>
+                  <th>状态</th>
+                  <th>插件版本</th>
+                  <th>生效模式</th>
+                  <th>快照版本</th>
+                  <th>OAuth 在途并发</th>
+                  <th>请求 / 拦截</th>
+                  <th>丢弃事件</th>
+                  <th>最近心跳</th>
+                </tr>
+              </thead>
+              <tbody>
+                ${nodes
+                  .map(
+                    (n) => `<tr${state.focusNode && state.focusNode === n.node_id ? ' style="background:#eff6ff;"' : ''}>
+                      <td><strong>${esc(n.node_id)}</strong></td>
+                      <td><span class="badge ${n.online ? 'badge-ok' : 'badge-danger'}">${n.online ? '在线' : '离线'}</span></td>
+                      <td class="mono">v${esc(n.agent_version)}</td>
+                      <td><span class="badge ${n.global_mode === 'enforce' ? 'badge-danger' : n.global_mode === 'bypass' ? 'badge-neutral' : 'badge-warn'}">${n.global_mode === 'enforce' ? '拦截生效' : n.global_mode === 'bypass' ? '旁路' : '仅观察'}</span></td>
+                      <td class="mono">rev-${n.snapshot_revision}${n.snapshot_revision < ov.snapshot_revision ? ' <span style="color:var(--warn);">(同步中)</span>' : ''}</td>
+                      <td class="mono">${n.in_flight_oauth}</td>
+                      <td class="mono">${n.total_requests} / ${n.total_blocked}</td>
+                      <td class="mono" style="color:${n.dropped_events > 0 ? 'var(--warn)' : 'var(--text-3)'};">${n.dropped_events}</td>
+                      <td class="mono">${esc(fmtTime(n.last_seen))}</td>
+                    </tr>`,
+                  )
+                  .join('')}
+              </tbody>
+            </table></div>`
+      }
+    </div>
+
+    <div class="grid-2">
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <h3 class="card-title">高风险用户快览</h3>
+            <p class="card-desc">跨全部 CPA 节点按用户维度聚合评分</p>
+          </div>
+          <button type="button" class="btn btn-sm" id="dashGoRisk">前往处置 →</button>
+        </div>
+        ${
+          topRisk.length === 0
+            ? '<div class="empty-state">当前无高风险异常用户</div>'
+            : `<div class="table-wrap"><table>
+                <thead><tr><th>用户</th><th>分数</th><th>活跃节点</th><th>命中特征</th></tr></thead>
+                <tbody>
+                  ${topRisk
+                    .map(
+                      (c) => `<tr>
+                        <td><strong>${esc(c.username || c.caller_display)}</strong></td>
+                        <td><span class="badge ${c.risk_score >= 80 ? 'badge-danger' : c.risk_score >= 60 ? 'badge-warn' : 'badge-info'}">${c.risk_score} 分</span></td>
+                        <td class="mono">${esc((c.active_nodes || []).join(', ') || '—')}</td>
+                        <td>${(c.risk_tags || []).slice(0, 2).map((t) => `<span class="badge badge-neutral" style="margin-right:4px;">${esc(t)}</span>`).join('') || '—'}</td>
+                      </tr>`,
+                    )
+                    .join('')}
+                </tbody>
+              </table></div>`
+        }
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <h3 class="card-title">客户端指纹分布</h3>
+            <p class="card-desc">CPA 侧真实 Body + Header 交叉识别统计</p>
+          </div>
+          <button type="button" class="btn btn-sm" id="dashGoLogs">查看日志 →</button>
+        </div>
+        ${
+          clientEntries.length === 0
+            ? '<div class="empty-state">暂无请求流量统计</div>'
+            : `<div style="display:flex;flex-direction:column;gap:12px;">
+                ${clientEntries
+                  .map(([name, cnt]) => {
+                    const pct = Math.round((cnt / clientTotal) * 100);
+                    return `<div>
+                      <div style="display:flex;justify-content:space-between;font-size:13px;margin-bottom:4px;">
+                        <span><strong>${esc(name)}</strong></span>
+                        <span class="mono">${cnt} (${pct}%)</span>
+                      </div>
+                      <div style="height:8px;border-radius:999px;background:#eef2f7;overflow:hidden;">
+                        <div style="height:100%;width:${pct}%;background:#2563eb;border-radius:999px;"></div>
+                      </div>
+                    </div>`;
+                  })
+                  .join('')}
+              </div>`
+        }
       </div>
     </div>
-  </div>
+  `;
 
-  <div id="dashClusterCard" class="card hidden">
-    <div class="card-head">
-      <h2 class="card-title">集群节点明细</h2>
-      <button type="button" class="btn btn-ghost btn-sm" data-jump="storage">集群与同步 →</button>
-    </div>
-    <div class="card-body flush">
-      <div class="table-wrap">
-        <table>
-          <thead><tr><th>节点标识</th><th>请求总数</th><th>放行</th><th>拦截 (403)</th><th>限流 (429)</th><th>最近上报</th></tr></thead>
-          <tbody id="dashClusterBody"></tbody>
-        </table>
-      </div>
-    </div>
-  </div>
-
-  <div class="card">
-    <div class="card-head">
-      <h2 class="card-title">近期风险用户</h2>
-      <button type="button" class="btn btn-ghost btn-sm" data-jump="risk">查看全部 →</button>
-    </div>
-    <div class="card-body flush">
-      <div class="table-wrap">
-        <table>
-          <thead><tr><th>调用方</th><th>客户端 / IP</th><th>并发 / 频率</th><th>风险评分</th><th>状态</th><th style="text-align:right;">操作</th></tr></thead>
-          <tbody id="dashRiskBody"></tbody>
-        </table>
-      </div>
-    </div>
-  </div>
-</section>`;
-}
-
-export function renderDashboard(): void {
-  const cfg = store.currentConfig;
-  if (!cfg) return;
-  const st = store.currentStatus || {};
-  const cluster = st.cluster || null;
-  const hasCluster = !!(cluster && Array.isArray(cluster.nodes) && cluster.nodes.length > 0);
-  const useCluster = hasCluster && store.dashScope === 'cluster';
-
-  $el('dashScopeBar').classList.remove('hidden');
-  $el('dashScopeSeg').classList.toggle('hidden', !hasCluster);
-  if (hasCluster && cluster && cluster.nodes) {
-    $el('dashScopeClusterBtn').textContent = '全集群汇总 (' + (cluster.total_nodes || cluster.nodes.length) + ' 节点)';
-    $el('dashScopeNodeBtn').textContent = '当前节点 (' + ((st.storage && st.storage.node_id) || 'local') + ')';
-    document.querySelectorAll<HTMLButtonElement>('#dashScopeSeg .seg-btn').forEach((b) => {
-      b.classList.toggle('active', b.dataset.dscope === (useCluster ? 'cluster' : 'node'));
-    });
-  }
-
-  const poisonCnt = st.upstream_poisons || 0;
-  const upErrCnt = st.upstream_errors || 0;
-  const pp = $el('dashPoisonPill');
-  pp.className = 'badge ' + (poisonCnt > 0 ? 'b-danger' : upErrCnt > 0 ? 'b-warn' : 'b-muted');
-  pp.textContent = poisonCnt > 0 ? '上游投毒/吊销 ' + poisonCnt + ' · 异常 ' + upErrCnt : '上游异常 ' + upErrCnt;
-
-  const rev = (st.storage && st.storage.policy_revision) || 0;
-  const rp = $el('dashPolicyRevPill');
-  rp.classList.toggle('hidden', rev <= 0);
-  if (rev > 0) rp.textContent = '集群策略 v' + rev;
-
-  const c = (useCluster && cluster ? cluster.counters : st.counters) || {};
-  $el('kpiTotal').textContent = String(c.total || 0);
-  $el('kpiAllow').textContent = String(c.allowed || 0);
-  $el('kpiInFlight').textContent = String(st.in_flight_calls || 0);
-  $el('kpiTracked').textContent = String(st.tracked_callers || 0);
-  $el('kpiReject').textContent = String(c.rejected || 0);
-  $el('kpiAudit').textContent = String(c.audited || 0);
-  $el('kpiFallback').textContent = String(c.fallback || 0);
-  $el('kpiRateLimit').textContent = String(c.rate_limited || 0);
-  $el('kpiRiskBlock').textContent = String(c.risk_blocked || 0);
-  $el('kpiBanned').textContent = String(st.banned_callers || 0);
-  $el('kpiHighRisk').textContent = String(st.high_risk_callers || 0);
-
-  $el('dashClusterCard').classList.toggle('hidden', !useCluster);
-  if (useCluster && cluster && cluster.nodes) {
-    $el('dashClusterBody').innerHTML = cluster.nodes
-      .map((n) => {
-        const nc = n.counters || {};
-        return (
-          '<tr>' +
-          '<td class="mono" style="font-weight:700;">' +
-          esc(n.node_id) +
-          (n.is_self ? ' <span class="badge b-primary">本节点</span>' : '') +
-          '</td>' +
-          '<td class="num"><b>' +
-          (nc.total || 0) +
-          '</b></td>' +
-          '<td class="num">' +
-          (nc.allowed || 0) +
-          '</td>' +
-          '<td class="num" style="color:' +
-          ((nc.rejected || 0) > 0 ? 'var(--danger)' : 'inherit') +
-          ';">' +
-          (nc.rejected || 0) +
-          '</td>' +
-          '<td class="num" style="color:' +
-          ((nc.rate_limited || 0) > 0 ? 'var(--warn)' : 'inherit') +
-          ';">' +
-          (nc.rate_limited || 0) +
-          '</td>' +
-          '<td class="faint">' +
-          esc(fmtTime(n.updated_at)) +
-          '</td>' +
-          '</tr>'
-        );
-      })
-      .join('');
-  }
-
-  const byClient = (useCluster && cluster ? cluster.by_client : st.by_client) || {};
-  const entries = Object.entries(byClient).sort((a, b) => b[1] - a[1]);
-  const sum = entries.reduce((a, b) => a + b[1], 0) || 1;
-  const max = entries.length ? Math.max(...entries.map((e) => e[1]), 1) : 1;
-  $el('dashClientDist').innerHTML = !entries.length
-    ? '<div class="empty">暂无请求数据</div>'
-    : entries
-        .map(([name, cnt]) => {
-          const pct = Math.round((cnt / sum) * 100);
-          return (
-            '<div class="bar-row">' +
-            '<div class="bar-name">' +
-            esc(fmtClient(name)) +
-            '</div>' +
-            '<div class="bar-track"><div class="bar-fill" style="width:' +
-            Math.round((cnt / max) * 100) +
-            '%"></div></div>' +
-            '<div class="bar-val">' +
-            cnt +
-            ' (' +
-            pct +
-            '%)</div>' +
-            '</div>'
-          );
-        })
-        .join('');
-
-  const providers = Object.keys(store.credSummary).sort();
-  $el('dashCredBody').innerHTML = !providers.length
-    ? '<tr><td colspan="4" class="empty">暂无上游凭证</td></tr>'
-    : providers
-        .map((p) => {
-          const s = store.credSummary[p];
-          const rule = cfg.upstream_rules[p];
-          const scope = rule ? rule.credential_scope : cfg.defaults.upstream_policy.credential_scope;
-          const scopeTag = rule
-            ? '<span class="mini-tag t-override">' + esc(SCOPE_LABELS[scope] || scope) + '</span>'
-            : '<span class="mini-tag">' + esc(SCOPE_LABELS[scope] || scope) + ' · 默认</span>';
-          return (
-            '<tr>' +
-            '<td class="mono" style="font-weight:700;">' +
-            esc(p) +
-            '</td>' +
-            '<td class="num"><span class="badge b-info">' +
-            (s.oauth || 0) +
-            '</span></td>' +
-            '<td class="num"><span class="badge b-muted">' +
-            (s.api_key || 0) +
-            '</span></td>' +
-            '<td>' +
-            scopeTag +
-            '</td>' +
-            '</tr>'
-          );
-        })
-        .join('');
-
-  renderDashboardRiskPreview();
-}
-
-export function renderDashboardRiskPreview(): void {
-  const top = store.lastRiskCallers.slice(0, 5);
-  $el('dashRiskBody').innerHTML = !top.length
-    ? '<tr><td colspan="6" class="empty">当前无活跃风险用户</td></tr>'
-    : top
-        .map((r) => {
-          const lvl = r.banned ? 'banned' : r.risk_level || 'normal';
-          return (
-            '<tr class="clickable" data-open-caller="' +
-            esc(r.caller_id) +
-            '">' +
-            '<td><strong class="mono">' +
-            esc(r.caller_display || r.caller_id) +
-            '</strong>' +
-            (r.key_label ? '<div class="faint" style="font-size:11px;">' + esc(r.key_label) + '</div>' : '') +
-            '</td>' +
-            '<td><span>' +
-            esc(fmtClient(r.last_client_type)) +
-            '</span><div class="mono faint" style="font-size:11px;">' +
-            esc(r.last_ip || '-') +
-            '</div></td>' +
-            '<td class="mono num">' +
-            (r.in_flight || 0) +
-            ' 并发 · ' +
-            (r.rpm || 0) +
-            '/分</td>' +
-            '<td><div class="score-inline"><div class="score-bar"><div class="score-fill sf-' +
-            esc(r.risk_level || 'normal') +
-            '" style="width:' +
-            Math.min(100, r.risk_score || 0) +
-            '%"></div></div><b class="num">' +
-            (r.risk_score || 0) +
-            '</b></div></td>' +
-            '<td><span class="badge ' +
-            actionBadgeClass(lvl) +
-            '">' +
-            esc(RISK_LEVEL_LABELS[lvl] || lvl) +
-            '</span></td>' +
-            '<td style="text-align:right;"><button type="button" class="btn btn-sm" data-open-caller="' +
-            esc(r.caller_id) +
-            '">查看</button></td>' +
-            '</tr>'
-          );
-        })
-        .join('');
-}
-
-export function bindDashboard(): void {
-  $el('dashScopeSeg').addEventListener('click', (e) => {
-    const btn = (e.target as HTMLElement).closest<HTMLButtonElement>('.seg-btn');
-    if (!btn) return;
-    store.dashScope = btn.dataset.dscope === 'node' ? 'node' : 'cluster';
-    renderDashboard();
-  });
+  const goRisk = container.querySelector('#dashGoRisk') as HTMLButtonElement | null;
+  if (goRisk) goRisk.onclick = () => onNavigate('risk');
+  const goLogs = container.querySelector('#dashGoLogs') as HTMLButtonElement | null;
+  if (goLogs) goLogs.onclick = () => onNavigate('rules_logs');
 }

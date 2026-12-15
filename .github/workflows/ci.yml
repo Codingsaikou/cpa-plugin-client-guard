@@ -20,7 +20,7 @@ jobs:
           cache: "npm"
           cache-dependency-path: web/package-lock.json
 
-      - name: Typecheck & build embedded Web UI
+      - name: Typecheck & build Control Plane 5-page Console
         working-directory: web
         run: |
           npm ci
@@ -42,16 +42,25 @@ jobs:
             exit 1
           fi
 
+      - name: Verify thin CPA agent has zero SQL drivers or heavy web bundle
+        run: |
+          if go list -f '{{join .Deps "\n"}}' ./cmd/agent | grep -E 'modernc\.org/sqlite|github\.com/lib/pq|go-sql-driver|client-guard/web|controlplane'; then
+            echo "ERROR: heavy dependency leaked into cmd/agent!"
+            exit 1
+          fi
+
       - name: Vet
         run: go vet ./...
 
       - name: Unit & integration tests (with race detector)
         run: go test -v -race ./...
 
-      - name: Build Linux amd64 shared library
+      - name: Build thin CPA agent (.so) & guard-control-plane binary
         run: |
           mkdir -p dist
           CGO_ENABLED=1 GOARCH=amd64 GOAMD64=v1 CGO_CFLAGS="-march=x86-64" \
-            go build -buildmode=c-shared -o dist/client-guard-linux-amd64.so ./cmd/plugin
-          rm -f dist/client-guard-linux-amd64.h
+            go build -buildmode=c-shared -trimpath -ldflags="-s -w" -o dist/client-guard-agent-linux-amd64.so ./cmd/agent
+          rm -f dist/client-guard-agent-linux-amd64.h
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
+            go build -trimpath -ldflags="-s -w" -o dist/guard-control-plane-linux-amd64 ./cmd/control-plane
           ls -lh dist/

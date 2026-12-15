@@ -1,0 +1,802 @@
+package agent
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
+	"net/http"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/Codingsaikou/cpa-plugin-client-guard/internal/domain/behavior"
+	"github.com/Codingsaikou/cpa-plugin-client-guard/internal/domain/config"
+	"github.com/Codingsaikou/cpa-plugin-client-guard/internal/domain/identity"
+	"github.com/Codingsaikou/cpa-plugin-client-guard/internal/domain/policy"
+	"github.com/Codingsaikou/cpa-plugin-client-guard/internal/protocol"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
+)
+
+const (
+	requestCacheTTL      = 10 * time.Minute
+	maxRequestCacheItems = 50000
+	authMetaCacheTTL     = 15 * time.Second
+	maxAuthMetaCache     = 10000
+)
+
+// HostGateway is the minimal CPA host callback contract needed by the thin agent.
+type HostGateway interface {
+	GetAuthRuntime(authIndex string) (*pluginapi.HostAuthFileEntry, error)
+	Log(callbackID, level, message string, fields map[string]any)
+}
+
+// InterceptRequest wraps CPA's RequestInterceptRequest with host callback correlation.
+type InterceptRequest struct {
+	pluginapi.RequestInterceptRequest
+	HostCallbackID string `json:"host_callback_id,omitempty"`
+}
+
+// CompletionRequest wraps CPA's RequestCompletion with host callback correlation.
+type CompletionRequest struct {
+	pluginapi.RequestCompletion
+	HostCallbackID string `json:"host_callback_id,omitempty"`
+}
+
+// InterceptOutcome is returned to CPA's BeforeAuth / AfterAuth hooks.
+type InterceptOutcome struct {
+	Terminate      bool
+	TerminateScope string
+	StatusCode     int
+	ResponseBody   []byte
+	ResponseHeader http.Header
+}
+
+type pendingReq struct {
+	createdAt      time.Time
+	callerID       string
+	callerDisplay  string
+	whitelisted    bool
+	clientIP       string
+	subnet         string
+	profile        identity.ClientProfile
+	signals        behavior.ExtractedSignals
+	requestedModel string
+	sourceFormat   string
+	targetProvider string
+	targetAuthID   string
+	targetAuthType string
+	upstreamModel  string
+	localRejected  bool
+}
+
+type cachedAuthMeta struct {
+	expiresAt   time.Time
+	provider    string
+	accountType string
+	authID      string
+}
+
+// Engine is the ultra-thin, fail-open data-plane agent running inside each CPA process.
+// It contains zero SQL drivers, zero risk-scoring state, and zero heavy UI bundles.
+type Engine struct {
+	startedAt time.Time
+	nowFunc   func() time.Time
+	host      HostGateway
+	pluginID  atomic.Value
+	cfg       atomic.Pointer[AgentConfig]
+	snap      atomic.Pointer[CompiledSnapshot]
+	leases    *OAuthLeasePool
+
+	shipperMu sync.Mutex
+	shipper   *Shipper
+
+	reqMu    sync.Mutex
+	reqCache map[string]*pendingReq
+
+	authMu    sync.RWMutex
+	authCache map[string]cachedAuthMeta
+
+	totalRequests  atomic.Int64
+	totalBlocked   atomic.Int64
+	totalFallbacks atomic.Int64
+}
+
+func NewEngine(host HostGateway, nowFunc func() time.Time) *Engine {
+	if nowFunc == nil {
+		nowFunc = time.Now
+	}
+	now := nowFunc()
+	e := &Engine{
+		startedAt: now,
+		nowFunc:   nowFunc,
+		host:      host,
+		leases:    NewOAuthLeasePool(nowFunc),
+		reqCache:  make(map[string]*pendingReq),
+		authCache: make(map[string]cachedAuthMeta),
+	}
+	e.pluginID.Store(config.PluginDisplayName)
+	defCfg := DefaultAgentConfig()
+	e.cfg.Store(&defCfg)
+	e.snap.Store(DefaultFallbackSnapshot(defCfg.LocalFallbackMode, now))
+	return e
+}
+
+func (e *Engine) SetPluginID(id string) {
+	if id = strings.TrimSpace(id); id != "" {
+		e.pluginID.Store(id)
+	}
+}
+
+func (e *Engine) CurrentPluginID() string {
+	if v, ok := e.pluginID.Load().(string); ok && v != "" {
+		return v
+	}
+	return config.PluginDisplayName
+}
+
+func (e *Engine) CurrentConfig() AgentConfig {
+	if p := e.cfg.Load(); p != nil {
+		return *p
+	}
+	return DefaultAgentConfig()
+}
+
+func (e *Engine) CurrentSnapshot() *CompiledSnapshot {
+	if p := e.snap.Load(); p != nil {
+		return p
+	}
+	return DefaultFallbackSnapshot(config.GlobalModeAudit, e.nowFunc())
+}
+
+// ConfigureFromYAML applies CPA's plugins.configs.client-guard YAML and starts/updates the shipper.
+func (e *Engine) ConfigureFromYAML(rawYAML []byte) error {
+	cfg, errParse := ParseAgentConfig(rawYAML)
+	if errParse != nil {
+		return errParse
+	}
+	e.cfg.Store(&cfg)
+
+	// If no control-plane snapshot has arrived yet, reflect local_fallback_mode immediately.
+	if cur := e.snap.Load(); cur == nil || !cur.FromCP {
+		e.snap.Store(DefaultFallbackSnapshot(cfg.LocalFallbackMode, e.nowFunc()))
+	}
+
+	e.shipperMu.Lock()
+	if e.shipper == nil {
+		if cfg.ControlPlaneURL != "" {
+			sh := NewShipper(cfg, e.applySnapshot, e.buildHeartbeat)
+			e.shipper = sh
+			sh.Start()
+		}
+	} else {
+		e.shipper.UpdateConfig(cfg)
+	}
+	e.shipperMu.Unlock()
+	return nil
+}
+
+// Shutdown flushes queued telemetry events and terminates the background worker cleanly.
+func (e *Engine) Shutdown() {
+	e.shipperMu.Lock()
+	sh := e.shipper
+	e.shipper = nil
+	e.shipperMu.Unlock()
+	if sh != nil {
+		sh.Stop()
+	}
+}
+
+// ShipperRef returns the active shipper (used by unit tests for deterministic FlushNow/PollSnapshotNow).
+func (e *Engine) ShipperRef() *Shipper {
+	e.shipperMu.Lock()
+	defer e.shipperMu.Unlock()
+	return e.shipper
+}
+
+func (e *Engine) applySnapshot(snap protocol.RuntimeSnapshot) {
+	compiled := CompileSnapshot(snap, true, e.nowFunc())
+	e.snap.Store(compiled)
+}
+
+func (e *Engine) buildHeartbeat() protocol.NodeHeartbeat {
+	cfg := e.CurrentConfig()
+	snap := e.CurrentSnapshot()
+	var dropped int64
+	if sh := e.ShipperRef(); sh != nil {
+		dropped = sh.DroppedCount()
+	}
+	return protocol.NodeHeartbeat{
+		NodeID:           cfg.NodeID,
+		AgentVersion:     config.PluginVersion,
+		SnapshotRevision: snap.Raw.Revision,
+		GlobalMode:       snap.Raw.GlobalMode,
+		InFlightOAuth:    e.leases.InFlightTotal(),
+		DroppedEvents:    dropped,
+		TotalRequests:    e.totalRequests.Load(),
+		TotalBlocked:     e.totalBlocked.Load(),
+		TotalFallbacks:   e.totalFallbacks.Load(),
+		Timestamp:        e.nowFunc().UTC(),
+	}
+}
+
+// EvaluateBeforeAuth runs on the CPA hot path before upstream auth selection:
+//  1. O(1) snapshot blacklist check
+//  2. Zero-copy client identity + Body spoof conflict detection
+//  3. Lightweight signal extraction for async telemetry
+func (e *Engine) EvaluateBeforeAuth(req InterceptRequest) InterceptOutcome {
+	cfg := e.CurrentConfig()
+	if !cfg.Enabled {
+		return InterceptOutcome{}
+	}
+	snap := e.CurrentSnapshot()
+	if snap.Raw.GlobalMode == config.GlobalModeBypass {
+		return InterceptOutcome{}
+	}
+
+	e.totalRequests.Add(1)
+	now := e.nowFunc()
+
+	apiKey := identity.ExtractClientAPIKey(req.Headers)
+	callerID, callerDisplay := resolveCallerID(req.Headers, apiKey, req.CallerScope, snap.CallerIDHeaders)
+	whitelisted := snap.IsWhitelisted(callerID)
+
+	requestPath := metadataString(req.Metadata, "request_path")
+	profile := identity.Detect(req.SourceFormat, requestPath, req.Headers, req.Body, snap.Raw.DetectionLevel, snap.CompiledCfg)
+	sig := behavior.ExtractRequestSignals(req.SourceFormat, req.Headers, req.Body, snap.TrustedIPHeaders)
+
+	st := &pendingReq{
+		createdAt:      now,
+		callerID:       callerID,
+		callerDisplay:  callerDisplay,
+		whitelisted:    whitelisted,
+		clientIP:       sig.ClientIP,
+		subnet:         sig.Subnet,
+		profile:        profile,
+		signals:        sig,
+		requestedModel: req.RequestedModel,
+		sourceFormat:   req.SourceFormat,
+	}
+
+	// 1. O(1) snapshot blacklist enforcement (cluster-wide isolation synced from control plane).
+	if !whitelisted {
+		if dec, banned := snap.LookupBanned(callerID, now); banned {
+			reason := dec.Reason
+			if reason == "" {
+				reason = "caller isolated by cluster risk control policy"
+			}
+			if snap.Raw.GlobalMode == config.GlobalModeEnforce {
+				st.localRejected = true
+				e.storePending(req.RequestID, st)
+				e.totalBlocked.Add(1)
+				e.enqueueEvent(e.buildTelemetryEvent(protocol.EventKindBlock, req.RequestID, req.TraceID, st, config.ActionReject, reason, true))
+				e.emitHostLog(req.HostCallbackID, "warn", "client-guard v3 blocked isolated caller", map[string]any{
+					"caller_id": callerID, "client_ip": sig.ClientIP, "reason": reason,
+				})
+				return InterceptOutcome{
+					Terminate:      true,
+					StatusCode:     snap.Raw.RejectStatus,
+					ResponseHeader: jsonHeaders(),
+					ResponseBody:   policy.BuildRejectResponseBody(req.SourceFormat, snap.Raw.ErrorDetailMode, reason),
+				}
+			}
+			// Audit mode: observe only.
+			e.storePending(req.RequestID, st)
+			e.enqueueEvent(e.buildTelemetryEvent(protocol.EventKindRequest, req.RequestID, req.TraceID, st, config.ActionAudit, "audit(isolated): "+reason, false))
+			return InterceptOutcome{}
+		}
+	}
+
+	e.storePending(req.RequestID, st)
+	return InterceptOutcome{}
+}
+
+// EvaluateAfterAuth runs after CPA selects a concrete upstream credential (auth_id / provider):
+//  1. Degraded caller OAuth eviction (fallback away from OAuth credentials)
+//  2. Rule B: upstream provider OAuth client consistency check (blocks spoofed/mismatched clients)
+//  3. Per-OAuth-account in-flight concurrency slot guard (smooth fallback to next credential)
+func (e *Engine) EvaluateAfterAuth(req InterceptRequest) InterceptOutcome {
+	cfg := e.CurrentConfig()
+	if !cfg.Enabled {
+		return InterceptOutcome{}
+	}
+	snap := e.CurrentSnapshot()
+	if snap.Raw.GlobalMode == config.GlobalModeBypass {
+		return InterceptOutcome{}
+	}
+
+	now := e.nowFunc()
+	st := e.getPending(req.RequestID)
+	if st == nil {
+		// Defensive fallback if AfterAuth arrives without cached BeforeAuth state.
+		apiKey := identity.ExtractClientAPIKey(req.Headers)
+		callerID, callerDisplay := resolveCallerID(req.Headers, apiKey, req.CallerScope, snap.CallerIDHeaders)
+		st = &pendingReq{
+			createdAt:      now,
+			callerID:       callerID,
+			callerDisplay:  callerDisplay,
+			whitelisted:    snap.IsWhitelisted(callerID),
+			profile:        identity.Detect(req.SourceFormat, metadataString(req.Metadata, "request_path"), req.Headers, nil, snap.Raw.DetectionLevel, snap.CompiledCfg),
+			signals:        behavior.ExtractRequestSignals(req.SourceFormat, req.Headers, nil, snap.TrustedIPHeaders),
+			requestedModel: req.RequestedModel,
+			sourceFormat:   req.SourceFormat,
+		}
+		st.clientIP = st.signals.ClientIP
+		st.subnet = st.signals.Subnet
+		e.storePending(req.RequestID, st)
+	}
+
+	provider, authID, authType := e.resolveTargetAuth(req)
+	st.targetProvider = provider
+	st.targetAuthID = authID
+	st.targetAuthType = authType
+	st.upstreamModel = req.Model
+	isOAuth := strings.EqualFold(authType, "oauth")
+
+	// 1. Degraded caller OAuth eviction: force smooth fallback away from OAuth credentials.
+	if !st.whitelisted && isOAuth {
+		if dec, degraded := snap.LookupDegraded(st.callerID, now); degraded {
+			reason := dec.Reason
+			if reason == "" {
+				reason = "degraded risk caller evicted from OAuth pool"
+			}
+			if snap.Raw.GlobalMode == config.GlobalModeEnforce {
+				e.totalFallbacks.Add(1)
+				e.enqueueEvent(e.buildTelemetryEvent(protocol.EventKindRequest, req.RequestID, req.TraceID, st, config.ActionFallback, reason, false))
+				return InterceptOutcome{
+					Terminate:      true,
+					TerminateScope: "credential",
+					StatusCode:     snap.Raw.RejectStatus,
+					ResponseHeader: jsonHeaders(),
+					ResponseBody:   policy.BuildRejectResponseBody(req.SourceFormat, snap.Raw.ErrorDetailMode, reason),
+				}
+			}
+			e.enqueueEvent(e.buildTelemetryEvent(protocol.EventKindRequest, req.RequestID, req.TraceID, st, config.ActionAudit, "audit(degrade): "+reason, false))
+		}
+	}
+
+	// 2. Rule B: Upstream OAuth provider consistency check (irreplaceable in-process check).
+	if !st.whitelisted && provider != "" {
+		if rule, ok := snap.UpstreamRules[strings.ToLower(provider)]; ok && rule != nil {
+			applies := rule.CredentialScope == config.ScopeAll || (rule.CredentialScope == config.ScopeOAuthOnly && isOAuth)
+			if applies && len(rule.AllowedClients) > 0 && rule.Action != config.ActionAllow {
+				if _, allowed := rule.AllowedClients[st.profile.ClientType]; !allowed {
+					reason := policy.BuildMismatchReason("upstream "+provider, rule.AllowedList, st.profile)
+					eff := policy.ResolveEffectiveAction(snap.Raw.GlobalMode, rule.Action)
+					if eff == config.ActionFallback {
+						e.totalFallbacks.Add(1)
+						e.enqueueEvent(e.buildTelemetryEvent(protocol.EventKindRequest, req.RequestID, req.TraceID, st, config.ActionFallback, reason, false))
+						return InterceptOutcome{
+							Terminate:      true,
+							TerminateScope: "credential",
+							StatusCode:     snap.Raw.RejectStatus,
+							ResponseHeader: jsonHeaders(),
+							ResponseBody:   policy.BuildRejectResponseBody(req.SourceFormat, snap.Raw.ErrorDetailMode, reason),
+						}
+					}
+					if eff == config.ActionReject {
+						st.localRejected = true
+						e.totalBlocked.Add(1)
+						e.enqueueEvent(e.buildTelemetryEvent(protocol.EventKindBlock, req.RequestID, req.TraceID, st, config.ActionReject, reason, true))
+						e.emitHostLog(req.HostCallbackID, "warn", "client-guard v3 rejected upstream client mismatch", map[string]any{
+							"provider": provider, "auth_id": authID, "caller_id": st.callerID, "detected": st.profile.ClientType, "reason": reason,
+						})
+						return InterceptOutcome{
+							Terminate:      true,
+							StatusCode:     snap.Raw.RejectStatus,
+							ResponseHeader: jsonHeaders(),
+							ResponseBody:   policy.BuildRejectResponseBody(req.SourceFormat, snap.Raw.ErrorDetailMode, reason),
+						}
+					}
+					// Audit mode: record & allow.
+					e.enqueueEvent(e.buildTelemetryEvent(protocol.EventKindRequest, req.RequestID, req.TraceID, st, config.ActionAudit, reason, false))
+					return InterceptOutcome{}
+				}
+			}
+		}
+	}
+
+	// 3. Per-OAuth-account in-flight concurrency slot guard.
+	if isOAuth && snap.Raw.OAuthAuthMaxConcurrency > 0 && authID != "" {
+		ttl := time.Duration(snap.Raw.OAuthLeaseTTLSeconds) * time.Second
+		if ttl <= 0 {
+			ttl = 5 * time.Minute
+		}
+		okLease, cur := e.leases.TryAcquire(req.RequestID, authID, snap.Raw.OAuthAuthMaxConcurrency, ttl)
+		if !okLease {
+			reason := fmt.Sprintf("OAuth account %s in-flight concurrency saturated (%d/%d)", authID, cur, snap.Raw.OAuthAuthMaxConcurrency)
+			if snap.Raw.GlobalMode == config.GlobalModeEnforce {
+				if snap.Raw.OAuthConcurrencyFallback {
+					e.totalFallbacks.Add(1)
+					e.enqueueEvent(e.buildTelemetryEvent(protocol.EventKindRequest, req.RequestID, req.TraceID, st, config.ActionFallback, reason, false))
+					return InterceptOutcome{
+						Terminate:      true,
+						TerminateScope: "credential",
+						StatusCode:     http.StatusTooManyRequests,
+						ResponseHeader: rateLimitHeaders(),
+						ResponseBody:   policy.BuildRateLimitResponseBody(req.SourceFormat, snap.Raw.ErrorDetailMode, reason),
+					}
+				}
+				st.localRejected = true
+				e.totalBlocked.Add(1)
+				e.enqueueEvent(e.buildTelemetryEvent(protocol.EventKindBlock, req.RequestID, req.TraceID, st, config.ActionRateLimit, reason, true))
+				return InterceptOutcome{
+					Terminate:      true,
+					StatusCode:     http.StatusTooManyRequests,
+					ResponseHeader: rateLimitHeaders(),
+					ResponseBody:   policy.BuildRateLimitResponseBody(req.SourceFormat, snap.Raw.ErrorDetailMode, reason),
+				}
+			}
+			e.enqueueEvent(e.buildTelemetryEvent(protocol.EventKindRequest, req.RequestID, req.TraceID, st, config.ActionAudit, "audit(oauth_cap): "+reason, false))
+			return InterceptOutcome{}
+		}
+	}
+
+	// Normal allowed request: ship minimal signals asynchronously.
+	e.enqueueEvent(e.buildTelemetryEvent(protocol.EventKindRequest, req.RequestID, req.TraceID, st, config.ActionAllow, "", false))
+	return InterceptOutcome{}
+}
+
+// HandleRequestComplete always releases any OAuth concurrency lease and ships upstream errors (>=400)
+// to the control plane for cross-node OAuth poison attribution.
+func (e *Engine) HandleRequestComplete(req CompletionRequest) {
+	e.leases.Release(req.RequestID)
+
+	st := e.popPending(req.RequestID)
+	if !e.CurrentConfig().Enabled {
+		return
+	}
+	if req.StatusCode < 400 && strings.TrimSpace(req.Error) == "" {
+		return
+	}
+	if st != nil && st.localRejected {
+		return
+	}
+
+	cfg := e.CurrentConfig()
+	ev := protocol.TelemetryEvent{
+		Kind:           protocol.EventKindCompletion,
+		NodeID:         cfg.NodeID,
+		Timestamp:      e.nowFunc().UTC(),
+		RequestID:      req.RequestID,
+		TraceID:        req.TraceID,
+		StatusCode:     req.StatusCode,
+		Outcome:        string(req.Outcome),
+		ErrorSummary:   req.Error,
+		UpstreamModel:  req.Model,
+		RequestedModel: req.RequestedModel,
+	}
+	if st != nil {
+		ev.CallerID = st.callerID
+		ev.CallerDisplay = st.callerDisplay
+		ev.ClientIP = st.clientIP
+		ev.Subnet = st.subnet
+		ev.DetectedClient = st.profile.ClientType
+		ev.TargetProvider = st.targetProvider
+		ev.TargetAuthID = st.targetAuthID
+		ev.TargetAuthType = st.targetAuthType
+		if ev.UpstreamModel == "" {
+			ev.UpstreamModel = st.upstreamModel
+		}
+		if ev.RequestedModel == "" {
+			ev.RequestedModel = st.requestedModel
+		}
+	}
+	e.enqueueEvent(ev)
+}
+
+// HandleUsageRecord ships passive token accounting to the control plane for anti-distillation scoring.
+func (e *Engine) HandleUsageRecord(rec pluginapi.UsageRecord) {
+	if !e.CurrentConfig().Enabled {
+		return
+	}
+	cacheRead := rec.Detail.CacheReadTokens
+	if cacheRead == 0 && rec.Detail.CachedTokens > 0 {
+		cacheRead = rec.Detail.CachedTokens
+	}
+	if rec.Detail.InputTokens <= 0 && rec.Detail.OutputTokens <= 0 && cacheRead <= 0 {
+		return
+	}
+	cfg := e.CurrentConfig()
+	e.enqueueEvent(protocol.TelemetryEvent{
+		Kind:          protocol.EventKindUsage,
+		NodeID:        cfg.NodeID,
+		Timestamp:     e.nowFunc().UTC(),
+		RequestID:     rec.RequestID,
+		TraceID:       rec.TraceID,
+		InputTokens:   rec.Detail.InputTokens,
+		OutputTokens:  rec.Detail.OutputTokens,
+		CacheRead:     cacheRead,
+		CacheCreation: rec.Detail.CacheCreationTokens,
+	})
+}
+
+// StatusPayload returns lightweight local diagnostics for GET /v0/management/plugins/client-guard/status.
+func (e *Engine) StatusPayload() map[string]any {
+	cfg := e.CurrentConfig()
+	snap := e.CurrentSnapshot()
+	var (
+		dropped, shipped int64
+		lastSync         time.Time
+		lastSyncErr      string
+		lastIngest       time.Time
+		lastIngestErr    string
+	)
+	if sh := e.ShipperRef(); sh != nil {
+		dropped = sh.DroppedCount()
+		shipped = sh.ShippedCount()
+		lastSync, lastSyncErr, lastIngest, lastIngestErr = sh.SyncStatus()
+	}
+	return map[string]any{
+		"mode":               "v3-thin-agent",
+		"version":            config.PluginVersion,
+		"node_id":            cfg.NodeID,
+		"enabled":            cfg.Enabled,
+		"fail_open":          cfg.IsFailOpen(),
+		"global_mode":        snap.Raw.GlobalMode,
+		"snapshot_revision":  snap.Raw.Revision,
+		"snapshot_from_cp":   snap.FromCP,
+		"control_plane_url":  cfg.ControlPlaneURL,
+		"console_public_url": cfg.ConsolePublicURL,
+		"in_flight_oauth":    e.leases.InFlightTotal(),
+		"banned_entries":     len(snap.Banned),
+		"degraded_entries":   len(snap.Degraded),
+		"total_requests":     e.totalRequests.Load(),
+		"total_blocked":      e.totalBlocked.Load(),
+		"total_fallbacks":    e.totalFallbacks.Load(),
+		"shipped_events":     shipped,
+		"dropped_events":     dropped,
+		"last_sync_at":       lastSync,
+		"last_sync_error":    lastSyncErr,
+		"last_ingest_at":     lastIngest,
+		"last_ingest_error":  lastIngestErr,
+		"uptime_seconds":     int64(e.nowFunc().Sub(e.startedAt).Seconds()),
+	}
+}
+
+// RenderMetrics exports minimal Prometheus text metrics for this CPA agent node.
+func (e *Engine) RenderMetrics() string {
+	cfg := e.CurrentConfig()
+	snap := e.CurrentSnapshot()
+	var dropped, shipped int64
+	if sh := e.ShipperRef(); sh != nil {
+		dropped = sh.DroppedCount()
+		shipped = sh.ShippedCount()
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "# TYPE client_guard_agent_requests_total counter\n")
+	fmt.Fprintf(&b, "client_guard_agent_requests_total{node_id=%q} %d\n", cfg.NodeID, e.totalRequests.Load())
+	fmt.Fprintf(&b, "# TYPE client_guard_agent_blocked_total counter\n")
+	fmt.Fprintf(&b, "client_guard_agent_blocked_total{node_id=%q} %d\n", cfg.NodeID, e.totalBlocked.Load())
+	fmt.Fprintf(&b, "# TYPE client_guard_agent_fallbacks_total counter\n")
+	fmt.Fprintf(&b, "client_guard_agent_fallbacks_total{node_id=%q} %d\n", cfg.NodeID, e.totalFallbacks.Load())
+	fmt.Fprintf(&b, "# TYPE client_guard_agent_oauth_in_flight gauge\n")
+	fmt.Fprintf(&b, "client_guard_agent_oauth_in_flight{node_id=%q} %d\n", cfg.NodeID, e.leases.InFlightTotal())
+	fmt.Fprintf(&b, "# TYPE client_guard_agent_snapshot_revision gauge\n")
+	fmt.Fprintf(&b, "client_guard_agent_snapshot_revision{node_id=%q} %d\n", cfg.NodeID, snap.Raw.Revision)
+	fmt.Fprintf(&b, "# TYPE client_guard_agent_shipped_events_total counter\n")
+	fmt.Fprintf(&b, "client_guard_agent_shipped_events_total{node_id=%q} %d\n", cfg.NodeID, shipped)
+	fmt.Fprintf(&b, "# TYPE client_guard_agent_dropped_events_total counter\n")
+	fmt.Fprintf(&b, "client_guard_agent_dropped_events_total{node_id=%q} %d\n", cfg.NodeID, dropped)
+	return b.String()
+}
+
+func (e *Engine) enqueueEvent(ev protocol.TelemetryEvent) {
+	if sh := e.ShipperRef(); sh != nil {
+		sh.Enqueue(ev)
+	}
+}
+
+func (e *Engine) buildTelemetryEvent(kind, reqID, traceID string, st *pendingReq, effAction, reason string, localRej bool) protocol.TelemetryEvent {
+	cfg := e.CurrentConfig()
+	return protocol.TelemetryEvent{
+		Kind:            kind,
+		NodeID:          cfg.NodeID,
+		Timestamp:       e.nowFunc().UTC(),
+		RequestID:       reqID,
+		TraceID:         traceID,
+		CallerID:        st.callerID,
+		CallerDisplay:   st.callerDisplay,
+		ClientIP:        st.clientIP,
+		Subnet:          st.subnet,
+		SourceFormat:    st.profile.EntryProtocol,
+		RequestedModel:  st.requestedModel,
+		DetectedClient:  st.profile.ClientType,
+		ClaimedClient:   st.profile.ClaimedClient,
+		Confidence:      st.profile.Confidence,
+		MatchedSignals:  append([]string(nil), st.profile.MatchedSignals...),
+		Spoofed:         len(st.profile.ConflictSignals) > 0,
+		ConflictSignals: append([]string(nil), st.profile.ConflictSignals...),
+		DeviceIDHash:    st.signals.DeviceIDHash,
+		SessionID:       st.signals.SessionID,
+		MessageCount:    st.signals.MessageCount,
+		SingleTurn:      st.signals.SingleTurn,
+		HasTools:        st.signals.HasTools,
+		HasToolResult:   st.signals.HasToolResult,
+		UAVariant:       st.signals.UAVariant,
+		ProxyHeaders:    append([]string(nil), st.signals.ProxyHeaders...),
+		TargetProvider:  st.targetProvider,
+		TargetAuthID:    st.targetAuthID,
+		TargetAuthType:  st.targetAuthType,
+		UpstreamModel:   st.upstreamModel,
+		EffectiveAction: effAction,
+		Reason:          reason,
+		LocalRejected:   localRej,
+	}
+}
+
+func (e *Engine) resolveTargetAuth(req InterceptRequest) (provider, authID, authType string) {
+	authID = strings.TrimSpace(metadataString(req.Metadata, "selected_auth_id"))
+	authIdx := strings.TrimSpace(metadataString(req.Metadata, "selected_auth_index"))
+	provider = config.CanonicalProviderKey(req.ToFormat)
+	if simProvider := strings.TrimSpace(metadataString(req.Metadata, "sim_provider")); simProvider != "" {
+		provider = config.CanonicalProviderKey(simProvider)
+	}
+	authType = strings.ToLower(strings.TrimSpace(metadataString(req.Metadata, "auth_type")))
+
+	if authIdx != "" && e.host != nil {
+		now := e.nowFunc()
+		e.authMu.RLock()
+		cached, ok := e.authCache[authIdx]
+		e.authMu.RUnlock()
+		if ok && cached.expiresAt.After(now) {
+			if cached.provider != "" {
+				provider = config.CanonicalProviderKey(cached.provider)
+			}
+			if authID == "" && cached.authID != "" {
+				authID = cached.authID
+			}
+			if authType == "" && cached.accountType != "" {
+				authType = cached.accountType
+			}
+		} else if meta, errHost := e.host.GetAuthRuntime(authIdx); errHost == nil && meta != nil {
+			p := config.CanonicalProviderKey(meta.Provider)
+			aid := strings.TrimSpace(meta.ID)
+			at := normalizeAuthType(meta.AccountType, meta.Type)
+			e.authMu.Lock()
+			if len(e.authCache) >= maxAuthMetaCache {
+				e.authCache = make(map[string]cachedAuthMeta, 256)
+			}
+			e.authCache[authIdx] = cachedAuthMeta{
+				expiresAt:   now.Add(authMetaCacheTTL),
+				provider:    p,
+				accountType: at,
+				authID:      aid,
+			}
+			e.authMu.Unlock()
+			if p != "" {
+				provider = p
+			}
+			if authID == "" {
+				authID = aid
+			}
+			if authType == "" {
+				authType = at
+			}
+		}
+	}
+	if authType == "" {
+		inferredProvider, inferredType := identity.InferAuthFromID(authID)
+		if provider == "" && inferredProvider != "" {
+			provider = config.CanonicalProviderKey(inferredProvider)
+		}
+		authType = inferredType
+	}
+	if authType == "" {
+		authType = "oauth"
+	}
+	return provider, authID, authType
+}
+
+func normalizeAuthType(accountType, typ string) string {
+	for _, raw := range []string{accountType, typ} {
+		s := strings.ToLower(strings.TrimSpace(raw))
+		if s == "" {
+			continue
+		}
+		if strings.Contains(s, "api") || strings.Contains(s, "key") {
+			return "api_key"
+		}
+		if strings.Contains(s, "oauth") || strings.Contains(s, "cookie") || strings.Contains(s, "sub") {
+			return "oauth"
+		}
+	}
+	return "oauth"
+}
+
+func (e *Engine) storePending(reqID string, st *pendingReq) {
+	if reqID == "" || st == nil {
+		return
+	}
+	e.reqMu.Lock()
+	if len(e.reqCache) >= maxRequestCacheItems {
+		cutoff := e.nowFunc().Add(-requestCacheTTL)
+		for k, v := range e.reqCache {
+			if v.createdAt.Before(cutoff) {
+				delete(e.reqCache, k)
+			}
+		}
+		if len(e.reqCache) >= maxRequestCacheItems {
+			e.reqCache = make(map[string]*pendingReq, 1024)
+		}
+	}
+	e.reqCache[reqID] = st
+	e.reqMu.Unlock()
+}
+
+func (e *Engine) getPending(reqID string) *pendingReq {
+	if reqID == "" {
+		return nil
+	}
+	e.reqMu.Lock()
+	defer e.reqMu.Unlock()
+	return e.reqCache[reqID]
+}
+
+func (e *Engine) popPending(reqID string) *pendingReq {
+	if reqID == "" {
+		return nil
+	}
+	e.reqMu.Lock()
+	st := e.reqCache[reqID]
+	delete(e.reqCache, reqID)
+	e.reqMu.Unlock()
+	return st
+}
+
+func (e *Engine) emitHostLog(callbackID, level, msg string, fields map[string]any) {
+	if e.host != nil {
+		e.host.Log(callbackID, level, msg, fields)
+	}
+}
+
+func resolveCallerID(headers http.Header, apiKey, callerScope string, callerHeaders []string) (callerID, display string) {
+	for _, hdr := range callerHeaders {
+		if val := strings.TrimSpace(identity.HeaderGetCI(headers, hdr)); val != "" {
+			id := "hdr:" + val
+			if len(val) > 48 {
+				sum := sha256.Sum256([]byte(val))
+				id = "hdr:" + hex.EncodeToString(sum[:8])
+			}
+			disp := val
+			if len(disp) > 24 {
+				disp = disp[:12] + "..." + disp[len(disp)-6:]
+			}
+			return id, disp
+		}
+	}
+	if strings.TrimSpace(apiKey) != "" {
+		fp := config.KeyFingerprint(apiKey, callerScope)
+		return "key:" + fp, config.MaskAPIKey(apiKey)
+	}
+	if strings.TrimSpace(callerScope) != "" {
+		fp := config.KeyFingerprint("", callerScope)
+		return "scope:" + fp, "scope:" + fp
+	}
+	return "anonymous", "(anonymous)"
+}
+
+func metadataString(m map[string]any, key string) string {
+	if m == nil {
+		return ""
+	}
+	if v, ok := m[key]; ok {
+		if s, okStr := v.(string); okStr {
+			return s
+		}
+	}
+	return ""
+}
+
+func jsonHeaders() http.Header {
+	h := make(http.Header, 1)
+	h.Set("Content-Type", "application/json; charset=utf-8")
+	return h
+}
+
+func rateLimitHeaders() http.Header {
+	h := make(http.Header, 2)
+	h.Set("Content-Type", "application/json; charset=utf-8")
+	h.Set("Retry-After", "3")
+	return h
+}

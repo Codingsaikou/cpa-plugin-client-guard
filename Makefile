@@ -1,4 +1,5 @@
-PLUGIN_NAME := client-guard
+AGENT_NAME := client-guard-agent
+CP_NAME := guard-control-plane
 OUT_DIR := ./dist
 CPA_PLUGINS_DIR ?= ../CLIProxyAPI/plugins
 
@@ -21,9 +22,10 @@ else
 PLUGIN_EXT := so
 endif
 
-OUT_BIN := $(OUT_DIR)/$(PLUGIN_NAME).$(PLUGIN_EXT)
+AGENT_BIN := $(OUT_DIR)/$(AGENT_NAME).$(PLUGIN_EXT)
+CP_BIN := $(OUT_DIR)/$(CP_NAME)
 
-.PHONY: ui-install ui build all install test fmt clean
+.PHONY: ui-install ui build-agent build-control-plane build all install test fmt clean
 
 ui-install:
 	cd web && npm ci
@@ -31,16 +33,22 @@ ui-install:
 ui:
 	cd web && npm run typecheck && npm run build
 
-build:
+build-agent:
 	mkdir -p $(OUT_DIR)
-	CGO_ENABLED=1 GOARCH=$(GOARCH) GOAMD64=$(GOAMD64) GOARM64=$(GOARM64) CGO_CFLAGS="$(strip $(GO_PLUGIN_CGO_CFLAGS) $(CGO_CFLAGS))" go build -buildmode=c-shared -o $(OUT_BIN) ./cmd/plugin
-	rm -f $(OUT_DIR)/$(PLUGIN_NAME).h
+	CGO_ENABLED=1 GOARCH=$(GOARCH) GOAMD64=$(GOAMD64) GOARM64=$(GOARM64) CGO_CFLAGS="$(strip $(GO_PLUGIN_CGO_CFLAGS) $(CGO_CFLAGS))" go build -buildmode=c-shared -trimpath -ldflags="-s -w" -o $(AGENT_BIN) ./cmd/agent
+	rm -f $(OUT_DIR)/$(AGENT_NAME).h
+
+build-control-plane:
+	mkdir -p $(OUT_DIR)
+	CGO_ENABLED=0 GOARCH=$(GOARCH) go build -trimpath -ldflags="-s -w" -o $(CP_BIN) ./cmd/control-plane
+
+build: build-agent build-control-plane
 
 all: ui build
 
-install: build
+install: build-agent
 	mkdir -p $(CPA_PLUGINS_DIR)
-	cp $(OUT_BIN) $(CPA_PLUGINS_DIR)/$(PLUGIN_NAME).$(PLUGIN_EXT)
+	cp $(AGENT_BIN) $(CPA_PLUGINS_DIR)/$(AGENT_NAME).$(PLUGIN_EXT)
 
 test:
 	go vet ./...

@@ -1,81 +1,90 @@
-export const STORAGE_KEY = 'cg_mgmt_key';
+const TOKEN_STORAGE_KEY = 'cg_v3_admin_token';
 
-const pathMatch = window.location.pathname.match(/\/v0\/resource\/plugins\/([^/]+)\//);
-export const pluginID = pathMatch ? decodeURIComponent(pathMatch[1]) : 'client-guard';
-export const mgmtBase = '/v0/management/plugins/' + encodeURIComponent(pluginID);
-export const v8PluginConfigURL = '/v8/management/config/plugins/configs/' + encodeURIComponent(pluginID);
-export const v8AccessKeysURL = '/v8/management/config/access/api-keys';
-export const v8ProviderAPIKeysURL = '/v8/management/config/api-keys';
-
-let mgmtKey = sessionStorage.getItem(STORAGE_KEY) || '';
-
-export function getMgmtKey(): string {
-  return mgmtKey;
-}
-
-export function setMgmtKey(key: string, persist = false): void {
-  mgmtKey = key;
-  if (persist) {
-    if (key) sessionStorage.setItem(STORAGE_KEY, key);
-    else sessionStorage.removeItem(STORAGE_KEY);
+/**
+ * Resolves the relative base path so API requests work seamlessly whether the console is served
+ * directly at http://127.0.0.1:9180/ or behind Nginx at https://admin-api.alden007.com:8443/guard/.
+ */
+export function resolveBasePrefix(): string {
+  const path = window.location.pathname || '/';
+  if (path.endsWith('/')) {
+    return path.slice(0, -1);
   }
+  const idx = path.lastIndexOf('/');
+  return idx > 0 ? path.slice(0, idx) : '';
 }
 
-export function clearMgmtKey(): void {
-  mgmtKey = '';
-  sessionStorage.removeItem(STORAGE_KEY);
-}
-
-export interface APIError extends Error {
-  status?: number;
-}
-
-export function authHeaders(extra?: Record<string, string>): Record<string, string> {
-  return Object.assign(
-    {
-      Authorization: 'Bearer ' + mgmtKey,
-      'X-Management-Key': mgmtKey,
-    },
-    extra || {},
-  );
-}
-
-export async function apiFetch<T = unknown>(url: string, options?: RequestInit): Promise<T> {
-  const opts: RequestInit = Object.assign({ method: 'GET' }, options || {});
-  const extraHeaders = (opts.headers as Record<string, string> | undefined) || {};
-  opts.headers = authHeaders(extraHeaders);
-
-  const res = await fetch(url, opts);
-  const text = await res.text();
-  let data: unknown = null;
+export function getSavedToken(): string {
   try {
-    data = text ? JSON.parse(text) : null;
+    return sessionStorage.getItem(TOKEN_STORAGE_KEY) || '';
   } catch {
-    data = text;
+    return '';
   }
-  if (!res.ok) {
-    const errObj = data && typeof data === 'object' ? (data as { error?: unknown }) : null;
-    const msg = errObj && errObj.error
-      ? typeof errObj.error === 'string'
-        ? errObj.error
-        : JSON.stringify(errObj.error)
-      : 'HTTP ' + res.status;
-    const err: APIError = new Error(msg);
-    err.status = res.status;
-    throw err;
-  }
-  return data as T;
 }
 
-export async function apiFetchText(url: string): Promise<string> {
-  const res = await fetch(url, { headers: authHeaders() });
-  const text = await res.text();
-  if (!res.ok) throw new Error('HTTP ' + res.status);
-  return text;
+export function saveToken(token: string): void {
+  try {
+    const clean = token.trim();
+    if (clean) {
+      sessionStorage.setItem(TOKEN_STORAGE_KEY, clean);
+    } else {
+      sessionStorage.removeItem(TOKEN_STORAGE_KEY);
+    }
+  } catch {
+    // ignore storage restriction in embedded iframes
+  }
 }
 
-export async function apiFetchBlob(url: string): Promise<Blob> {
-  const res = await fetch(url, { headers: authHeaders() });
-  if (!res.ok) throw new Error('HTTP ' + res.status);
-  return res.blob();
+export class UnauthorizedError extends Error {
+  constructor(message = '需要管理员鉴权') {
+    super(message);
+    this.name = 'UnauthorizedError';
+  }
+}
+
+export async function apiRequest<T = unknown>(
+  relPath: string,
+  opts: { method?: string; body?: unknown; tokenOverride?: string } = {},
+): Promise<T> {
+  const base = resolveBasePrefix();
+  const url = base + (relPath.startsWith('/') ? relPath : '/' + relPath);
+  const headers: Record<string, string> = {};
+  const tok = opts.tokenOverride !== undefined ? opts.tokenOverride : getSavedToken();
+  if (tok) {
+    headers['Authorization'] = 'Bearer ' + tok;
+  }
+  if (opts.body !== undefined) {
+    headers['Content-Type'] = 'application/json';
+  }
+
+  const resp = await fetch(url, {
+    method: opts.method || 'GET',
+    headers,
+    credentials: 'same-origin',
+    body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
+  });
+
+  if (resp.status === 401) {
+    throw new UnauthorizedError('管理员鉴权未通过，请先登录或输入管理令牌');
+  }
+
+  const text = await resp.text();
+  let parsed: Record<string, unknown> = {};
+  if (text) {
+    try {
+      parsed = JSON.parse(text) as Record<string, unknown>;
+    } catch {
+      if (!resp.ok) throw new Error(text.slice(0, 200));
+    }
+  }
+  if (!resp.ok) {
+    const msg = typeof parsed.error === 'string' ? parsed.error : `请求失败 (HTTP ${resp.status})`;
+    throw new Error(msg);
+  }
+  return parsed as T;
+}
+
+export function buildExportURL(params: Record<string, string>): string {
+  const base = resolveBasePrefix();
+  const q = new URLSearchParams(params);
+  return `${base}/api/v1/admin/events/export?${q.toString()}`;
 }

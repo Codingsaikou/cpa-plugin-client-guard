@@ -1,0 +1,460 @@
+package controlplane
+
+import (
+	"bufio"
+	"compress/gzip"
+	"crypto/subtle"
+	"fmt"
+	"io"
+	"net/http"
+	"strconv"
+	"strings"
+
+	"github.com/Codingsaikou/cpa-plugin-client-guard/internal/protocol"
+	"github.com/MoeForge/moego/json"
+)
+
+// Server exposes the HTTP endpoints for thin CPA agents, Prometheus metrics, and the 5-page console.
+type Server struct {
+	svc         *Service
+	consoleHTML []byte
+	mux         *http.ServeMux
+}
+
+func NewServer(svc *Service, consoleHTML []byte) *Server {
+	s := &Server{
+		svc:         svc,
+		consoleHTML: consoleHTML,
+		mux:         http.NewServeMux(),
+	}
+	s.registerRoutes()
+	return s
+}
+
+func (s *Server) Handler() http.Handler {
+	return s.mux
+}
+
+func (s *Server) registerRoutes() {
+	// Health & Prometheus metrics
+	s.mux.HandleFunc("/healthz", s.handleHealth)
+	s.mux.HandleFunc("/metrics", s.handleMetrics)
+
+	// Agent internal APIs (authenticated by X-Guard-Agent-Token)
+	s.mux.HandleFunc("/api/v1/ingest/events", s.withAgentAuth(s.handleIngestEvents))
+	s.mux.HandleFunc("/api/v1/runtime/snapshot", s.withAgentAuth(s.handleRuntimeSnapshot))
+	s.mux.HandleFunc("/api/v1/nodes/heartbeat", s.withAgentAuth(s.handleHeartbeat))
+
+	// Admin Console APIs (authenticated by Nginx auth_request /_ops_cpa/auth OR Bearer AdminToken)
+	s.mux.HandleFunc("/api/v1/admin/overview", s.withAdminAuth(s.handleOverview))
+	s.mux.HandleFunc("/api/v1/admin/nodes", s.withAdminAuth(s.handleNodes))
+	s.mux.HandleFunc("/api/v1/admin/callers", s.withAdminAuth(s.handleCallers))
+	s.mux.HandleFunc("/api/v1/admin/decisions", s.withAdminAuth(s.handleDecisions))
+	s.mux.HandleFunc("/api/v1/admin/decisions/action", s.withAdminAuth(s.handleDecisionAction))
+	s.mux.HandleFunc("/api/v1/admin/newapi/user-action", s.withAdminAuth(s.handleNewAPIUserAction))
+	s.mux.HandleFunc("/api/v1/admin/incidents", s.withAdminAuth(s.handleIncidents))
+	s.mux.HandleFunc("/api/v1/admin/policy", s.withAdminAuth(s.handlePolicy))
+	s.mux.HandleFunc("/api/v1/admin/events", s.withAdminAuth(s.handleEvents))
+	s.mux.HandleFunc("/api/v1/admin/events/export", s.withAdminAuth(s.handleEventsExport))
+	s.mux.HandleFunc("/api/v1/admin/alert/test", s.withAdminAuth(s.handleAlertTest))
+
+	// Embedded 5-page Web Console SPA (served at "/" or under "/guard/" when proxied by Nginx)
+	s.mux.HandleFunc("/", s.handleConsole)
+}
+
+func (s *Server) withAgentAuth(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		expected := s.svc.cfg.AgentToken
+		if expected != "" {
+			got := strings.TrimSpace(r.Header.Get("X-Guard-Agent-Token"))
+			if got == "" {
+				got = extractBearer(r.Header.Get("Authorization"))
+			}
+			if subtle.ConstantTimeCompare([]byte(got), []byte(expected)) != 1 {
+				writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid agent token"})
+				return
+			}
+		}
+		next(w, r)
+	}
+}
+
+func (s *Server) withAdminAuth(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		// 1. Trusted Nginx auth_request /_ops_cpa/auth (reuses NewAPI unified admin password).
+		if s.svc.cfg.TrustProxyAuth && strings.TrimSpace(r.Header.Get("X-Guard-Admin-Verified")) == "1" {
+			next(w, r)
+			return
+		}
+		// 2. Direct admin bearer token (or open if neither proxy auth nor token is configured in dev).
+		expected := s.svc.cfg.AdminToken
+		if expected == "" && !s.svc.cfg.TrustProxyAuth {
+			next(w, r)
+			return
+		}
+		if expected != "" {
+			got := extractBearer(r.Header.Get("Authorization"))
+			if got == "" {
+				got = strings.TrimSpace(r.Header.Get("X-Guard-Admin-Token"))
+			}
+			if subtle.ConstantTimeCompare([]byte(got), []byte(expected)) == 1 {
+				next(w, r)
+				return
+			}
+		}
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "admin authentication required"})
+	}
+}
+
+func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "version": s.svc.Overview().Version})
+}
+
+func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
+	if tok := s.svc.cfg.MetricsToken; tok != "" {
+		got := extractBearer(r.Header.Get("Authorization"))
+		if subtle.ConstantTimeCompare([]byte(got), []byte(tok)) != 1 {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+	}
+	w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+	w.WriteHeader(http.StatusOK)
+	_, _ = io.WriteString(w, s.svc.RenderPrometheusMetrics())
+}
+
+func (s *Server) handleConsole(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusOK)
+	if r.Method == http.MethodGet {
+		_, _ = w.Write(s.consoleHTML)
+	}
+}
+
+func (s *Server) handleIngestEvents(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		return
+	}
+	var reader io.Reader = io.LimitReader(r.Body, 4<<20) // 4MB cap per batch
+	if strings.EqualFold(strings.TrimSpace(r.Header.Get("Content-Encoding")), "gzip") {
+		gz, errGZ := gzip.NewReader(reader)
+		if errGZ != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid gzip body"})
+			return
+		}
+		defer func() { _ = gz.Close() }()
+		reader = io.LimitReader(gz, 16<<20)
+	}
+
+	raw, errRead := io.ReadAll(reader)
+	if errRead != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "failed to read body"})
+		return
+	}
+
+	trimmed := strings.TrimSpace(string(raw))
+	var events []protocol.TelemetryEvent
+	if strings.HasPrefix(trimmed, "[") {
+		if errDec := json.Unmarshal([]byte(trimmed), &events); errDec != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json array"})
+			return
+		}
+	} else {
+		sc := bufio.NewScanner(strings.NewReader(trimmed))
+		sc.Buffer(make([]byte, 0, 64*1024), 2*1024*1024)
+		for sc.Scan() {
+			line := strings.TrimSpace(sc.Text())
+			if line == "" {
+				continue
+			}
+			var ev protocol.TelemetryEvent
+			if json.Unmarshal([]byte(line), &ev) == nil {
+				events = append(events, ev)
+			}
+		}
+	}
+
+	res := s.svc.IngestEvents(r.Context(), events)
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleRuntimeSnapshot(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		return
+	}
+	snap := s.svc.RuntimeSnapshot()
+	etag := fmt.Sprintf(`"rev-%d"`, snap.Revision)
+	w.Header().Set("ETag", etag)
+	if inm := strings.TrimSpace(r.Header.Get("If-None-Match")); inm == etag {
+		w.WriteHeader(http.StatusNotModified)
+		return
+	}
+	if revParam := strings.TrimSpace(r.URL.Query().Get("revision")); revParam != "" {
+		if wantRev, err := strconv.ParseInt(revParam, 10, 64); err == nil && wantRev == snap.Revision {
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
+	}
+	writeJSON(w, http.StatusOK, snap)
+}
+
+func (s *Server) handleHeartbeat(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		return
+	}
+	var hb protocol.NodeHeartbeat
+	if errDec := decodeJSONBody(r, &hb); errDec != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid heartbeat body"})
+		return
+	}
+	s.svc.RecordHeartbeat(hb)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "revision": s.svc.RuntimeSnapshot().Revision})
+}
+
+func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		return
+	}
+	writeJSON(w, http.StatusOK, s.svc.Overview())
+}
+
+func (s *Server) handleNodes(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"nodes": s.svc.ListNodes()})
+}
+
+func (s *Server) handleCallers(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		return
+	}
+	q := r.URL.Query()
+	limit, _ := strconv.Atoi(q.Get("limit"))
+	callers := s.svc.ListCallers(q.Get("level"), q.Get("search"), limit)
+	writeJSON(w, http.StatusOK, map[string]any{"callers": callers})
+}
+
+func (s *Server) handleDecisions(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		return
+	}
+	incAll := r.URL.Query().Get("all") == "1" || r.URL.Query().Get("all") == "true"
+	list, err := s.svc.ListDecisions(r.Context(), incAll)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"decisions": list})
+}
+
+func (s *Server) handleDecisionAction(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		return
+	}
+	var req struct {
+		CallerID        string `json:"caller_id"`
+		Action          string `json:"action"`
+		Reason          string `json:"reason"`
+		DurationMinutes int    `json:"duration_minutes"`
+	}
+	if err := decodeJSONBody(r, &req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid body"})
+		return
+	}
+	actor := nonEmpty(r.Header.Get("X-Ops-Admin-User"), "admin")
+	if err := s.svc.ApplyDecisionAction(r.Context(), req.CallerID, req.Action, req.Reason, actor, req.DurationMinutes); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "snapshot_revision": s.svc.RuntimeSnapshot().Revision})
+}
+
+func (s *Server) handleNewAPIUserAction(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		return
+	}
+	var req struct {
+		UserID  int64  `json:"user_id"`
+		Action  string `json:"action"` // disable | enable
+		Reason  string `json:"reason"`
+		Confirm bool   `json:"confirm"`
+	}
+	if err := decodeJSONBody(r, &req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid body"})
+		return
+	}
+	if !req.Confirm {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "explicit admin confirmation (confirm=true) is required for NewAPI user status changes"})
+		return
+	}
+	actor := nonEmpty(r.Header.Get("X-Ops-Admin-User"), "admin")
+	if err := s.svc.ExecuteNewAPIUserAction(r.Context(), req.UserID, req.Action, req.Reason, actor); err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handleIncidents(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		return
+	}
+	q := r.URL.Query()
+	limit, _ := strconv.Atoi(q.Get("limit"))
+	list, err := s.svc.ListIncidents(r.Context(), q.Get("category"), limit)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	stats := s.svc.analyzer.Stats()
+	writeJSON(w, http.StatusOK, map[string]any{
+		"incidents":     list,
+		"total_errors":  stats.UpstreamMetrics.TotalErrors,
+		"total_poisons": stats.UpstreamMetrics.TotalPoisons,
+	})
+}
+
+func (s *Server) handlePolicy(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodGet:
+		pol, rev, upBy, upAt := s.svc.GetPolicy()
+		writeJSON(w, http.StatusOK, map[string]any{
+			"policy":     pol,
+			"revision":   rev,
+			"updated_by": upBy,
+			"updated_at": upAt,
+		})
+	case http.MethodPut:
+		var next protocol.PolicyConfig
+		if err := decodeJSONBody(r, &next); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid policy json"})
+			return
+		}
+		actor := nonEmpty(r.Header.Get("X-Ops-Admin-User"), "admin")
+		rev, err := s.svc.UpdatePolicy(r.Context(), next, actor)
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "revision": rev, "snapshot_revision": s.svc.RuntimeSnapshot().Revision})
+	default:
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+	}
+}
+
+func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		return
+	}
+	page, err := s.svc.QueryEvents(r.Context(), parseEventFilter(r))
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, page)
+}
+
+func (s *Server) handleEventsExport(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		return
+	}
+	f := parseEventFilter(r)
+	f.Limit = 5000
+	f.Offset = 0
+	page, err := s.svc.QueryEvents(r.Context(), f)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	format := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("format")))
+	if format != "jsonl" {
+		format = "csv"
+	}
+	data, contentType := ExportAuditEvents(page.Events, format)
+	w.Header().Set("Content-Type", contentType)
+	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="client-guard-v3-audit.%s"`, format))
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(data)
+}
+
+func (s *Server) handleAlertTest(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		return
+	}
+	var req struct {
+		WebhookURL string `json:"webhook_url"`
+	}
+	if err := decodeJSONBody(r, &req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid body"})
+		return
+	}
+	if err := s.svc.TestAlert(req.WebhookURL); err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func parseEventFilter(r *http.Request) AuditEventFilter {
+	q := r.URL.Query()
+	limit, _ := strconv.Atoi(q.Get("limit"))
+	offset, _ := strconv.Atoi(q.Get("offset"))
+	sinceMs, _ := strconv.ParseInt(q.Get("since"), 10, 64)
+	return AuditEventFilter{
+		NodeID:   strings.TrimSpace(q.Get("node_id")),
+		Action:   strings.TrimSpace(q.Get("action")),
+		Client:   strings.TrimSpace(q.Get("client")),
+		Provider: strings.TrimSpace(q.Get("provider")),
+		Query:    strings.TrimSpace(q.Get("q")),
+		SinceMs:  sinceMs,
+		Limit:    limit,
+		Offset:   offset,
+	}
+}
+
+func decodeJSONBody(r *http.Request, dst any) error {
+	raw, err := io.ReadAll(io.LimitReader(r.Body, 2<<20))
+	if err != nil {
+		return err
+	}
+	return json.Unmarshal(raw, dst)
+}
+
+func writeJSON(w http.ResponseWriter, code int, v any) {
+	raw, err := json.Marshal(v)
+	if err != nil {
+		http.Error(w, `{"error":"marshal_failed"}`, http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(code)
+	_, _ = w.Write(raw)
+}
+
+func extractBearer(authHeader string) string {
+	s := strings.TrimSpace(authHeader)
+	if len(s) >= 7 && strings.EqualFold(s[:7], "bearer ") {
+		return strings.TrimSpace(s[7:])
+	}
+	return s
+}

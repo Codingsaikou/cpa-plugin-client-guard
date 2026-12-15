@@ -15,8 +15,18 @@ var (
 	claudeUAPrefixRegex     = regexp.MustCompile(`(?i)^claude-cli/(\d+\.\d+\.\d+)`)
 	claudeDeviceIDRegex     = regexp.MustCompile(`^[0-9a-fA-F]{64}$`)
 	claudeLegacyUserIDRegex = regexp.MustCompile(`^user_[0-9a-fA-F]{64}_account_[0-9a-fA-F-]*_session_[0-9a-fA-F-]{36}$`)
-	claudeNativeEntrypoints = map[string]bool{"cli": true, "sdk-cli": true, "sdk-ts": true, "claude-vscode": true}
-	claudeKnownEntrypoints  = map[string]string{
+	claudeNativeEntrypoints = map[string]bool{
+		"cli":               true,
+		"sdk-cli":           true,
+		"sdk-ts":            true,
+		"sdk-py":            true,
+		"claude-vscode":     true,
+		"claude-desktop-3p": true,
+		"local-agent":       true,
+		"local_agent":       true,
+		"t3-code":           true,
+	}
+	claudeKnownEntrypoints = map[string]string{
 		"cli":                       "claude-code-cli",
 		"mcp":                       "claude-code-mcp",
 		"bench":                     "claude-code-bench",
@@ -26,8 +36,10 @@ var (
 		"claude-vscode":             "claude-code-vscode",
 		"claude-code-github-action": "claude-code-gh-action",
 		"claude-desktop":            "claude-desktop",
+		"claude-desktop-3p":         "claude-desktop-3p",
 		"local-agent":               "claude-local-agent",
 		"local_agent":               "claude-local-agent",
+		"t3-code":                   "t3-code",
 	}
 )
 
