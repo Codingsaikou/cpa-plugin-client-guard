@@ -3,7 +3,7 @@ import './styles/layout.css';
 import './styles/components.css';
 import './styles/overlays.css';
 
-import { apiRequest, saveToken, UnauthorizedError } from './api/client';
+import { apiRequest, refreshNewAPIAdminSession, saveToken, UnauthorizedError } from './api/client';
 import { initDrawerBindings } from './components/drawer';
 import { initModalBindings } from './components/modal';
 import { toast } from './components/toast';
@@ -197,6 +197,21 @@ async function boot(): Promise<void> {
   };
   $button('saveBtn').onclick = () => void savePolicy();
 
+  $button('retrySsoBtn').onclick = async () => {
+    const errBox = $el('authErr');
+    errBox.classList.add('hidden');
+    saveToken('');
+    await refreshNewAPIAdminSession(true);
+    try {
+      await refreshAll();
+      $el('authGate').classList.add('hidden');
+      $el('app').classList.remove('hidden');
+    } catch (err) {
+      errBox.textContent = err instanceof Error ? err.message : '尚未检测到有效管理员登录态，请先点击上方按钮登录 NewAPI 管理后台';
+      errBox.classList.remove('hidden');
+    }
+  };
+
   $button('loginBtn').onclick = async () => {
     const tok = $input('adminTokenInput').value.trim();
     const errBox = $el('authErr');
@@ -216,7 +231,8 @@ async function boot(): Promise<void> {
     if (e.key === 'Enter') $button('loginBtn').click();
   };
 
-  // Attempt seamless auto-login (Nginx auth_request /_ops_cpa/auth OR open dev mode).
+  // Attempt seamless auto-login via same-origin NewAPI admin refresh cookie (/api/user/auth/refresh) or open dev mode.
+  await refreshNewAPIAdminSession(false);
   try {
     await refreshAll();
     $el('authGate').classList.add('hidden');

@@ -1,4 +1,4 @@
-import { buildExportURL } from '../api/client';
+import { downloadExport } from '../api/client';
 import { closeDrawer, openDrawer } from '../components/drawer';
 import { toast } from '../components/toast';
 import { markDirty, state } from '../store/state';
@@ -288,8 +288,8 @@ function renderLogsView(container: HTMLElement, onQueryEvents: () => Promise<voi
           </select>
           <input id="logQueryInp" type="text" placeholder="搜索用户 / IP / 原因..." value="${esc(state.logFilterQuery)}" style="width:190px;" />
           <button type="button" class="btn btn-sm btn-primary" id="logSearchBtn">查询</button>
-          <a class="btn btn-sm" id="logExportCsv" target="_blank">导出 CSV</a>
-          <a class="btn btn-sm" id="logExportJsonl" target="_blank">导出 JSONL</a>
+          <button type="button" class="btn btn-sm" id="logExportCsv">导出 CSV</button>
+          <button type="button" class="btn btn-sm" id="logExportJsonl">导出 JSONL</button>
         </div>
       </div>
 
@@ -332,8 +332,16 @@ function renderLogsView(container: HTMLElement, onQueryEvents: () => Promise<voi
   if (state.logFilterNode) exportParams.node_id = state.logFilterNode;
   if (state.logFilterAction) exportParams.action = state.logFilterAction;
   if (state.logFilterQuery) exportParams.q = state.logFilterQuery;
-  (container.querySelector('#logExportCsv') as HTMLAnchorElement).href = buildExportURL({ ...exportParams, format: 'csv' });
-  (container.querySelector('#logExportJsonl') as HTMLAnchorElement).href = buildExportURL({ ...exportParams, format: 'jsonl' });
+  (container.querySelector('#logExportCsv') as HTMLButtonElement).onclick = () => {
+    void downloadExport({ ...exportParams, format: 'csv' }, 'client-guard-v3-audit.csv').catch((err) =>
+      toast(err instanceof Error ? err.message : '导出失败', 'err'),
+    );
+  };
+  (container.querySelector('#logExportJsonl') as HTMLButtonElement).onclick = () => {
+    void downloadExport({ ...exportParams, format: 'jsonl' }, 'client-guard-v3-audit.jsonl').catch((err) =>
+      toast(err instanceof Error ? err.message : '导出失败', 'err'),
+    );
+  };
 
   const doSearch = async (): Promise<void> => {
     state.logFilterNode = (container.querySelector('#logNodeSel') as HTMLSelectElement).value;
