@@ -12,10 +12,11 @@ import (
 )
 
 var (
-	claudeUAPrefixRegex     = regexp.MustCompile(`(?i)^claude-cli/(\d+\.\d+\.\d+)`)
-	claudeDeviceIDRegex     = regexp.MustCompile(`^[0-9a-fA-F]{64}$`)
-	claudeLegacyUserIDRegex = regexp.MustCompile(`^user_[0-9a-fA-F]{64}_account_[0-9a-fA-F-]*_session_[0-9a-fA-F-]{36}$`)
-	claudeNativeEntrypoints = map[string]bool{
+	claudeUAPrefixRegex        = regexp.MustCompile(`(?i)^claude-cli/(\d+\.\d+\.\d+)`)
+	claudeDesktopElectronRegex = regexp.MustCompile(`^Mozilla/5\.0 \([^)]+\) AppleWebKit/\S+ \(KHTML, like Gecko\) Claude/\d+(?:\.\d+)+(?:-[0-9A-Za-z.]+)? Chrome/\S+ Electron/\d+(?:\.\d+)+ Safari/\S+$`)
+	claudeDeviceIDRegex        = regexp.MustCompile(`^[0-9a-fA-F]{64}$`)
+	claudeLegacyUserIDRegex    = regexp.MustCompile(`^user_[0-9a-fA-F]{64}_account_[0-9a-fA-F-]*_session_[0-9a-fA-F-]{36}$`)
+	claudeNativeEntrypoints    = map[string]bool{
 		"cli":               true,
 		"sdk-cli":           true,
 		"sdk-ts":            true,
@@ -59,6 +60,31 @@ func detectClaudeCode(proto, pathLower string, headers http.Header, body []byte,
 	ua := HeaderWithFallbackCI(headers, "X-Guard-Client-UA", "User-Agent")
 	xApp := HeaderWithFallbackCI(headers, "X-Guard-Client-App", "X-App")
 	betaHeader := JoinedHeaderWithFallbackCI(headers, "X-Guard-Client-Beta", "Anthropic-Beta")
+
+	// Official Claude Desktop Electron wrapper (matches Nginx 01-ua-whitelist.conf).
+	if claudeDesktopElectronRegex.MatchString(strings.TrimSpace(ua)) {
+		sigs := []string{"ua:claude-desktop-electron"}
+		if proto == "claude" {
+			sigs = append(sigs, "protocol:claude")
+		}
+		profile := ClientProfile{
+			ClientType:      config.ClientClaudeCode,
+			ClaimedClient:   config.ClientClaudeCode,
+			Subclient:       "claude-desktop-electron",
+			Confidence:      "high",
+			EntryProtocol:   proto,
+			IsHelperRequest: true,
+			MatchedSignals:  sigs,
+		}
+		if level == config.DetectionStrict && len(body) > 0 {
+			if conflicts := scanClaudeBodyConflicts(body, cfg); len(conflicts) > 0 {
+				profile.ClientType = config.ClientGeneric
+				profile.Confidence = "conflict"
+				profile.ConflictSignals = conflicts
+			}
+		}
+		return profile, true
+	}
 
 	parsedUA, validFullUA := parseClaudeUA(ua)
 	hasUAPrefix := claudeUAPrefixRegex.MatchString(strings.TrimSpace(ua))

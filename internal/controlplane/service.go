@@ -177,10 +177,16 @@ func (s *Service) rebuildSnapshotLocked() {
 		}
 	}
 
+	nodeModes := make(map[string]string, len(s.policy.NodeModes))
+	for k, v := range s.policy.NodeModes {
+		nodeModes[k] = v
+	}
+
 	snap := protocol.RuntimeSnapshot{
 		Revision:                 s.snapshotRev,
 		GeneratedAt:              now,
 		GlobalMode:               s.policy.GlobalMode,
+		NodeModes:                nodeModes,
 		DetectionLevel:           s.policy.DetectionLevel,
 		ErrorDetailMode:          s.policy.ErrorDetailMode,
 		RejectStatus:             s.policy.RejectStatus,
@@ -294,6 +300,19 @@ func (s *Service) GetPolicy() (protocol.PolicyConfig, int64, string, time.Time) 
 func (s *Service) UpdatePolicy(ctx context.Context, next protocol.PolicyConfig, updatedBy string) (int64, error) {
 	if next.GlobalMode == "" {
 		next.GlobalMode = config.GlobalModeAudit
+	}
+	if len(next.NodeModes) > 0 {
+		cleanModes := make(map[string]string, len(next.NodeModes))
+		for nodeID, m := range next.NodeModes {
+			nid := strings.TrimSpace(nodeID)
+			nm := config.NormalizeEnum(m, "")
+			if nid != "" && (nm == config.GlobalModeAudit || nm == config.GlobalModeEnforce || nm == config.GlobalModeBypass) {
+				cleanModes[nid] = nm
+			}
+		}
+		next.NodeModes = cleanModes
+	} else {
+		next.NodeModes = nil
 	}
 	if next.DetectionLevel == "" {
 		next.DetectionLevel = config.DetectionStrict

@@ -50,12 +50,21 @@ function renderPolicyEditor(container: HTMLElement, onRerender: () => void): voi
     { val: 'bypass', title: '全局紧急旁路', desc: '一键放行全部流量，仅保留心跳状态，用于极端故障演练或排查。' },
   ];
 
+  const knownNodes = Array.from(
+    new Set([
+      ...(state.overview?.nodes || []).map((n) => n.node_id),
+      ...Object.keys(pol.node_modes || {}),
+    ]),
+  ).sort();
+  const nodeModes = pol.node_modes || {};
+  const overrideCount = Object.keys(nodeModes).length;
+
   container.innerHTML = `
     <div class="card">
       <div class="card-head">
         <div>
           <h3 class="card-title">全集群总阀门</h3>
-          <p class="card-desc">唯一总开关，保存后 3 秒内自动推送至全部在线 CPA 节点（当前策略版本 v${state.policyRev}）</p>
+          <p class="card-desc">默认对全部在线 CPA 节点生效；也支持下方按节点/渠道单独覆盖（例如仅对 <code>cpa-i</code> 开启拦截），保存后 3 秒内广播（当前策略版本 v${state.policyRev}）</p>
         </div>
         <button type="button" class="btn btn-sm" id="openWhitelistBtn">白名单与自定义规则 (${(pol.whitelist_callers || []).length})</button>
       </div>
@@ -68,6 +77,43 @@ function renderPolicyEditor(container: HTMLElement, onRerender: () => void): voi
             </button>`,
           )
           .join('')}
+      </div>
+      <div style="margin-top:16px;padding:14px;border-radius:10px;border:1px solid var(--border);background:var(--surface-subtle);">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:10px;flex-wrap:wrap;">
+          <div>
+            <div style="font-size:13px;font-weight:600;color:var(--text);">分节点 / 分渠道独立模式覆盖（灰度拦截）${overrideCount > 0 ? ` <span class="badge badge-info">已覆盖 ${overrideCount} 个节点</span>` : ''}</div>
+            <div style="font-size:12px;color:var(--text-3);margin-top:2px;">未单独设置的节点自动跟随上方全局模式；可先挑单个渠道节点（如 <code>cpa-i</code>）切为「拦截生效」做灰度验证，其他节点不受影响。</div>
+          </div>
+          ${overrideCount > 0 ? '<button type="button" class="btn btn-sm" id="clearNodeModesBtn">全部恢复跟随全局</button>' : ''}
+        </div>
+        ${
+          knownNodes.length === 0
+            ? '<div style="font-size:12px;color:var(--text-3);">暂无在线 CPA 节点</div>'
+            : `<div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(200px,1fr));gap:8px;">
+                ${knownNodes
+                  .map((nid) => {
+                    const ov: string = nodeModes[nid] || '';
+                    const borderStyle =
+                      ov === 'enforce'
+                        ? 'border-color:#fca5a5;background:#fff5f5;'
+                        : ov === 'audit'
+                          ? 'border-color:#93c5fd;background:#eff6ff;'
+                          : ov === 'bypass'
+                            ? 'border-color:#cbd5e1;background:#f8fafc;'
+                            : 'border-color:var(--border);background:#fff;';
+                    return `<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding:7px 10px;border-radius:8px;border:1px solid;${borderStyle}">
+                      <span class="mono" style="font-size:12px;font-weight:600;color:var(--text);">${esc(nid)}</span>
+                      <select data-node-mode="${esc(nid)}" style="width:auto;min-width:102px;height:28px;padding:0 6px;font-size:12px;">
+                        <option value=""${ov === '' ? ' selected' : ''}>跟随全局</option>
+                        <option value="audit"${ov === 'audit' ? ' selected' : ''}>仅观察</option>
+                        <option value="enforce"${ov === 'enforce' ? ' selected' : ''}>拦截生效</option>
+                        <option value="bypass"${ov === 'bypass' ? ' selected' : ''}>全局旁路</option>
+                      </select>
+                    </div>`;
+                  })
+                  .join('')}
+              </div>`
+        }
       </div>
       <div class="form-row-3" style="margin-top:16px;">
         <div class="field">
@@ -169,6 +215,30 @@ function renderPolicyEditor(container: HTMLElement, onRerender: () => void): voi
       onRerender();
     };
   });
+
+  container.querySelectorAll<HTMLSelectElement>('[data-node-mode]').forEach((sel) => {
+    sel.onchange = () => {
+      const nid = sel.dataset.nodeMode || '';
+      if (!nid) return;
+      if (!pol.node_modes) pol.node_modes = {};
+      const val = sel.value as GlobalMode | '';
+      if (!val) {
+        delete pol.node_modes[nid];
+      } else {
+        pol.node_modes[nid] = val;
+      }
+      markDirty();
+      onRerender();
+    };
+  });
+  const clearNmBtn = container.querySelector('#clearNodeModesBtn') as HTMLButtonElement | null;
+  if (clearNmBtn) {
+    clearNmBtn.onclick = () => {
+      pol.node_modes = {};
+      markDirty();
+      onRerender();
+    };
+  }
 
   const bindNum = (id: string, cb: (n: number) => void): void => {
     (container.querySelector('#' + id) as HTMLInputElement).onchange = (e) => {

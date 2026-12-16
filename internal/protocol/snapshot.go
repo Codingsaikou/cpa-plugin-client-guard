@@ -1,6 +1,7 @@
 package protocol
 
 import (
+	"strings"
 	"time"
 
 	"github.com/Codingsaikou/cpa-plugin-client-guard/internal/domain/config"
@@ -26,10 +27,11 @@ type UpstreamGuardRule struct {
 // PolicyConfig is the streamlined v3 control-plane policy model:
 // 1 global master valve + 3 crisp rule sets (upstream guard, behavior analytics, whitelist/custom).
 type PolicyConfig struct {
-	GlobalMode      string `json:"global_mode"`       // audit | enforce | bypass
-	DetectionLevel  string `json:"detection_level"`   // loose | standard | strict
-	ErrorDetailMode string `json:"error_detail_mode"` // detailed | generic
-	RejectStatus    int    `json:"reject_status_code"`
+	GlobalMode      string            `json:"global_mode"`          // audit | enforce | bypass
+	NodeModes       map[string]string `json:"node_modes,omitempty"` // optional per-node mode override: node_id -> audit | enforce | bypass
+	DetectionLevel  string            `json:"detection_level"`      // loose | standard | strict
+	ErrorDetailMode string            `json:"error_detail_mode"`    // detailed | generic
+	RejectStatus    int               `json:"reject_status_code"`
 
 	// 1. Upstream provider OAuth consistency & per-OAuth concurrency guard.
 	UpstreamRules            map[string]UpstreamGuardRule `json:"upstream_rules"`
@@ -77,6 +79,7 @@ type RuntimeSnapshot struct {
 	Revision                 int64                        `json:"revision"`
 	GeneratedAt              time.Time                    `json:"generated_at"`
 	GlobalMode               string                       `json:"global_mode"`
+	NodeModes                map[string]string            `json:"node_modes,omitempty"`
 	DetectionLevel           string                       `json:"detection_level"`
 	ErrorDetailMode          string                       `json:"error_detail_mode"`
 	RejectStatus             int                          `json:"reject_status_code"`
@@ -91,6 +94,34 @@ type RuntimeSnapshot struct {
 	CustomConflicts          []config.CustomConflictRule  `json:"custom_conflicts,omitempty"`
 	BannedCallers            map[string]DecisionEntry     `json:"banned_callers,omitempty"`
 	DegradedCallers          map[string]DecisionEntry     `json:"degraded_callers,omitempty"`
+}
+
+// EffectiveModeForNode resolves the effective enforcement mode for a given CPA node ID,
+// preferring an explicit per-node override in NodeModes over GlobalMode.
+func (p PolicyConfig) EffectiveModeForNode(nodeID string) string {
+	return resolveNodeMode(p.GlobalMode, p.NodeModes, nodeID)
+}
+
+// EffectiveModeForNode resolves the effective enforcement mode for a given CPA node ID.
+func (s RuntimeSnapshot) EffectiveModeForNode(nodeID string) string {
+	return resolveNodeMode(s.GlobalMode, s.NodeModes, nodeID)
+}
+
+func resolveNodeMode(globalMode string, nodeModes map[string]string, nodeID string) string {
+	id := strings.TrimSpace(nodeID)
+	if id != "" && len(nodeModes) > 0 {
+		if m, ok := nodeModes[id]; ok {
+			m = config.NormalizeEnum(m, "")
+			if m == config.GlobalModeAudit || m == config.GlobalModeEnforce || m == config.GlobalModeBypass {
+				return m
+			}
+		}
+	}
+	gm := config.NormalizeEnum(globalMode, config.GlobalModeAudit)
+	if gm != config.GlobalModeAudit && gm != config.GlobalModeEnforce && gm != config.GlobalModeBypass {
+		return config.GlobalModeAudit
+	}
+	return gm
 }
 
 // DefaultPolicyConfig returns safe, production-ready v3 defaults (audit mode first).

@@ -78,7 +78,7 @@ export function renderDashboard(container: HTMLElement, onNavigate: (p: PageId) 
                       <td><strong>${esc(n.node_id)}</strong></td>
                       <td><span class="badge ${n.online ? 'badge-ok' : 'badge-danger'}">${n.online ? '在线' : '离线'}</span></td>
                       <td class="mono">v${esc(n.agent_version)}</td>
-                      <td><span class="badge ${n.global_mode === 'enforce' ? 'badge-danger' : n.global_mode === 'bypass' ? 'badge-neutral' : 'badge-warn'}">${n.global_mode === 'enforce' ? '拦截生效' : n.global_mode === 'bypass' ? '旁路' : '仅观察'}</span></td>
+                      <td><span class="badge ${n.global_mode === 'enforce' ? 'badge-danger' : n.global_mode === 'bypass' ? 'badge-neutral' : 'badge-warn'}">${n.global_mode === 'enforce' ? '拦截生效' : n.global_mode === 'bypass' ? '旁路' : '仅观察'}</span>${state.policy?.node_modes?.[n.node_id] ? ' <span class="badge badge-info" title="该节点启用了独立模式覆盖">独立</span>' : ''}</td>
                       <td class="mono">rev-${n.snapshot_revision}${n.snapshot_revision < ov.snapshot_revision ? ' <span style="color:var(--warn);">(同步中)</span>' : ''}</td>
                       <td class="mono">${n.in_flight_oauth}</td>
                       <td class="mono">${n.total_requests} / ${n.total_blocked}</td>

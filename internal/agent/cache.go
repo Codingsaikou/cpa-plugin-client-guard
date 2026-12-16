@@ -176,6 +176,14 @@ func CompileSnapshot(snap protocol.RuntimeSnapshot, fromCP bool, now time.Time) 
 	}
 }
 
+// EffectiveMode resolves the effective enforcement mode for nodeID (per-node override or global_mode).
+func (s *CompiledSnapshot) EffectiveMode(nodeID string) string {
+	if s == nil {
+		return config.GlobalModeAudit
+	}
+	return s.Raw.EffectiveModeForNode(nodeID)
+}
+
 // IsWhitelisted checks exact, stripped, and hdr:-prefixed caller IDs in O(1).
 func (s *CompiledSnapshot) IsWhitelisted(callerID string) bool {
 	if s == nil || callerID == "" {

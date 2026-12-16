@@ -225,4 +225,23 @@ func TestSideChannelClientHeadersBehindNewAPI(t *testing.T) {
 	if gotNoXApp.ClientType != config.ClientGeneric {
 		t.Fatalf("haiku without X-App should be generic, got %+v", gotNoXApp)
 	}
+
+	// Official Claude Desktop Electron wrapper should classify as claude-code helper.
+	electronHdrs := http.Header{
+		"User-Agent":        []string{"Go-http-client/1.1"},
+		"X-Guard-Client-UA": []string{"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Claude/18.35363.2 Chrome/136.0.7103.49 Electron/36.2.0 Safari/537.36"},
+	}
+	gotElectron := identity.Detect("claude", "/v1/messages", electronHdrs, []byte(`{"model":"claude-haiku-5-5","messages":[{"role":"user","content":"hi"}]}`), config.DetectionStrict, cfg)
+	if gotElectron.ClientType != config.ClientClaudeCode || gotElectron.Subclient != "claude-desktop-electron" {
+		t.Fatalf("claude desktop electron failed: got %+v", gotElectron)
+	}
+
+	// Generic Chrome browser UA (no Claude/ + Electron/) must still be rejected as generic.
+	chromeHdrs := http.Header{
+		"X-Guard-Client-UA": []string{"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36"},
+	}
+	gotChrome := identity.Detect("claude", "/v1/messages", chromeHdrs, []byte(`{"model":"claude-haiku-5-5","messages":[{"role":"user","content":"hi"}]}`), config.DetectionStrict, cfg)
+	if gotChrome.ClientType != config.ClientGeneric {
+		t.Fatalf("plain chrome browser should be generic, got %+v", gotChrome)
+	}
 }

@@ -388,3 +388,66 @@ func TestCachedClaudeCodeOutputInputRatioNoFalsePositive(t *testing.T) {
 		t.Fatalf("expected distiller to trigger output_input_inversion, got tags=%v", dist.RiskTags)
 	}
 }
+
+func TestCodexInclusiveCacheAndPerNodeModeOverride(t *testing.T) {
+	svc := newTestService(t, "")
+	pol, _, _, _ := svc.GetPolicy()
+	pol.GlobalMode = config.GlobalModeAudit
+	pol.NodeModes = map[string]string{
+		"cpa-i": config.GlobalModeEnforce,
+		"cpa-z": config.GlobalModeBypass,
+		"bad":   "invalid_mode",
+	}
+	if _, err := svc.UpdatePolicy(context.Background(), pol, "tester"); err != nil {
+		t.Fatalf("UpdatePolicy failed: %v", err)
+	}
+
+	snap := svc.RuntimeSnapshot()
+	if snap.EffectiveModeForNode("cpa-i") != config.GlobalModeEnforce {
+		t.Fatalf("expected cpa-i=enforce, got %q", snap.EffectiveModeForNode("cpa-i"))
+	}
+	if snap.EffectiveModeForNode("cpa-z") != config.GlobalModeBypass {
+		t.Fatalf("expected cpa-z=bypass, got %q", snap.EffectiveModeForNode("cpa-z"))
+	}
+	if snap.EffectiveModeForNode("cpa-a") != config.GlobalModeAudit {
+		t.Fatalf("expected cpa-a=audit (global fallback), got %q", snap.EffectiveModeForNode("cpa-a"))
+	}
+	if _, exists := snap.NodeModes["bad"]; exists {
+		t.Fatalf("expected invalid node mode to be stripped, got %+v", snap.NodeModes)
+	}
+
+	// Verify OpenAI/Codex inclusive cached_tokens does not halve cache_hit_ratio.
+	now := time.Now()
+	var events []protocol.TelemetryEvent
+	for i := 0; i < 6; i++ {
+		reqID := fmt.Sprintf("codex-req-%d", i)
+		ts := now.Add(time.Duration(i*15) * time.Second)
+		events = append(events,
+			protocol.TelemetryEvent{
+				Kind: protocol.EventKindRequest, NodeID: "cpa-a", Timestamp: ts,
+				RequestID: reqID, CallerID: "user:18", CallerDisplay: "hejie01_dxm",
+				ClientIP: "11.22.33.44", Subnet: "11.22.33.0/24",
+				DetectedClient: config.ClientCodex, UAVariant: "codex_cli_rs/0.154.0",
+				MessageCount: 25 + i, HasTools: true, HasToolResult: true,
+				EffectiveAction: config.ActionAllow,
+			},
+			protocol.TelemetryEvent{
+				Kind: protocol.EventKindUsage, NodeID: "cpa-a", Timestamp: ts.Add(2 * time.Second),
+				RequestID: reqID, InputTokens: 100000, OutputTokens: 200,
+				CacheRead: 99000, CacheInclusive: true,
+			},
+		)
+	}
+	svc.IngestEvents(context.Background(), events)
+
+	got := svc.ListCallers("", "hejie01", 10)
+	if len(got) != 1 {
+		t.Fatalf("expected 1 codex caller, got %d", len(got))
+	}
+	if got[0].CacheHitRatio < 0.985 || got[0].CacheHitRatio > 0.995 {
+		t.Fatalf("expected inclusive Codex cache_hit_ratio ~0.99, got %.4f", got[0].CacheHitRatio)
+	}
+	if got[0].OutputInputRatio < 0.0019 || got[0].OutputInputRatio > 0.0021 {
+		t.Fatalf("expected Codex output_input_ratio ~0.0020, got %.4f", got[0].OutputInputRatio)
+	}
+}

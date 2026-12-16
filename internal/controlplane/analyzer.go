@@ -62,11 +62,12 @@ type reqSample struct {
 }
 
 type tokSample struct {
-	ts            time.Time
-	inputTokens   int64
-	outputTokens  int64
-	cacheRead     int64
-	cacheCreation int64
+	ts             time.Time
+	inputTokens    int64
+	outputTokens   int64
+	cacheRead      int64
+	cacheCreation  int64
+	cacheInclusive bool
 }
 
 type clusterProfile struct {
@@ -226,7 +227,7 @@ func (a *Analyzer) ProcessEvent(ev protocol.TelemetryEvent, pol protocol.PolicyC
 				p.blockedCount++
 			}
 			a.recordRequestSignalsLocked(p, ev, pol, now)
-			dec, al := a.recomputeRiskLocked(p, pol, now)
+			dec, al := a.recomputeRiskLocked(p, pol, ev.NodeID, now)
 			out.NewDecision = dec
 			out.AlertEvent = al
 			out.ChangedCallerID = canonicalID
@@ -236,11 +237,12 @@ func (a *Analyzer) ProcessEvent(ev protocol.TelemetryEvent, pol protocol.PolicyC
 		if canonicalID != "anonymous" && !isWhitelisted {
 			p := a.getOrCreateProfileLocked(canonicalID, ev, meta, enriched, now)
 			p.usageSamples = append(p.usageSamples, tokSample{
-				ts:            now,
-				inputTokens:   ev.InputTokens,
-				outputTokens:  ev.OutputTokens,
-				cacheRead:     ev.CacheRead,
-				cacheCreation: ev.CacheCreation,
+				ts:             now,
+				inputTokens:    ev.InputTokens,
+				outputTokens:   ev.OutputTokens,
+				cacheRead:      ev.CacheRead,
+				cacheCreation:  ev.CacheCreation,
+				cacheInclusive: ev.CacheInclusive,
 			})
 			maxWin := pol.AntiDistill.WindowSize
 			if maxWin < 20 {
@@ -249,7 +251,7 @@ func (a *Analyzer) ProcessEvent(ev protocol.TelemetryEvent, pol protocol.PolicyC
 			if len(p.usageSamples) > maxWin {
 				p.usageSamples = p.usageSamples[len(p.usageSamples)-maxWin:]
 			}
-			dec, al := a.recomputeRiskLocked(p, pol, now)
+			dec, al := a.recomputeRiskLocked(p, pol, ev.NodeID, now)
 			out.NewDecision = dec
 			out.AlertEvent = al
 			out.ChangedCallerID = canonicalID
@@ -282,7 +284,7 @@ func (a *Analyzer) ProcessEvent(ev protocol.TelemetryEvent, pol protocol.PolicyC
 			})
 			shouldIsolate := pol.UpstreamMonitor.AutoIsolateEnabled &&
 				(inc.Category == upstream.CategoryPoison || thresholdTriggered) &&
-				!isWhitelisted && canonicalID != "anonymous" && pol.GlobalMode == config.GlobalModeEnforce
+				!isWhitelisted && canonicalID != "anonymous" && pol.EffectiveModeForNode(ev.NodeID) == config.GlobalModeEnforce
 			if shouldIsolate {
 				a.upMonitor.MarkAutoIsolated(inc.ID)
 				inc.AutoIsolated = true
@@ -463,7 +465,7 @@ func (a *Analyzer) recordRequestSignalsLocked(p *clusterProfile, ev protocol.Tel
 	}
 }
 
-func (a *Analyzer) recomputeRiskLocked(p *clusterProfile, pol protocol.PolicyConfig, now time.Time) (*protocol.DecisionEntry, *alert.Event) {
+func (a *Analyzer) recomputeRiskLocked(p *clusterProfile, pol protocol.PolicyConfig, nodeID string, now time.Time) (*protocol.DecisionEntry, *alert.Event) {
 	score := 0
 	var breakdown []behavior.RiskSignalScore
 	var tags []string
@@ -577,7 +579,8 @@ func (a *Analyzer) recomputeRiskLocked(p *clusterProfile, pol protocol.PolicyCon
 	var dec *protocol.DecisionEntry
 	var al *alert.Event
 
-	if p.lastLevel == config.RiskLevelBlock && pol.GlobalMode == config.GlobalModeEnforce {
+	enforceMode := pol.EffectiveModeForNode(nodeID) == config.GlobalModeEnforce
+	if p.lastLevel == config.RiskLevelBlock && enforceMode {
 		dur := time.Duration(max(5, pol.Thresholds.AutoBanMinutes)) * time.Minute
 		exp := now.Add(dur)
 		dec = &protocol.DecisionEntry{
@@ -592,7 +595,7 @@ func (a *Analyzer) recomputeRiskLocked(p *clusterProfile, pol protocol.PolicyCon
 			ExpiresAt: &exp,
 			Active:    true,
 		}
-	} else if p.lastLevel == config.RiskLevelDegrade && pol.GlobalMode == config.GlobalModeEnforce {
+	} else if p.lastLevel == config.RiskLevelDegrade && enforceMode {
 		exp := now.Add(time.Duration(max(15, pol.Thresholds.ScoreDecayMinutes)) * time.Minute)
 		dec = &protocol.DecisionEntry{
 			CallerID:  p.callerID,
@@ -860,19 +863,28 @@ func computeUsageRatios(samples []tokSample) (cacheHitRatio float64, outputInput
 	if len(samples) == 0 {
 		return 0, 0
 	}
-	var totalIn, totalOut, totalCacheRead, totalCacheCreate int64
+	var totalPrompt, totalOut, totalCacheRead int64
 	for _, s := range samples {
-		totalIn += s.inputTokens
+		var samplePrompt int64
+		if s.cacheInclusive {
+			// OpenAI / Codex input_tokens already includes cached_tokens; avoid double counting.
+			samplePrompt = s.inputTokens
+			if s.cacheRead > samplePrompt {
+				samplePrompt = s.cacheRead
+			}
+		} else {
+			// Anthropic input_tokens excludes cache_read and cache_creation tokens.
+			samplePrompt = s.inputTokens + s.cacheRead + s.cacheCreation
+		}
+		totalPrompt += samplePrompt
 		totalOut += s.outputTokens
 		totalCacheRead += s.cacheRead
-		totalCacheCreate += s.cacheCreation
 	}
-	// Anthropic's input_tokens only reports uncached tail tokens; total prompt size includes
-	// both cache-read and cache-creation tokens so high-cache coding sessions do not trigger
-	// false output/input inversion alerts.
-	totalPrompt := totalIn + totalCacheRead + totalCacheCreate
 	if totalPrompt > 0 {
 		cacheHitRatio = float64(totalCacheRead) / float64(totalPrompt)
+		if cacheHitRatio > 1 {
+			cacheHitRatio = 1
+		}
 		outputInputRatio = float64(totalOut) / float64(totalPrompt)
 	}
 	return cacheHitRatio, outputInputRatio

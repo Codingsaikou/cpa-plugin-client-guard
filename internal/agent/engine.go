@@ -211,7 +211,7 @@ func (e *Engine) buildHeartbeat() protocol.NodeHeartbeat {
 		NodeID:           cfg.NodeID,
 		AgentVersion:     config.PluginVersion,
 		SnapshotRevision: snap.Raw.Revision,
-		GlobalMode:       snap.Raw.GlobalMode,
+		GlobalMode:       snap.EffectiveMode(cfg.NodeID),
 		InFlightOAuth:    e.leases.InFlightTotal(),
 		DroppedEvents:    dropped,
 		TotalRequests:    e.totalRequests.Load(),
@@ -232,7 +232,8 @@ func (e *Engine) EvaluateBeforeAuth(req InterceptRequest) InterceptOutcome {
 		return InterceptOutcome{}
 	}
 	snap := e.CurrentSnapshot()
-	if snap.Raw.GlobalMode == config.GlobalModeBypass {
+	mode := snap.EffectiveMode(cfg.NodeID)
+	if mode == config.GlobalModeBypass {
 		return InterceptOutcome{}
 	}
 
@@ -267,7 +268,7 @@ func (e *Engine) EvaluateBeforeAuth(req InterceptRequest) InterceptOutcome {
 			if reason == "" {
 				reason = "caller isolated by cluster risk control policy"
 			}
-			if snap.Raw.GlobalMode == config.GlobalModeEnforce {
+			if mode == config.GlobalModeEnforce {
 				st.localRejected = true
 				e.storePending(req.RequestID, st)
 				e.totalBlocked.Add(1)
@@ -304,7 +305,8 @@ func (e *Engine) EvaluateAfterAuth(req InterceptRequest) InterceptOutcome {
 		return InterceptOutcome{}
 	}
 	snap := e.CurrentSnapshot()
-	if snap.Raw.GlobalMode == config.GlobalModeBypass {
+	mode := snap.EffectiveMode(cfg.NodeID)
+	if mode == config.GlobalModeBypass {
 		return InterceptOutcome{}
 	}
 
@@ -343,7 +345,7 @@ func (e *Engine) EvaluateAfterAuth(req InterceptRequest) InterceptOutcome {
 			if reason == "" {
 				reason = "degraded risk caller evicted from OAuth pool"
 			}
-			if snap.Raw.GlobalMode == config.GlobalModeEnforce {
+			if mode == config.GlobalModeEnforce {
 				e.totalFallbacks.Add(1)
 				e.enqueueEvent(e.buildTelemetryEvent(protocol.EventKindRequest, req.RequestID, req.TraceID, st, config.ActionFallback, reason, false))
 				return InterceptOutcome{
@@ -366,7 +368,7 @@ func (e *Engine) EvaluateAfterAuth(req InterceptRequest) InterceptOutcome {
 			if applies && len(rule.AllowedClients) > 0 && rule.Action != config.ActionAllow {
 				if _, allowed := rule.AllowedClients[st.profile.ClientType]; !allowed {
 					reason := policy.BuildMismatchReason("upstream "+provider, rule.AllowedList, st.profile)
-					eff := policy.ResolveEffectiveAction(snap.Raw.GlobalMode, rule.Action)
+					eff := policy.ResolveEffectiveAction(mode, rule.Action)
 					if eff == config.ActionFallback {
 						e.totalFallbacks.Add(1)
 						e.enqueueEvent(e.buildTelemetryEvent(protocol.EventKindRequest, req.RequestID, req.TraceID, st, config.ActionFallback, reason, false))
@@ -410,7 +412,7 @@ func (e *Engine) EvaluateAfterAuth(req InterceptRequest) InterceptOutcome {
 		okLease, cur := e.leases.TryAcquire(req.RequestID, authID, snap.Raw.OAuthAuthMaxConcurrency, ttl)
 		if !okLease {
 			reason := fmt.Sprintf("OAuth account %s in-flight concurrency saturated (%d/%d)", authID, cur, snap.Raw.OAuthAuthMaxConcurrency)
-			if snap.Raw.GlobalMode == config.GlobalModeEnforce {
+			if mode == config.GlobalModeEnforce {
 				if snap.Raw.OAuthConcurrencyFallback {
 					e.totalFallbacks.Add(1)
 					e.enqueueEvent(e.buildTelemetryEvent(protocol.EventKindRequest, req.RequestID, req.TraceID, st, config.ActionFallback, reason, false))
@@ -497,23 +499,26 @@ func (e *Engine) HandleUsageRecord(rec pluginapi.UsageRecord) {
 		return
 	}
 	cacheRead := rec.Detail.CacheReadTokens
+	cacheInclusive := false
 	if cacheRead == 0 && rec.Detail.CachedTokens > 0 {
 		cacheRead = rec.Detail.CachedTokens
+		cacheInclusive = true
 	}
 	if rec.Detail.InputTokens <= 0 && rec.Detail.OutputTokens <= 0 && cacheRead <= 0 {
 		return
 	}
 	cfg := e.CurrentConfig()
 	e.enqueueEvent(protocol.TelemetryEvent{
-		Kind:          protocol.EventKindUsage,
-		NodeID:        cfg.NodeID,
-		Timestamp:     e.nowFunc().UTC(),
-		RequestID:     rec.RequestID,
-		TraceID:       rec.TraceID,
-		InputTokens:   rec.Detail.InputTokens,
-		OutputTokens:  rec.Detail.OutputTokens,
-		CacheRead:     cacheRead,
-		CacheCreation: rec.Detail.CacheCreationTokens,
+		Kind:           protocol.EventKindUsage,
+		NodeID:         cfg.NodeID,
+		Timestamp:      e.nowFunc().UTC(),
+		RequestID:      rec.RequestID,
+		TraceID:        rec.TraceID,
+		InputTokens:    rec.Detail.InputTokens,
+		OutputTokens:   rec.Detail.OutputTokens,
+		CacheRead:      cacheRead,
+		CacheCreation:  rec.Detail.CacheCreationTokens,
+		CacheInclusive: cacheInclusive,
 	})
 }
 
@@ -540,6 +545,7 @@ func (e *Engine) StatusPayload() map[string]any {
 		"enabled":            cfg.Enabled,
 		"fail_open":          cfg.IsFailOpen(),
 		"global_mode":        snap.Raw.GlobalMode,
+		"effective_mode":     snap.EffectiveMode(cfg.NodeID),
 		"snapshot_revision":  snap.Raw.Revision,
 		"snapshot_from_cp":   snap.FromCP,
 		"control_plane_url":  cfg.ControlPlaneURL,

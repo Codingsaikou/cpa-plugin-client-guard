@@ -211,17 +211,39 @@ func extractBodyBehaviorSignals(sourceFormat string, headers http.Header, body [
 	}
 	sig.hasTools = toolsCount > 0
 
-	scanLen := len(body)
-	if scanLen > maxBehaviorBodyScanBytes {
-		scanLen = maxBehaviorBodyScanBytes
+	// Scan both head and tail of large bodies so long multi-turn Codex/Claude payloads
+	// whose latest tool calls or tool definitions sit near the end are not missed.
+	var chunks []string
+	if len(body) <= maxBehaviorBodyScanBytes {
+		chunks = []string{strings.ToLower(string(body))}
+	} else {
+		chunks = []string{
+			strings.ToLower(string(body[:maxBehaviorBodyScanBytes])),
+			strings.ToLower(string(body[len(body)-maxBehaviorBodyScanBytes:])),
+		}
 	}
-	lowerChunk := strings.ToLower(string(body[:scanLen]))
-	if strings.Contains(lowerChunk, `"tool_result"`) ||
-		strings.Contains(lowerChunk, `"function_call_output"`) ||
-		strings.Contains(lowerChunk, `"role":"tool"`) ||
-		strings.Contains(lowerChunk, `"role": "tool"`) ||
-		strings.Contains(lowerChunk, `"functionresponse"`) {
-		sig.hasToolResult = true
+	for _, chunk := range chunks {
+		if strings.Contains(chunk, `"tool_result"`) ||
+			strings.Contains(chunk, `"function_call_output"`) ||
+			strings.Contains(chunk, `"custom_tool_call_output"`) ||
+			strings.Contains(chunk, `"local_shell_call_output"`) ||
+			strings.Contains(chunk, `"shell_call_output"`) ||
+			strings.Contains(chunk, `"apply_patch_call_output"`) ||
+			strings.Contains(chunk, `"computer_call_output"`) ||
+			strings.Contains(chunk, `"role":"tool"`) ||
+			strings.Contains(chunk, `"role": "tool"`) ||
+			strings.Contains(chunk, `"functionresponse"`) {
+			sig.hasToolResult = true
+		}
+		if !sig.hasTools && (strings.Contains(chunk, `"function_call"`) ||
+			strings.Contains(chunk, `"custom_tool_call"`) ||
+			strings.Contains(chunk, `"local_shell_call"`) ||
+			strings.Contains(chunk, `"shell_call"`) ||
+			strings.Contains(chunk, `"apply_patch_call"`) ||
+			strings.Contains(chunk, `"mcp_call"`) ||
+			strings.Contains(chunk, `"web_search_call"`)) {
+			sig.hasTools = true
+		}
 	}
 
 	_ = sourceFormat

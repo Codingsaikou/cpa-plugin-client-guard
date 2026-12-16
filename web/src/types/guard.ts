@@ -119,6 +119,7 @@ export interface CustomConflictRule {
 
 export interface PolicyConfig {
   global_mode: GlobalMode;
+  node_modes?: Record<string, GlobalMode>;
   detection_level: 'loose' | 'standard' | 'strict';
   error_detail_mode: 'detailed' | 'generic';
   reject_status_code: number;
