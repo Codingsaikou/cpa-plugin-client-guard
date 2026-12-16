@@ -434,7 +434,7 @@ func TestCodexInclusiveCacheAndPerNodeModeOverride(t *testing.T) {
 			protocol.TelemetryEvent{
 				Kind: protocol.EventKindUsage, NodeID: "cpa-a", Timestamp: ts.Add(2 * time.Second),
 				RequestID: reqID, InputTokens: 100000, OutputTokens: 200,
-				CacheRead: 99000, CacheInclusive: true,
+				CacheRead: 99000, // Even when CacheInclusive is false (CPA v8.0.80 sets both CacheReadTokens and CachedTokens for Codex).
 			},
 		)
 	}

@@ -236,13 +236,16 @@ func (a *Analyzer) ProcessEvent(ev protocol.TelemetryEvent, pol protocol.PolicyC
 	case protocol.EventKindUsage:
 		if canonicalID != "anonymous" && !isWhitelisted {
 			p := a.getOrCreateProfileLocked(canonicalID, ev, meta, enriched, now)
+			// CPA v8.0.80 populates both CachedTokens and CacheReadTokens for Codex/Gemini,
+			// while OpenAI/Codex/Gemini input_tokens already includes cached_tokens.
+			cacheInclusive := ev.CacheInclusive || p.lastClient == string(config.ClientCodex) || p.lastClient == string(config.ClientGeminiCLI)
 			p.usageSamples = append(p.usageSamples, tokSample{
 				ts:             now,
 				inputTokens:    ev.InputTokens,
 				outputTokens:   ev.OutputTokens,
 				cacheRead:      ev.CacheRead,
 				cacheCreation:  ev.CacheCreation,
-				cacheInclusive: ev.CacheInclusive,
+				cacheInclusive: cacheInclusive,
 			})
 			maxWin := pol.AntiDistill.WindowSize
 			if maxWin < 20 {
