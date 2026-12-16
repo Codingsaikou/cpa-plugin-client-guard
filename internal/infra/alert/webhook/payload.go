@@ -30,15 +30,24 @@ func BuildPayload(evt alert.Event) ([]byte, error) {
 			titlePrefix = "Webhook 连通性测试"
 		}
 		var md string
-		if evt.Action == "upstream_poison" || evt.Action == "upstream_poison_isolated" {
-			templateColor = "red"
-			titlePrefix = "上游 OAuth 异常/投毒溯源告警"
+		if evt.Action == "upstream_poison" || evt.Action == "upstream_poison_isolated" || evt.Action == "upstream_proxy_error" || evt.Action == "upstream_error" {
+			switch evt.Action {
+			case "upstream_proxy_error":
+				templateColor = "red"
+				titlePrefix = "上游代理/链路故障告警"
+			case "upstream_error":
+				templateColor = "orange"
+				titlePrefix = "上游渠道异常告警"
+			default:
+				templateColor = "red"
+				titlePrefix = "上游 OAuth 异常/投毒溯源告警"
+			}
 			isoText := "仅告警（未自动封禁）"
 			if evt.AutoIsolated {
 				isoText = "已触发自动临时隔离并全集群广播"
 			}
 			md = fmt.Sprintf(
-				"**节点**: `%s`\n**受害上游凭证**: `%s` (`%s` / `%s`)\n**肇事调用方**: `%s` (`%s`)\n**客户端与来源 IP**: `%s` · `%s`\n**模型 / HTTP 状态 / TraceID**: `%s` · `HTTP %d` · `%s`\n**自动隔离状态**: %s\n**上游报错摘要**: %s\n**时间 (UTC)**: `%s`",
+				"**节点**: `%s`\n**上游凭证**: `%s` (`%s` / `%s`)\n**触发用户**: `%s` (`%s`)\n**客户端与来源 IP**: `%s` · `%s`\n**模型 / HTTP 状态 / TraceID**: `%s` · `HTTP %d` · `%s`\n**自动隔离状态**: %s\n**上游报错摘要**: %s\n**时间 (UTC)**: `%s`",
 				config.FallbackText(evt.NodeID, "-"),
 				config.FallbackText(evt.TargetAuthID, "-"),
 				config.FallbackText(evt.TargetProvider, "-"),

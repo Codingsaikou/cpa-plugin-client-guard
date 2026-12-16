@@ -74,7 +74,8 @@ func (d *Dispatcher) Enqueue(cfg config.AlertingConfig, evt alert.Event) bool {
 	if d == nil || !cfg.Enabled || strings.TrimSpace(cfg.WebhookURL) == "" {
 		return false
 	}
-	if config.RiskLevelRank(evt.RiskLevel) < config.RiskLevelRank(cfg.MinLevel) {
+	isUpstreamAlert := strings.HasPrefix(evt.Action, "upstream_")
+	if !isUpstreamAlert && config.RiskLevelRank(evt.RiskLevel) < config.RiskLevelRank(cfg.MinLevel) {
 		return false
 	}
 	evt.WebhookURL = strings.TrimSpace(cfg.WebhookURL)
@@ -87,8 +88,16 @@ func (d *Dispatcher) Enqueue(cfg config.AlertingConfig, evt alert.Event) bool {
 		cooldown = 5 * time.Minute
 	}
 	dedupKey := evt.CallerID + "|" + evt.RiskLevel
-	if evt.Action == "upstream_poison" || evt.Action == "upstream_poison_isolated" {
-		dedupKey = evt.Action + "|" + evt.CallerID + "|" + evt.TargetAuthID
+	if isUpstreamAlert {
+		tag := ""
+		if len(evt.RiskTags) > 0 {
+			tag = evt.RiskTags[0]
+		}
+		if evt.Action == "upstream_poison" || evt.Action == "upstream_poison_isolated" {
+			dedupKey = evt.Action + "|" + evt.CallerID + "|" + evt.TargetAuthID
+		} else {
+			dedupKey = evt.Action + "|" + evt.NodeID + "|" + evt.TargetAuthID + "|" + tag
+		}
 	}
 	now := d.nowFunc()
 

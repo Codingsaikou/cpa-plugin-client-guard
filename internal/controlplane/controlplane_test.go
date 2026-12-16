@@ -451,3 +451,58 @@ func TestCodexInclusiveCacheAndPerNodeModeOverride(t *testing.T) {
 		t.Fatalf("expected Codex output_input_ratio ~0.0020, got %.4f", got[0].OutputInputRatio)
 	}
 }
+
+func TestUpstreamProxyAnd5xxAlertsTriggeredWithCooldown(t *testing.T) {
+	svc := newTestService(t, "")
+	var sent int32
+	var payloadVal atomic.Value
+	svc.alerts.SendOverride = func(_ context.Context, _ string, payload []byte) (int, error) {
+		payloadVal.Store(string(payload))
+		atomic.AddInt32(&sent, 1)
+		return http.StatusOK, nil
+	}
+
+	pol, _, _, _ := svc.GetPolicy()
+	pol.Alerting.Enabled = true
+	pol.Alerting.WebhookURL = "https://open.feishu.cn/open-apis/bot/v2/hook/test-hook"
+	pol.Alerting.MinLevel = config.RiskLevelBlock
+	pol.Alerting.CooldownSeconds = 300
+	pol.UpstreamMonitor.Enabled = true
+	pol.UpstreamMonitor.AlertOnPoison = true
+	if _, err := svc.UpdatePolicy(context.Background(), pol, "tester"); err != nil {
+		t.Fatalf("UpdatePolicy failed: %v", err)
+	}
+
+	now := time.Now()
+	// Two identical SOCKS5 proxy auth failures on cpa-g within 5s -> alert once immediately, second deduplicated.
+	svc.IngestEvents(context.Background(), []protocol.TelemetryEvent{
+		{
+			Kind: protocol.EventKindCompletion, NodeID: "cpa-g", Timestamp: now,
+			RequestID: "r1", TraceID: "t1", CallerID: "user:37", CallerDisplay: "tantomark_internal",
+			StatusCode: 500, Outcome: "failed", TargetProvider: "claude", TargetAuthType: "oauth",
+			TargetAuthID: "claude-fe293746-ericclaude548@gmail.com.json",
+			ErrorSummary: `Post "https://api.anthropic.com/v1/messages": socks connect tcp 103.120.22.79:8991: username/password authentication failed`,
+		},
+		{
+			Kind: protocol.EventKindCompletion, NodeID: "cpa-g", Timestamp: now.Add(3 * time.Second),
+			RequestID: "r2", TraceID: "t2", CallerID: "user:37", CallerDisplay: "tantomark_internal",
+			StatusCode: 500, Outcome: "failed", TargetProvider: "claude", TargetAuthType: "oauth",
+			TargetAuthID: "claude-fe293746-ericclaude548@gmail.com.json",
+			ErrorSummary: `Post "https://api.anthropic.com/v1/messages": socks connect tcp 103.120.22.79:8991: username/password authentication failed`,
+		},
+	})
+
+	// Wait briefly for async dispatcher goroutine.
+	deadline := time.Now().Add(2 * time.Second)
+	for atomic.LoadInt32(&sent) == 0 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	time.Sleep(50 * time.Millisecond)
+	if got := atomic.LoadInt32(&sent); got != 1 {
+		t.Fatalf("expected exactly 1 deduplicated proxy alert, got %d", got)
+	}
+	lastPayload, _ := payloadVal.Load().(string)
+	if !strings.Contains(lastPayload, "上游代理/链路故障告警") || !strings.Contains(lastPayload, "cpa-g") {
+		t.Fatalf("expected Feishu proxy outage card for cpa-g, got: %s", lastPayload)
+	}
+}

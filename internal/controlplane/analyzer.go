@@ -317,31 +317,63 @@ func (a *Analyzer) ProcessEvent(ev protocol.TelemetryEvent, pol protocol.PolicyC
 			evAudit.Reason = inc.ErrorSummary
 			out.AuditEvent = &evAudit
 
-			if pol.UpstreamMonitor.AlertOnPoison && inc.Category == upstream.CategoryPoison {
-				actionName := "upstream_poison"
-				if shouldIsolate {
-					actionName = "upstream_poison_isolated"
-				}
-				out.AlertEvent = &alert.Event{
-					Timestamp:      inc.Timestamp,
-					PluginID:       config.PluginDisplayName,
-					NodeID:         ev.NodeID,
-					CallerID:       canonicalID,
-					CallerDisplay:  nonEmpty(meta.Username, ev.CallerDisplay, canonicalID),
-					ClientIP:       ev.ClientIP,
-					DetectedClient: string(ev.DetectedClient),
-					RiskScore:      100,
-					RiskLevel:      config.RiskLevelBlock,
-					RiskTags:       []string{"upstream_" + inc.Category},
-					Action:         actionName,
-					TargetProvider: inc.TargetProvider,
-					TargetAuthID:   inc.TargetAuthID,
-					TargetAuthType: inc.TargetAuthType,
-					TraceID:        ev.TraceID,
-					StatusCode:     inc.StatusCode,
-					UpstreamModel:  inc.UpstreamModel,
-					AutoIsolated:   shouldIsolate,
-					Reason:         fmt.Sprintf("上游凭证 %s/%s (%s) 触发 HTTP %d [%s]: %s", inc.TargetProvider, inc.TargetAuthID, inc.TargetAuthType, inc.StatusCode, inc.Category, inc.ErrorSummary),
+			if pol.UpstreamMonitor.AlertOnPoison {
+				if inc.Category == upstream.CategoryPoison {
+					actionName := "upstream_poison"
+					if shouldIsolate {
+						actionName = "upstream_poison_isolated"
+					}
+					out.AlertEvent = &alert.Event{
+						Timestamp:      inc.Timestamp,
+						PluginID:       config.PluginDisplayName,
+						NodeID:         ev.NodeID,
+						CallerID:       canonicalID,
+						CallerDisplay:  nonEmpty(meta.Username, ev.CallerDisplay, canonicalID),
+						ClientIP:       ev.ClientIP,
+						DetectedClient: string(ev.DetectedClient),
+						RiskScore:      100,
+						RiskLevel:      config.RiskLevelBlock,
+						RiskTags:       []string{"upstream_" + inc.Category},
+						Action:         actionName,
+						TargetProvider: inc.TargetProvider,
+						TargetAuthID:   inc.TargetAuthID,
+						TargetAuthType: inc.TargetAuthType,
+						TraceID:        ev.TraceID,
+						StatusCode:     inc.StatusCode,
+						UpstreamModel:  inc.UpstreamModel,
+						AutoIsolated:   shouldIsolate,
+						Reason:         fmt.Sprintf("上游凭证 %s/%s (%s) 触发 HTTP %d [%s]: %s", inc.TargetProvider, inc.TargetAuthID, inc.TargetAuthType, inc.StatusCode, inc.Category, inc.ErrorSummary),
+					}
+				} else {
+					actionName := "upstream_error"
+					riskLevel := config.RiskLevelDegrade
+					score := 70
+					if isProxyOrTransportFailure(inc.ErrorSummary) {
+						actionName = "upstream_proxy_error"
+						riskLevel = config.RiskLevelBlock
+						score = 95
+					}
+					out.AlertEvent = &alert.Event{
+						Timestamp:      inc.Timestamp,
+						PluginID:       config.PluginDisplayName,
+						NodeID:         ev.NodeID,
+						CallerID:       canonicalID,
+						CallerDisplay:  nonEmpty(meta.Username, ev.CallerDisplay, canonicalID),
+						ClientIP:       ev.ClientIP,
+						DetectedClient: string(ev.DetectedClient),
+						RiskScore:      score,
+						RiskLevel:      riskLevel,
+						RiskTags:       []string{"upstream_" + inc.Category},
+						Action:         actionName,
+						TargetProvider: inc.TargetProvider,
+						TargetAuthID:   inc.TargetAuthID,
+						TargetAuthType: inc.TargetAuthType,
+						TraceID:        ev.TraceID,
+						StatusCode:     inc.StatusCode,
+						UpstreamModel:  inc.UpstreamModel,
+						AutoIsolated:   shouldIsolate,
+						Reason:         fmt.Sprintf("上游渠道 %s/%s (%s) 异常 HTTP %d [%s]: %s", inc.TargetProvider, inc.TargetAuthID, inc.TargetAuthType, inc.StatusCode, inc.Category, inc.ErrorSummary),
+					}
 				}
 			}
 		}
@@ -902,6 +934,26 @@ func pruneWindow(items []time.Time, now time.Time, win time.Duration) []time.Tim
 		return items
 	}
 	return append([]time.Time(nil), items[cut:]...)
+}
+
+func isProxyOrTransportFailure(errSummary string) bool {
+	s := strings.ToLower(errSummary)
+	for _, kw := range []string{
+		"socks connect",
+		"proxyconnect",
+		"authentication failed",
+		"dial upstream",
+		"connection refused",
+		"no such host",
+		"i/o timeout",
+		"tls handshake timeout",
+		"unexpected eof",
+	} {
+		if strings.Contains(s, kw) {
+			return true
+		}
+	}
+	return false
 }
 
 func riskRank(level string) int {
