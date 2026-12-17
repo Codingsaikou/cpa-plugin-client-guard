@@ -19,7 +19,7 @@ const (
 	CategoryOther         = "other"
 
 	maxIncidents           = 200
-	maxErrorSummaryRunes   = 360
+	maxErrorSummaryRunes   = 1200
 	maxTrackedErrorCallers = 4096
 )
 

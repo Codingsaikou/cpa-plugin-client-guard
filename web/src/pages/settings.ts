@@ -1,7 +1,7 @@
 import { apiRequest } from '../api/client';
 import { toast } from '../components/toast';
 import { markDirty, state } from '../store/state';
-import { esc } from '../utils/dom';
+import { copyToClipboard, esc } from '../utils/dom';
 
 export function renderSettings(container: HTMLElement): void {
   const ov = state.overview;
@@ -135,11 +135,7 @@ export function renderSettings(container: HTMLElement): void {
   };
 
   (container.querySelector('#copyMetricsBtn') as HTMLButtonElement).onclick = async () => {
-    try {
-      await navigator.clipboard.writeText(metricsURL);
-      toast('已复制 Prometheus 指标地址', 'ok');
-    } catch {
-      toast('请手动复制输入框中的地址', 'warn');
-    }
+    const ok = await copyToClipboard(metricsURL);
+    toast(ok ? '已复制 Prometheus 指标地址' : '请手动复制输入框中的地址', ok ? 'ok' : 'warn');
   };
 }

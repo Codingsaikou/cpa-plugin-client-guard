@@ -7,11 +7,20 @@ import { apiRequest, refreshNewAPIAdminSession, saveToken, UnauthorizedError } f
 import { initDrawerBindings, isDrawerOpen } from './components/drawer';
 import { initModalBindings, isModalOpen } from './components/modal';
 import { toast } from './components/toast';
-import { renderDashboard, renderRisk, renderRulesLogs, renderSettings, renderUpstreams } from './pages';
+import {
+  renderDashboard,
+  renderLogs,
+  renderPolicyRisk,
+  renderPolicyTraffic,
+  renderRisk,
+  renderSettings,
+  renderUpstreamsMonitor,
+} from './pages';
 import { clearDirty, discardDraft, registerDirtyListener, setPolicyLoaded, state } from './store/state';
 import type {
   AuditEventPage,
   CallerProfileView,
+  NavActions,
   OAuthAuthHealthView,
   OverviewPayload,
   PageId,
@@ -21,11 +30,13 @@ import type {
 import { $button, $el, $input } from './utils/dom';
 
 const PAGE_META: Record<PageId, { group: string; title: string }> = {
-  dashboard: { group: '全集群监控与处置', title: '全集群大盘' },
-  risk: { group: '全集群监控与处置', title: '风险用户与处置' },
-  upstreams: { group: '全集群监控与处置', title: '上游 OAuth 守护' },
-  rules_logs: { group: '策略与系统', title: '风控策略与日志' },
-  settings: { group: '策略与系统', title: '系统集成设置' },
+  dashboard: { group: '监控与处置', title: '集群总览' },
+  upstreams_monitor: { group: '监控与处置', title: '上游凭证监控' },
+  risk: { group: '监控与处置', title: '风险用户与处置' },
+  logs: { group: '监控与处置', title: '全集群审计日志' },
+  policy_traffic: { group: '风控策略', title: '流量护栏与准入' },
+  policy_risk: { group: '风控策略', title: '行为风控与溯源' },
+  settings: { group: '系统设置', title: '系统与告警集成' },
 };
 
 function syncSaveBar(): void {
@@ -78,21 +89,45 @@ function updateChrome(): void {
   }
 }
 
+const navActions: NavActions = {
+  goPage: (p) => navigateTo(p),
+  goLogsForQuery: (q) => {
+    state.logFilterNode = '';
+    state.logFilterAction = '';
+    state.logFilterQuery = q.trim();
+    state.logOffset = 0;
+    navigateTo('logs');
+  },
+  goRiskForSearch: (q) => {
+    state.riskFilterLevel = '';
+    state.riskFilterSearch = q.trim();
+    state.currentPage = 'risk';
+    renderCurrentPage();
+    void refreshAll();
+  },
+};
+
 function renderCurrentPage(): void {
   updateChrome();
   const root = $el('pagesRoot');
   switch (state.currentPage) {
     case 'dashboard':
-      renderDashboard(root, navigateTo);
+      renderDashboard(root, navActions);
+      break;
+    case 'upstreams_monitor':
+      renderUpstreamsMonitor(root, renderCurrentPage, navActions);
       break;
     case 'risk':
-      renderRisk(root, refreshAll);
+      renderRisk(root, refreshAll, navActions);
       break;
-    case 'upstreams':
-      renderUpstreams(root, renderCurrentPage);
+    case 'logs':
+      renderLogs(root, queryEvents, navActions);
       break;
-    case 'rules_logs':
-      renderRulesLogs(root, renderCurrentPage, queryEvents);
+    case 'policy_traffic':
+      renderPolicyTraffic(root, renderCurrentPage);
+      break;
+    case 'policy_risk':
+      renderPolicyRisk(root);
       break;
     case 'settings':
       renderSettings(root);
@@ -103,7 +138,7 @@ function renderCurrentPage(): void {
 function navigateTo(page: PageId): void {
   state.currentPage = page;
   renderCurrentPage();
-  if (page === 'rules_logs' && state.rulesLogsTab === 'logs') {
+  if (page === 'logs') {
     void queryEvents().then(renderCurrentPage);
   }
 }
@@ -117,7 +152,7 @@ async function queryEvents(): Promise<void> {
   if (state.logFilterQuery) q.set('q', state.logFilterQuery);
   const page = await apiRequest<AuditEventPage>('/api/v1/admin/events?' + q.toString());
   state.eventsPage = page;
-  if (state.currentPage === 'rules_logs' && state.rulesLogsTab === 'logs') {
+  if (state.currentPage === 'logs') {
     renderCurrentPage();
   }
 }
@@ -204,7 +239,7 @@ async function refreshAll(silent = false): Promise<void> {
     if (state.riskFilterLevel) cq.set('level', state.riskFilterLevel);
     if (state.riskFilterSearch) cq.set('search', state.riskFilterSearch);
 
-    const refreshLogs = state.currentPage === 'rules_logs' && state.rulesLogsTab === 'logs' && state.logOffset === 0;
+    const refreshLogs = state.currentPage === 'logs' && state.logOffset === 0;
     const tasks: [
       Promise<OverviewPayload>,
       Promise<PolicyResponse>,
@@ -321,8 +356,7 @@ async function boot(): Promise<void> {
   });
   restartAutoRefreshTimer();
   $button('topModePill').onclick = () => {
-    state.rulesLogsTab = 'rules';
-    navigateTo('rules_logs');
+    navigateTo('policy_traffic');
   };
   $button('bannerSwitchEnforce').onclick = async () => {
     if (!state.policyDraft) return;

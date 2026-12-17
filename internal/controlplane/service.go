@@ -97,13 +97,14 @@ func NewService(cfg ServerConfig) (*Service, error) {
 		}
 	}
 
+	// Best-effort initial app DB enrichment (non-fatal if unavailable) before hydrating auth health.
+	_ = s.enricher.Refresh(ctx)
+
 	// Hydrate 24h OAuth health indicators from persisted incidents so restarts preserve error visibility.
 	if incs, errInc := st.ListIncidents(ctx, "", 200); errInc == nil && len(incs) > 0 {
+		s.enrichIncidents(incs)
 		s.analyzer.HydrateAuthHealthFromIncidents(incs)
 	}
-
-	// Best-effort initial app DB enrichment (non-fatal if unavailable).
-	_ = s.enricher.Refresh(ctx)
 
 	s.rebuildSnapshotLocked()
 	s.startBackgroundLoops()
@@ -592,9 +593,32 @@ func (s *Service) ListDecisions(ctx context.Context, includeInactive bool) ([]pr
 	return s.store.ListDecisions(ctx, includeInactive)
 }
 
-// ListIncidents returns recent upstream OAuth poison/error incidents.
+// ListIncidents returns recent upstream OAuth poison/error incidents enriched with NewAPI usernames.
 func (s *Service) ListIncidents(ctx context.Context, category string, limit int) ([]upstream.Incident, error) {
-	return s.store.ListIncidents(ctx, category, limit)
+	list, err := s.store.ListIncidents(ctx, category, limit)
+	if err != nil {
+		return nil, err
+	}
+	s.enrichIncidents(list)
+	return list, nil
+}
+
+func (s *Service) enrichIncidents(list []upstream.Incident) {
+	if s.enricher == nil {
+		return
+	}
+	for i := range list {
+		cid := strings.TrimSpace(list[i].CallerID)
+		if cid == "" || cid == "anonymous" {
+			continue
+		}
+		km := strings.TrimSpace(list[i].KeyMask)
+		if km == "" || km == cid || strings.HasPrefix(km, "user:") || strings.HasPrefix(km, "key:") {
+			if _, meta, ok := s.enricher.ResolveCaller(cid); ok && meta.Username != "" {
+				list[i].KeyMask = meta.Username
+			}
+		}
+	}
 }
 
 // ListAuthHealth returns 24h upstream OAuth credential crowding and health summaries across all nodes.

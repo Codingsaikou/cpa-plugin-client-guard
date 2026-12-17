@@ -1,23 +1,10 @@
 import { closeDrawer, openDrawer } from '../components/drawer';
 import { toast } from '../components/toast';
 import { markDirty, state } from '../store/state';
-import type { LimitScope, ModelRateLimitRule, OAuthAuthHealthView, UpstreamGuardRule } from '../types/guard';
+import type { GlobalMode, LimitScope, ModelRateLimitRule, UpstreamGuardRule } from '../types/guard';
 import { esc } from '../utils/dom';
 
 const CLIENT_OPTIONS = ['claude-code', 'codex', 'gemini-cli', 'generic'];
-
-function healthBadge(h: OAuthAuthHealthView): string {
-  switch (h.health_status) {
-    case 'poisoned':
-      return '<span class="badge badge-danger">已封禁/投毒</span>';
-    case 'overloaded':
-      return '<span class="badge badge-danger">过载预警</span>';
-    case 'crowded':
-      return '<span class="badge badge-warn">偏拥挤</span>';
-    default:
-      return '<span class="badge badge-ok">健康</span>';
-  }
-}
 
 function scopeLabel(scope: LimitScope | string): string {
   switch (scope) {
@@ -30,100 +17,100 @@ function scopeLabel(scope: LimitScope | string): string {
   }
 }
 
-function incidentCategoryBadge(cat: string): string {
-  switch (cat) {
-    case 'poison':
-      return '<span class="badge badge-danger">投毒/封禁</span>';
-    case 'content_filter':
-      return '<span class="badge badge-danger">内容安全</span>';
-    case 'rate_limit':
-      return '<span class="badge badge-warn">429 限流</span>';
-    case 'client_400':
-      return '<span class="badge badge-warn">400 异常</span>';
-    default:
-      return `<span class="badge badge-neutral">${esc(cat)}</span>`;
-  }
-}
-
-export function renderUpstreams(container: HTMLElement, onRerender: () => void): void {
+export function renderPolicyTraffic(container: HTMLElement, onRerender: () => void): void {
   const pol = state.policyDraft;
   if (!pol) {
     container.innerHTML = '<div class="empty-state">策略加载中...</div>';
     return;
   }
 
+  const modeCards: Array<{ val: GlobalMode; title: string; desc: string }> = [
+    { val: 'audit', title: '仅观察模式（首周推荐）', desc: '全集群照常采集、评分与告警，但不执行任何拦截或降级，零业务风险。' },
+    { val: 'enforce', title: '拦截生效模式', desc: '命中隔离、伪造客户端、上游不匹配或模型/OAuth 限流时立即生效处置。' },
+    { val: 'bypass', title: '全局紧急旁路', desc: '一键放行全部流量，仅保留心跳状态，用于极端故障演练或排查。' },
+  ];
+
+  const knownNodes = Array.from(
+    new Set([
+      ...(state.overview?.nodes || []).map((n) => n.node_id),
+      ...Object.keys(pol.node_modes || {}),
+    ]),
+  ).sort();
+  const nodeModes = pol.node_modes || {};
+  const overrideCount = Object.keys(nodeModes).length;
+
+  const modelLimits = pol.model_rate_limits || [];
   const rules = pol.upstream_rules || {};
   const ruleEntries = Object.entries(rules).sort((a, b) => a[0].localeCompare(b[0]));
-  const modelLimits = pol.model_rate_limits || [];
-  const authHealth = state.authHealth || [];
-  const incidents = state.incidents || [];
 
   container.innerHTML = `
     <div class="card">
       <div class="card-head">
         <div>
-          <h3 class="card-title">上游 OAuth 凭证健康度与拥挤度看板（近 24h）</h3>
-          <p class="card-desc">实时监控每张 OAuth 账号的共号人数、请求强度、429 限流、并发顶满与内容安全拦截，提前发现过载号并及时拆人保号。</p>
+          <h3 class="card-title">全集群总阀门与分节点灰度覆盖</h3>
+          <p class="card-desc">控制全集群 CPA 节点生效模式，支持按单节点独立覆盖（当前策略版本 v${state.policyRev}，保存后 3 秒内广播）。</p>
         </div>
-        <span class="badge ${authHealth.some((h) => h.health_status === 'poisoned' || h.health_status === 'overloaded') ? 'badge-danger' : 'badge-ok'}">活跃凭证 ${authHealth.length} 张</span>
+        <button type="button" class="btn btn-sm" id="openWhitelistBtn">白名单与透传配置 (${(pol.whitelist_callers || []).length})</button>
       </div>
-      ${
-        authHealth.length === 0
-          ? '<div class="empty-state">近 24h 暂无 OAuth 凭证流量统计（新流量进入后自动汇总）</div>'
-          : `<div class="table-wrap"><table>
-              <thead>
-                <tr>
-                  <th>节点</th>
-                  <th>OAuth 凭证</th>
-                  <th>健康状态</th>
-                  <th>24h 共用人数</th>
-                  <th>1m / 1h / 24h 请求</th>
-                  <th>429 / 并发满 / 5xx</th>
-                  <th>内容安全 / 封号</th>
-                  <th>最近异常</th>
-                </tr>
-              </thead>
-              <tbody>
-                ${authHealth
-                  .map((h) => {
-                    const callers = h.caller_names || [];
-                    const callerPreview = callers.slice(0, 3).join(', ') + (callers.length > 3 ? ` 等 ${callers.length} 人` : '');
-                    return `<tr>
-                      <td class="mono"><strong>${esc(h.node_id)}</strong></td>
-                      <td class="mono" style="max-width:220px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${esc(h.auth_id)}">${esc(h.auth_id)}</td>
-                      <td>${healthBadge(h)}</td>
-                      <td>
-                        <strong style="color:${h.active_callers_24h >= 3 ? 'var(--warn)' : 'var(--text)'};">${h.active_callers_24h} 人</strong>
-                        ${callerPreview ? `<div style="font-size:11px;color:var(--text-3);max-width:200px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${esc(callers.join(', '))}">${esc(callerPreview)}</div>` : ''}
-                      </td>
-                      <td class="mono">${h.reqs_1m} / ${h.reqs_1h} / ${h.reqs_24h}</td>
-                      <td class="mono">
-                        <span style="color:${h.rate_limit_429_24h > 0 ? 'var(--danger)' : 'inherit'};font-weight:${h.rate_limit_429_24h > 0 ? '700' : '400'};">${h.rate_limit_429_24h}</span> /
-                        <span style="color:${h.cap_hits_24h > 0 ? 'var(--warn)' : 'inherit'};">${h.cap_hits_24h}</span> /
-                        <span style="color:${h.error_5xx_24h > 0 ? 'var(--danger)' : 'inherit'};">${h.error_5xx_24h}</span>
-                      </td>
-                      <td class="mono">
-                        <span style="color:${h.content_filter_24h > 0 ? 'var(--danger)' : 'inherit'};font-weight:${h.content_filter_24h > 0 ? '700' : '400'};">${h.content_filter_24h}</span> /
-                        <span style="color:${h.poison_count_24h > 0 ? 'var(--danger)' : 'inherit'};font-weight:${h.poison_count_24h > 0 ? '700' : '400'};">${h.poison_count_24h}</span>
-                      </td>
-                      <td style="max-width:220px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:12px;color:var(--text-3);" title="${esc(h.last_error || '')}">${esc(h.last_error || '—')}</td>
-                    </tr>`;
+      <div class="mode-grid">
+        ${modeCards
+          .map(
+            (m) => `<button type="button" class="mode-card ${pol.global_mode === m.val ? 'active' : ''}" data-set-mode="${m.val}">
+              <div class="mode-card-title">${m.title}</div>
+              <div class="mode-card-desc">${m.desc}</div>
+            </button>`,
+          )
+          .join('')}
+      </div>
+      <div style="margin-top:16px;padding:14px;border-radius:10px;border:1px solid var(--border);background:var(--surface-subtle);">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:10px;flex-wrap:wrap;">
+          <div>
+            <div style="font-size:13px;font-weight:600;color:var(--text);">分节点 / 分渠道独立模式覆盖（灰度拦截）${overrideCount > 0 ? ` <span class="badge badge-info">已覆盖 ${overrideCount} 个节点</span>` : ''}</div>
+            <div style="font-size:12px;color:var(--text-3);margin-top:2px;">未单独设置的节点自动跟随上方全局模式；全集群切「拦截生效」后建议点击右侧清空冗余覆写。</div>
+          </div>
+          ${overrideCount > 0 ? '<button type="button" class="btn btn-sm" id="clearNodeModesBtn">全部恢复跟随全局</button>' : ''}
+        </div>
+        ${
+          knownNodes.length === 0
+            ? '<div style="font-size:12px;color:var(--text-3);">暂无在线 CPA 节点</div>'
+            : `<div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(200px,1fr));gap:8px;">
+                ${knownNodes
+                  .map((nid) => {
+                    const ov: string = nodeModes[nid] || '';
+                    const borderStyle =
+                      ov === 'enforce'
+                        ? 'border-color:#fca5a5;background:#fff5f5;'
+                        : ov === 'audit'
+                          ? 'border-color:#93c5fd;background:#eff6ff;'
+                          : ov === 'bypass'
+                            ? 'border-color:#cbd5e1;background:#f8fafc;'
+                            : 'border-color:var(--border);background:#fff;';
+                    return `<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding:7px 10px;border-radius:8px;border:1px solid;${borderStyle}">
+                      <span class="mono" style="font-size:12px;font-weight:600;color:var(--text);">${esc(nid)}</span>
+                      <select data-node-mode="${esc(nid)}" style="width:auto;min-width:102px;height:28px;padding:0 6px;font-size:12px;">
+                        <option value=""${ov === '' ? ' selected' : ''}>跟随全局</option>
+                        <option value="audit"${ov === 'audit' ? ' selected' : ''}>仅观察</option>
+                        <option value="enforce"${ov === 'enforce' ? ' selected' : ''}>拦截生效</option>
+                        <option value="bypass"${ov === 'bypass' ? ' selected' : ''}>全局旁路</option>
+                      </select>
+                    </div>`;
                   })
                   .join('')}
-              </tbody>
-            </table></div>`
-      }
+              </div>`
+        }
+      </div>
     </div>
 
     <div class="card">
       <div class="card-head">
         <div>
-          <h3 class="card-title">通用按模型并发与速率闸门（model_rate_limits）</h3>
-          <p class="card-desc">支持通配符模型匹配（如 <code>claude-fable-5*</code>、<code>claude-opus-*</code>、<code>*</code>），同作用域按顺序命中首条规则；在撞上游 429 前主动温和削峰或平滑切换凭证（需节点升级至 v3.1.0）。</p>
+          <h3 class="card-title">按模型并发与速率闸门（model_rate_limits）</h3>
+          <p class="card-desc">支持通配符匹配（如 <code>claude-fable-5*</code>、<code>claude-opus-*</code>、<code>*</code>），同作用域按顺序命中首条启用规则；在撞上游 429 前主动削峰（需节点 v3.1.0+）。</p>
         </div>
         <div style="display:flex;gap:8px;flex-wrap:wrap;">
-          <button type="button" class="btn btn-sm" id="presetHeavyAuthBtn">+ 预设：重模型单号防 429</button>
-          <button type="button" class="btn btn-sm" id="presetScarceCallerBtn">+ 预设：稀缺模型单人防独占</button>
+          <button type="button" class="btn btn-sm" id="presetFableAuthBtn">+ 预设：Fable 单号防 429</button>
+          <button type="button" class="btn btn-sm" id="presetFableCallerBtn">+ 预设：Fable 单人防独占</button>
+          <button type="button" class="btn btn-sm" id="presetOpusAuthBtn">+ 预设：Opus 防洪兜底</button>
           <button type="button" class="btn btn-sm btn-primary" id="addModelLimitBtn">+ 新增模型闸门</button>
         </div>
       </div>
@@ -159,15 +146,15 @@ export function renderUpstreams(container: HTMLElement, onRerender: () => void):
     <div class="card">
       <div class="card-head">
         <div>
-          <h3 class="card-title">单 OAuth 账号兜底并发槽位保护（CPA 进程内强一致）</h3>
-          <p class="card-desc">不区分模型的外层硬并发上限；满载时自动平滑切换至池内其他账号或返回 429。</p>
+          <h3 class="card-title">单 OAuth 账号兜底并发槽位保护</h3>
+          <p class="card-desc">不区分模型的外层硬并发上限；多人共用单渠道建议设 6～8，避免正常并发工具调用撞 429。</p>
         </div>
       </div>
       <div class="form-row-3">
         <div class="field">
           <label>单 OAuth 账号最大同时在途并发</label>
           <input id="upOAuthMax" type="number" min="0" max="50" value="${pol.oauth_auth_max_concurrency}" />
-          <div class="hint">单号多用户建议设 4～6；填 0 表示仅由上方模型闸门控制</div>
+          <div class="hint">单号多用户建议设 6～8；填 0 表示仅由上方模型闸门控制</div>
         </div>
         <div class="field">
           <label>在途租约兜底超时（秒）</label>
@@ -177,8 +164,8 @@ export function renderUpstreams(container: HTMLElement, onRerender: () => void):
         <div class="field">
           <label>槽位满载时的动作</label>
           <select id="upOAuthFallback">
-            <option value="true"${pol.oauth_concurrency_fallback ? ' selected' : ''}>平滑切到同池其他 OAuth 账号（推荐）</option>
-            <option value="false"${!pol.oauth_concurrency_fallback ? ' selected' : ''}>直接返回 429 限流</option>
+            <option value="true"${pol.oauth_concurrency_fallback ? ' selected' : ''}>平滑切到同池其他 OAuth 账号（多号池推荐）</option>
+            <option value="false"${!pol.oauth_concurrency_fallback ? ' selected' : ''}>直接返回 429 限流（单号容器推荐）</option>
           </select>
         </div>
       </div>
@@ -187,10 +174,31 @@ export function renderUpstreams(container: HTMLElement, onRerender: () => void):
     <div class="card">
       <div class="card-head">
         <div>
-          <h3 class="card-title">上游渠道客户端一致性规则（防伪造 / 防错用 OAuth 池）</h3>
-          <p class="card-desc">在 CPA 选定具体上游凭证后校验真实客户端指纹，防止通用脚本或伪造客户端耗损订阅 OAuth 账号。</p>
+          <h3 class="card-title">客户端指纹准入与上游渠道一致性规则</h3>
+          <p class="card-desc">在 CPA 选定具体上游凭证后校验真实客户端指纹（Header + Body 冲突扫描），阻止脚本和伪造客户端耗损订阅 OAuth 号。</p>
         </div>
         <button type="button" class="btn btn-sm btn-primary" id="addUpstreamRuleBtn">+ 新增渠道规则</button>
+      </div>
+      <div class="form-row-3" style="margin-bottom:14px;">
+        <div class="field">
+          <label>客户端伪造检测严格度</label>
+          <select id="polDetLevel">
+            <option value="strict"${pol.detection_level === 'strict' ? ' selected' : ''}>严格（校验 Header + Body 冲突，推荐）</option>
+            <option value="standard"${pol.detection_level === 'standard' ? ' selected' : ''}>标准（校验官方 Header + UserID 格式）</option>
+            <option value="loose"${pol.detection_level === 'loose' ? ' selected' : ''}>宽松（仅 UA 前缀）</option>
+          </select>
+        </div>
+        <div class="field">
+          <label>拦截返回详情</label>
+          <select id="polErrDetail">
+            <option value="detailed"${pol.error_detail_mode === 'detailed' ? ' selected' : ''}>详细原因（便于内部排查）</option>
+            <option value="generic"${pol.error_detail_mode === 'generic' ? ' selected' : ''}>通用脱敏文案（对外推荐）</option>
+          </select>
+        </div>
+        <div class="field">
+          <label>拦截 HTTP 状态码</label>
+          <input id="polRejectCode" type="number" min="400" max="499" value="${pol.reject_status_code}" />
+        </div>
       </div>
       <div class="table-wrap"><table>
         <thead>
@@ -218,42 +226,41 @@ export function renderUpstreams(container: HTMLElement, onRerender: () => void):
         </tbody>
       </table></div>
     </div>
-
-    <div class="card">
-      <div class="card-head">
-        <div>
-          <h3 class="card-title">上游 OAuth 投毒与异常溯源（全集群汇总）</h3>
-          <p class="card-desc">实时捕获上游返回的 401/403 封号、内容安全审查、代理断连、429 限流与 5xx 异常，自动反查触发用户并推送飞书告警。</p>
-        </div>
-        <button type="button" class="btn btn-sm" id="cfgMonitorBtn">溯源与自动隔离设置</button>
-      </div>
-      ${
-        incidents.length === 0
-          ? '<div class="empty-state">近期无上游 OAuth 异常或投毒事件</div>'
-          : `<div class="table-wrap"><table>
-              <thead>
-                <tr><th>时间</th><th>节点</th><th>类别</th><th>状态码</th><th>上游渠道 / 凭证</th><th>归因用户</th><th>错误摘要</th></tr>
-              </thead>
-              <tbody>
-                ${incidents
-                  .map(
-                    (inc) => `<tr>
-                      <td class="mono">${esc(new Date(inc.timestamp).toLocaleString('zh-CN', { hour12: false }))}</td>
-                      <td class="mono">${esc(inc.node_id)}</td>
-                      <td>${incidentCategoryBadge(inc.category)}${inc.auto_isolated ? ' <span class="badge badge-danger">已隔离</span>' : ''}</td>
-                      <td class="mono">${inc.status_code}</td>
-                      <td class="mono">${esc(inc.target_provider || '—')} / ${esc(inc.target_auth_id || '—')}</td>
-                      <td class="mono">${esc(inc.caller_id || '—')}</td>
-                      <td style="max-width:320px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${esc(inc.error_summary)}">${esc(inc.error_summary)}</td>
-                    </tr>`,
-                  )
-                  .join('')}
-              </tbody>
-            </table></div>`
-      }
-    </div>
   `;
 
+  // Mode & node_modes bindings
+  container.querySelectorAll<HTMLButtonElement>('[data-set-mode]').forEach((btn) => {
+    btn.onclick = () => {
+      pol.global_mode = btn.dataset.setMode as GlobalMode;
+      markDirty();
+      onRerender();
+    };
+  });
+  container.querySelectorAll<HTMLSelectElement>('[data-node-mode]').forEach((sel) => {
+    sel.onchange = () => {
+      const nid = sel.dataset.nodeMode || '';
+      if (!nid) return;
+      if (!pol.node_modes) pol.node_modes = {};
+      const val = sel.value as GlobalMode | '';
+      if (!val) {
+        delete pol.node_modes[nid];
+      } else {
+        pol.node_modes[nid] = val;
+      }
+      markDirty();
+      onRerender();
+    };
+  });
+  const clearNmBtn = container.querySelector('#clearNodeModesBtn') as HTMLButtonElement | null;
+  if (clearNmBtn) {
+    clearNmBtn.onclick = () => {
+      pol.node_modes = {};
+      markDirty();
+      onRerender();
+    };
+  }
+
+  // OAuth concurrency & detection bindings
   (container.querySelector('#upOAuthMax') as HTMLInputElement).onchange = (e) => {
     pol.oauth_auth_max_concurrency = Math.max(0, Number((e.target as HTMLInputElement).value) || 0);
     markDirty();
@@ -266,7 +273,63 @@ export function renderUpstreams(container: HTMLElement, onRerender: () => void):
     pol.oauth_concurrency_fallback = (e.target as HTMLSelectElement).value === 'true';
     markDirty();
   };
+  (container.querySelector('#polDetLevel') as HTMLSelectElement).onchange = (e) => {
+    pol.detection_level = (e.target as HTMLSelectElement).value as typeof pol.detection_level;
+    markDirty();
+  };
+  (container.querySelector('#polErrDetail') as HTMLSelectElement).onchange = (e) => {
+    pol.error_detail_mode = (e.target as HTMLSelectElement).value as typeof pol.error_detail_mode;
+    markDirty();
+  };
+  (container.querySelector('#polRejectCode') as HTMLInputElement).onchange = (e) => {
+    pol.reject_status_code = Number((e.target as HTMLInputElement).value) || 403;
+    markDirty();
+  };
 
+  // Model rate limits presets & CRUD
+  const addPreset = (rule: ModelRateLimitRule): void => {
+    pol.model_rate_limits = pol.model_rate_limits || [];
+    pol.model_rate_limits.push(rule);
+    markDirty();
+    onRerender();
+    toast(`已加入「${rule.name}」草稿，点击底部保存即广播生效`, 'ok');
+  };
+  (container.querySelector('#presetFableAuthBtn') as HTMLButtonElement).onclick = () =>
+    addPreset({
+      id: 'fable-oauth-' + Date.now().toString(36),
+      name: '稀缺模型单号防 429 保护',
+      model_pattern: 'claude-fable-5*',
+      scope: 'per_oauth_auth',
+      enabled: true,
+      max_concurrency: 4,
+      max_rpm: 15,
+      max_rph: 200,
+      fallback_on_exceed: true,
+    });
+  (container.querySelector('#presetFableCallerBtn') as HTMLButtonElement).onclick = () =>
+    addPreset({
+      id: 'fable-caller-' + Date.now().toString(36),
+      name: '稀缺模型单人防独占',
+      model_pattern: 'claude-fable-5*',
+      scope: 'per_caller',
+      enabled: true,
+      max_concurrency: 3,
+      max_rpm: 10,
+      max_rph: 80,
+      fallback_on_exceed: false,
+    });
+  (container.querySelector('#presetOpusAuthBtn') as HTMLButtonElement).onclick = () =>
+    addPreset({
+      id: 'opus-oauth-' + Date.now().toString(36),
+      name: '主力 Opus 防洪兜底',
+      model_pattern: 'claude-opus-*',
+      scope: 'per_oauth_auth',
+      enabled: true,
+      max_concurrency: 6,
+      max_rpm: 35,
+      max_rph: 600,
+      fallback_on_exceed: true,
+    });
   (container.querySelector('#addModelLimitBtn') as HTMLButtonElement).onclick = () =>
     openModelLimitDrawer(
       -1,
@@ -275,50 +338,13 @@ export function renderUpstreams(container: HTMLElement, onRerender: () => void):
         model_pattern: 'claude-fable-5*',
         scope: 'per_oauth_auth',
         enabled: true,
-        max_concurrency: 2,
-        max_rpm: 12,
-        max_rph: 150,
+        max_concurrency: 4,
+        max_rpm: 15,
+        max_rph: 200,
         fallback_on_exceed: true,
       },
       onRerender,
     );
-
-  (container.querySelector('#presetHeavyAuthBtn') as HTMLButtonElement).onclick = () => {
-    pol.model_rate_limits = pol.model_rate_limits || [];
-    pol.model_rate_limits.push({
-      id: 'heavy-oauth-' + Date.now().toString(36),
-      name: '重模型单号防 429 保护',
-      model_pattern: 'claude-fable-5*,claude-opus-*',
-      scope: 'per_oauth_auth',
-      enabled: true,
-      max_concurrency: 3,
-      max_rpm: 15,
-      max_rph: 200,
-      fallback_on_exceed: true,
-    });
-    markDirty();
-    onRerender();
-    toast('已加入「重模型单号防 429 保护」草稿，点击底部保存即广播生效', 'ok');
-  };
-
-  (container.querySelector('#presetScarceCallerBtn') as HTMLButtonElement).onclick = () => {
-    pol.model_rate_limits = pol.model_rate_limits || [];
-    pol.model_rate_limits.push({
-      id: 'scarce-caller-' + Date.now().toString(36),
-      name: '稀缺模型单人防独占',
-      model_pattern: 'claude-fable-5*',
-      scope: 'per_caller',
-      enabled: true,
-      max_concurrency: 1,
-      max_rpm: 6,
-      max_rph: 60,
-      fallback_on_exceed: false,
-    });
-    markDirty();
-    onRerender();
-    toast('已加入「稀缺模型单人防独占」草稿，点击底部保存即广播生效', 'ok');
-  };
-
   container.querySelectorAll<HTMLButtonElement>('[data-edit-mrl]').forEach((btn) => {
     btn.onclick = () => {
       const idx = Number(btn.dataset.editMrl);
@@ -337,9 +363,9 @@ export function renderUpstreams(container: HTMLElement, onRerender: () => void):
     };
   });
 
+  // Upstream rules CRUD
   (container.querySelector('#addUpstreamRuleBtn') as HTMLButtonElement).onclick = () =>
     openUpstreamRuleDrawer('', { credential_scope: 'oauth_only', allowed_clients: ['claude-code'], action: 'reject' }, onRerender);
-
   container.querySelectorAll<HTMLButtonElement>('[data-edit-prov]').forEach((btn) => {
     btn.onclick = () => {
       const prov = btn.dataset.editProv || '';
@@ -358,7 +384,7 @@ export function renderUpstreams(container: HTMLElement, onRerender: () => void):
     };
   });
 
-  (container.querySelector('#cfgMonitorBtn') as HTMLButtonElement).onclick = () => openMonitorDrawer();
+  (container.querySelector('#openWhitelistBtn') as HTMLButtonElement).onclick = () => openWhitelistDrawer(onRerender);
 }
 
 function openModelLimitDrawer(idx: number, rule: ModelRateLimitRule, onRerender: () => void): void {
@@ -372,7 +398,7 @@ function openModelLimitDrawer(idx: number, rule: ModelRateLimitRule, onRerender:
     </div>
     <div class="field">
       <label>模型匹配通配符（支持 * / ?，多个用英文逗号分隔）</label>
-      <input id="mrlPattern" type="text" value="${esc(rule.model_pattern)}" placeholder="claude-fable-5*,claude-opus-*" />
+      <input id="mrlPattern" type="text" value="${esc(rule.model_pattern)}" placeholder="claude-fable-5*" />
       <div class="hint">同作用域下按列表顺序匹配第一条启用规则；填 <code>*</code> 可作为兜底规则</div>
     </div>
     <div class="field">
@@ -389,7 +415,7 @@ function openModelLimitDrawer(idx: number, rule: ModelRateLimitRule, onRerender:
       <div class="field"><label>每小时 RPH（0=不限）</label><input id="mrlRph" type="number" min="0" value="${rule.max_rph}" /></div>
     </div>
     <div class="field">
-      <label><input id="mrlFb" type="checkbox" ${rule.fallback_on_exceed ? 'checked' : ''} /> 仅对「单 OAuth 凭证」生效：超限时优先平滑切换同池其他凭证（无备用号则返回 429）</label>
+      <label><input id="mrlFb" type="checkbox" ${rule.fallback_on_exceed ? 'checked' : ''} /> 仅对「单 OAuth 凭证」生效：超限时优先切换同池其他凭证（无备用号则返回 429）</label>
     </div>
     <div class="field">
       <label><input id="mrlEn" type="checkbox" ${rule.enabled ? 'checked' : ''} /> 启用此规则</label>
@@ -497,43 +523,46 @@ function openUpstreamRuleDrawer(prov: string, rule: UpstreamGuardRule, onRerende
   };
 }
 
-function openMonitorDrawer(): void {
+function openWhitelistDrawer(onRerender: () => void): void {
   const pol = state.policyDraft;
   if (!pol) return;
-  const m = pol.upstream_monitor;
   const body = `
-    <div class="field"><label><input id="umEn" type="checkbox" ${m.enabled ? 'checked' : ''} /> 启用上游 OAuth 投毒与异常溯源</label></div>
-    <div class="field"><label><input id="umAlert" type="checkbox" ${m.alert_on_poison ? 'checked' : ''} /> 命中封号、代理故障、内容安全或 429/5xx 时推送飞书告警</label></div>
-    <div class="field"><label><input id="umIso" type="checkbox" ${m.auto_isolate_enabled ? 'checked' : ''} /> 命中投毒或频繁 400 时在 CPA 侧自动临时隔离始作俑者</label></div>
-    <div class="form-row-2">
-      <div class="field"><label>400 错误隔离阈值（次）</label><input id="umTh" type="number" min="1" value="${m.isolate_threshold_400}" /></div>
-      <div class="field"><label>统计时间窗口（分钟）</label><input id="umWin" type="number" min="1" value="${m.isolate_window_minutes}" /></div>
-    </div>
-    <div class="field"><label>CPA 自动临时隔离时长（分钟）</label><input id="umDur" type="number" min="5" value="${m.isolate_duration_minutes}" /></div>
     <div class="field">
-      <label>投毒判定关键词（每行一个，命中即标红并溯源）</label>
-      <textarea id="umKw" rows="5">${esc((m.poison_keywords || []).join('\n'))}</textarea>
+      <label>免检白名单调用方（每行一个，支持 <code>user:42</code> 或 <code>key:xxxx</code>）</label>
+      <textarea id="wlCallers" rows="5" placeholder="user:1">${esc((pol.whitelist_callers || []).join('\n'))}</textarea>
+    </div>
+    <div class="field">
+      <label>云机房 CIDR 列表（命中加 +20 反代风险分，每行一个 CIDR）</label>
+      <textarea id="wlCIDRs" rows="4" placeholder="198.51.100.0/24">${esc((pol.anti_proxy.datacenter_cidrs || []).join('\n'))}</textarea>
+    </div>
+    <div class="field">
+      <label>调用方身份透传 Header 优先级（每行一个）</label>
+      <textarea id="wlCallerHdrs" rows="3">${esc((pol.caller_id_headers || ['X-Guard-Caller-Id']).join('\n'))}</textarea>
+    </div>
+    <div class="field">
+      <label>客户端真实 IP Header 优先级（每行一个）</label>
+      <textarea id="wlIPHdrs" rows="3">${esc((pol.trusted_ip_headers || ['X-Guard-Real-IP', 'CF-Connecting-IP', 'X-Real-IP', 'X-Forwarded-For']).join('\n'))}</textarea>
     </div>
   `;
   openDrawer(
-    '上游 OAuth 溯源设置',
+    '白名单与接入透传配置',
     body,
-    '<button type="button" class="btn" id="umCancel">取消</button><button type="button" class="btn btn-primary" id="umSave">应用到草稿</button>',
+    '<button type="button" class="btn" id="wlCancel">取消</button><button type="button" class="btn btn-primary" id="wlSave">应用到草稿</button>',
   );
-  (document.getElementById('umCancel') as HTMLButtonElement).onclick = closeDrawer;
-  (document.getElementById('umSave') as HTMLButtonElement).onclick = () => {
-    m.enabled = (document.getElementById('umEn') as HTMLInputElement).checked;
-    m.alert_on_poison = (document.getElementById('umAlert') as HTMLInputElement).checked;
-    m.auto_isolate_enabled = (document.getElementById('umIso') as HTMLInputElement).checked;
-    m.isolate_threshold_400 = Math.max(1, Number((document.getElementById('umTh') as HTMLInputElement).value) || 3);
-    m.isolate_window_minutes = Math.max(1, Number((document.getElementById('umWin') as HTMLInputElement).value) || 5);
-    m.isolate_duration_minutes = Math.max(5, Number((document.getElementById('umDur') as HTMLInputElement).value) || 10);
-    m.poison_keywords = (document.getElementById('umKw') as HTMLTextAreaElement).value
-      .split('\n')
-      .map((s) => s.trim())
-      .filter(Boolean);
+  (document.getElementById('wlCancel') as HTMLButtonElement).onclick = closeDrawer;
+  (document.getElementById('wlSave') as HTMLButtonElement).onclick = () => {
+    const parseLines = (id: string): string[] =>
+      (document.getElementById(id) as HTMLTextAreaElement).value
+        .split('\n')
+        .map((s) => s.trim())
+        .filter(Boolean);
+    pol.whitelist_callers = parseLines('wlCallers');
+    pol.anti_proxy.datacenter_cidrs = parseLines('wlCIDRs');
+    pol.caller_id_headers = parseLines('wlCallerHdrs');
+    pol.trusted_ip_headers = parseLines('wlIPHdrs');
     markDirty();
     closeDrawer();
-    toast('已更新上游溯源设置，请保存生效', 'ok');
+    onRerender();
+    toast('已更新白名单与透传配置，请保存生效', 'ok');
   };
 }

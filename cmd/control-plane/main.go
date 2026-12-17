@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/Codingsaikou/cpa-plugin-client-guard/internal/controlplane"
+	"github.com/Codingsaikou/cpa-plugin-client-guard/internal/domain/config"
 	"github.com/Codingsaikou/cpa-plugin-client-guard/web"
 )
 
@@ -33,7 +34,7 @@ func main() {
 
 	errCh := make(chan error, 1)
 	go func() {
-		log.Printf("INFO guard-control-plane v3.0.0 listening on %s (store=%s trust_proxy_auth=%v)", cfg.ListenAddr, svc.Overview().StoreDriver, cfg.TrustProxyAuth)
+		log.Printf("INFO guard-control-plane v%s listening on %s (store=%s trust_proxy_auth=%v)", config.PluginVersion, cfg.ListenAddr, svc.Overview().StoreDriver, cfg.TrustProxyAuth)
 		if errListen := httpServer.ListenAndServe(); errListen != nil && errListen != http.ErrServerClosed {
 			errCh <- errListen
 		}

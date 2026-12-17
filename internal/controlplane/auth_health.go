@@ -160,6 +160,15 @@ func (a *Analyzer) HydrateAuthHealthFromIncidents(incidents []upstream.Incident)
 			inc.NodeID, inc.TargetProvider, inc.TargetAuthID, inc.TargetAuthType,
 			inc.Category, inc.ErrorSummary, inc.Timestamp,
 		)
+		if inc.CallerID != "" && inc.CallerID != "anonymous" && isOAuthAuthRef(inc.TargetAuthID, inc.TargetAuthType) {
+			st := a.getOrCreateAuthHealthLocked(inc.NodeID, inc.TargetProvider, inc.TargetAuthID, inc.Timestamp)
+			if existing, exists := st.callers[inc.CallerID]; !exists || inc.Timestamp.After(existing.lastSeen) {
+				st.callers[inc.CallerID] = authCallerSeen{
+					display:  nonEmpty(inc.KeyMask, inc.CallerID),
+					lastSeen: inc.Timestamp,
+				}
+			}
+		}
 	}
 }
 

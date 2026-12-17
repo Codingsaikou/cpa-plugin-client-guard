@@ -1,4 +1,17 @@
-export type PageId = 'dashboard' | 'risk' | 'upstreams' | 'rules_logs' | 'settings';
+export type PageId =
+  | 'dashboard'
+  | 'upstreams_monitor'
+  | 'risk'
+  | 'logs'
+  | 'policy_traffic'
+  | 'policy_risk'
+  | 'settings';
+
+export interface NavActions {
+  goPage: (page: PageId) => void;
+  goLogsForQuery: (q: string) => void;
+  goRiskForSearch: (q: string) => void;
+}
 
 export type GlobalMode = 'audit' | 'enforce' | 'bypass';
 

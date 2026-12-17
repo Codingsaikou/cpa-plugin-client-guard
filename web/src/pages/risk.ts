@@ -3,7 +3,7 @@ import { closeDrawer, openDrawer } from '../components/drawer';
 import { openConfirm } from '../components/modal';
 import { toast } from '../components/toast';
 import { state } from '../store/state';
-import type { CallerProfileView } from '../types/guard';
+import type { CallerProfileView, NavActions } from '../types/guard';
 import { esc } from '../utils/dom';
 
 function levelBadge(c: CallerProfileView): string {
@@ -27,7 +27,7 @@ function levelBadge(c: CallerProfileView): string {
   }
 }
 
-export function renderRisk(container: HTMLElement, onRefresh: () => Promise<void>): void {
+export function renderRisk(container: HTMLElement, onRefresh: () => Promise<void>, nav: NavActions): void {
   const newapiReady = Boolean(state.overview?.newapi_configured);
   const rows = state.callers;
 
@@ -70,7 +70,7 @@ export function renderRisk(container: HTMLElement, onRefresh: () => Promise<void
               <tbody>
                 ${rows
                   .map(
-                    (c, idx) => `<tr>
+                    (c, idx) => `<tr class="clickable" data-risk-row="${idx}">
                       <td>
                         <div><strong>${esc(c.username || c.caller_display)}</strong>${c.user_group ? ` <span class="badge badge-neutral">${esc(c.user_group)}</span>` : ''}</div>
                         <div class="mono" style="font-size:11px;color:var(--text-3);">${esc(c.caller_id)}${c.user_id ? ` · uid=${c.user_id}` : ''}${c.last_ip ? ` · ${esc(c.last_ip)}` : ''}</div>
@@ -103,15 +103,22 @@ export function renderRisk(container: HTMLElement, onRefresh: () => Promise<void
     if (e.key === 'Enter') void applyFilter();
   };
 
+  container.querySelectorAll<HTMLElement>('[data-risk-row]').forEach((row) => {
+    row.onclick = () => {
+      const c = rows[Number(row.dataset.riskRow)];
+      if (c) openCallerDrawer(c, newapiReady, onRefresh, nav);
+    };
+  });
   container.querySelectorAll<HTMLButtonElement>('[data-risk-idx]').forEach((btn) => {
-    btn.onclick = () => {
+    btn.onclick = (e) => {
+      e.stopPropagation();
       const c = rows[Number(btn.dataset.riskIdx)];
-      if (c) openCallerDrawer(c, newapiReady, onRefresh);
+      if (c) openCallerDrawer(c, newapiReady, onRefresh, nav);
     };
   });
 }
 
-function openCallerDrawer(c: CallerProfileView, newapiReady: boolean, onRefresh: () => Promise<void>): void {
+function openCallerDrawer(c: CallerProfileView, newapiReady: boolean, onRefresh: () => Promise<void>, nav: NavActions): void {
   const isBanned = Boolean(c.decision?.active && c.decision.action === 'block');
   const isDegraded = Boolean(c.decision?.active && c.decision.action === 'degrade');
 
@@ -165,6 +172,7 @@ function openCallerDrawer(c: CallerProfileView, newapiReady: boolean, onRefresh:
       <button type="button" class="btn btn-sm" id="actDegrade">CPA 降级避让 OAuth</button>
       ${isBanned || isDegraded ? '<button type="button" class="btn btn-sm btn-primary" id="actUnban">解除 CPA 隔离/降级</button>' : ''}
       <button type="button" class="btn btn-sm" id="actReset">清零风险历史</button>
+      <button type="button" class="btn btn-sm" id="actViewLogs">查看该用户审计日志 →</button>
     </div>
 
     <div style="padding:12px;border-radius:10px;border:1px solid #fecaca;background:#fff5f5;">
@@ -209,6 +217,13 @@ function openCallerDrawer(c: CallerProfileView, newapiReady: boolean, onRefresh:
   if (unb) unb.onclick = () => runAction('unban', 0, '管理员手动解封', '已解除 CPA 侧隔离/降级');
   const rst = document.getElementById('actReset');
   if (rst) rst.onclick = () => runAction('reset', 0, '管理员清零历史', '已清零该用户风险历史');
+  const viewLogs = document.getElementById('actViewLogs');
+  if (viewLogs) {
+    viewLogs.onclick = () => {
+      closeDrawer();
+      nav.goLogsForQuery(c.username || c.caller_display || c.caller_id);
+    };
+  }
 
   const btnDisable = document.getElementById('actNewAPIDisable');
   if (btnDisable && c.user_id) {

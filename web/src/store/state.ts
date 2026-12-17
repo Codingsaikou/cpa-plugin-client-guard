@@ -25,7 +25,10 @@ export interface AppState {
   eventsPage: AuditEventPage;
   riskFilterLevel: string;
   riskFilterSearch: string;
-  rulesLogsTab: 'rules' | 'logs';
+  healthFilterStatus: string;
+  healthFilterSearch: string;
+  incidentFilterCat: string;
+  incidentFilterSearch: string;
   logFilterNode: string;
   logFilterAction: string;
   logFilterQuery: string;
@@ -49,7 +52,10 @@ export const state: AppState = {
   eventsPage: { events: [], total: 0, limit: 50, offset: 0 },
   riskFilterLevel: '',
   riskFilterSearch: '',
-  rulesLogsTab: 'rules',
+  healthFilterStatus: '',
+  healthFilterSearch: '',
+  incidentFilterCat: '',
+  incidentFilterSearch: '',
   logFilterNode: '',
   logFilterAction: '',
   logFilterQuery: '',
