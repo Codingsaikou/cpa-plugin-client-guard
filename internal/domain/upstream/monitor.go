@@ -137,6 +137,14 @@ func ClassifyFailure(cfg *config.CompiledConfig, statusCode int, authType, errMs
 
 func isContentFilterError(errLower string) bool {
 	for _, kw := range []string{
+		"claude refusal",
+		"cyber safeguards",
+		"safeguards flagged",
+		"reasoning_extraction",
+		"violate anthropic",
+		"terms of service restrictions",
+		"cyber verification program",
+		"blocked by content filtering",
 		"content filtering policy",
 		"output blocked by content",
 		"content_policy_violation",

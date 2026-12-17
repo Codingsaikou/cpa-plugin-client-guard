@@ -568,19 +568,33 @@ func TestAuthHealthContentFilterAndNodeOfflineRecovery(t *testing.T) {
 			TargetAuthID: "claude-test.json", TargetAuthType: "oauth",
 			ErrorSummary: `{"type":"error","error":{"type":"invalid_request_error","message":"Output blocked by content filtering policy"}}`,
 		},
+		{
+			Kind: protocol.EventKindCompletion, NodeID: "cpa-d", Timestamp: now.Add(4 * time.Second),
+			RequestID: "req-4", CallerID: "user:26", CallerDisplay: "dongdong_internal",
+			StatusCode: 400, Outcome: "failed", TargetProvider: "claude",
+			TargetAuthID: "claude-test.json", TargetAuthType: "oauth",
+			ErrorSummary: `claude refusal (cyber): Cyber safeguards flagged this message. If this is legitimate security work, you can apply for the Cyber Verification Program.`,
+		},
+		{
+			Kind: protocol.EventKindCompletion, NodeID: "cpa-d", Timestamp: now.Add(5 * time.Second),
+			RequestID: "req-5", CallerID: "user:26", CallerDisplay: "dongdong_internal",
+			StatusCode: 400, Outcome: "failed", TargetProvider: "claude",
+			TargetAuthID: "claude-test.json", TargetAuthType: "oauth",
+			ErrorSummary: `claude refusal (reasoning_extraction): This request was blocked as it seems to violate Anthropic's Terms of Service restrictions on reverse engineering.`,
+		},
 	})
 
 	health := svc.ListAuthHealth()
 	if len(health) != 1 {
 		t.Fatalf("expected 1 oauth auth health entry, got %d", len(health))
 	}
-	if health[0].ActiveCallers24h != 3 || health[0].ContentFilter24h != 1 || health[0].HealthStatus != AuthHealthOverloaded {
+	if health[0].ActiveCallers24h != 3 || health[0].ContentFilter24h != 3 || health[0].HealthStatus != AuthHealthOverloaded {
 		t.Fatalf("unexpected auth health: %+v", health[0])
 	}
 
 	callers := svc.ListCallers("", "dongdong", 5)
-	if len(callers) != 1 || callers[0].RiskScore < 25 {
-		t.Fatalf("expected content safety risk score >=25 for dongdong, got %+v", callers)
+	if len(callers) != 1 || callers[0].RiskScore < 75 {
+		t.Fatalf("expected content safety risk score >=75 for 3 refusal hits, got %+v", callers)
 	}
 
 	// 2. Test node offline (>60s) and recovery Feishu alerts via controllable clock.
