@@ -41,6 +41,8 @@ type AuditEventFilter struct {
 type AuditEventPage struct {
 	Events []protocol.TelemetryEvent `json:"events"`
 	Total  int64                     `json:"total"`
+	Limit  int                       `json:"limit"`
+	Offset int                       `json:"offset"`
 	Nodes  []string                  `json:"nodes"`
 }
 
@@ -450,8 +452,8 @@ func (s *Store) QueryAuditEvents(ctx context.Context, f AuditEventFilter) (Audit
 		args = append(args, f.SinceMs)
 	}
 	if f.Query != "" {
-		like := "%" + f.Query + "%"
-		conds = append(conds, "(caller_id LIKE ? OR client_ip LIKE ? OR rule LIKE ? OR raw_json LIKE ?)")
+		like := "%" + strings.ToLower(f.Query) + "%"
+		conds = append(conds, "(LOWER(caller_id) LIKE ? OR LOWER(client_ip) LIKE ? OR LOWER(rule) LIKE ? OR LOWER(raw_json) LIKE ?)")
 		args = append(args, like, like, like, like)
 	}
 	where := ""
@@ -494,7 +496,7 @@ func (s *Store) QueryAuditEvents(ctx context.Context, f AuditEventFilter) (Audit
 			}
 		}
 	}
-	return AuditEventPage{Events: events, Total: total, Nodes: nodes}, nil
+	return AuditEventPage{Events: events, Total: total, Limit: f.Limit, Offset: f.Offset, Nodes: nodes}, nil
 }
 
 // SaveIncident persists one upstream OAuth incident.

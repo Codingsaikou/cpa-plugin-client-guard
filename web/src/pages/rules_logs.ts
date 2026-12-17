@@ -337,29 +337,42 @@ function openWhitelistDrawer(onRerender: () => void): void {
 
 function renderLogsView(container: HTMLElement, onQueryEvents: () => Promise<void>): void {
   const page = state.eventsPage;
-  const nodes = state.overview?.nodes || [];
+  const pageLimit = page.limit > 0 ? page.limit : 50;
+  const pageOffset = typeof page.offset === 'number' && Number.isFinite(page.offset) ? page.offset : state.logOffset;
+  const totalPages = Math.max(1, Math.ceil((page.total || 0) / pageLimit));
+  const currentPageNum = Math.min(totalPages, Math.floor(pageOffset / pageLimit) + 1);
+  const hasFilters = Boolean(state.logFilterNode || state.logFilterAction || state.logFilterQuery);
+  const nodes = Array.from(
+    new Set([
+      ...(state.overview?.nodes || []).map((n) => n.node_id),
+      ...(page.nodes || []),
+    ]),
+  ).sort();
   container.innerHTML = `
     <div class="card">
       <div class="card-head">
         <div>
           <h3 class="card-title">全集群拦截与审计日志</h3>
-          <p class="card-desc">持久化存储于控制面数据库，支持跨所有 CPA 节点统一检索与导出</p>
+          <p class="card-desc">持久化存储于控制面数据库，支持跨所有 CPA 节点统一检索与导出（大小写不敏感）</p>
         </div>
         <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
           <select id="logNodeSel" style="width:120px;">
             <option value="">全部节点</option>
-            ${nodes.map((n) => `<option value="${esc(n.node_id)}"${state.logFilterNode === n.node_id ? ' selected' : ''}>${esc(n.node_id)}</option>`).join('')}
+            ${nodes.map((nid) => `<option value="${esc(nid)}"${state.logFilterNode === nid ? ' selected' : ''}>${esc(nid)}</option>`).join('')}
           </select>
           <select id="logActSel" style="width:130px;">
             <option value="">全部动作</option>
             <option value="reject"${state.logFilterAction === 'reject' ? ' selected' : ''}>拒绝拦截</option>
+            <option value="rate_limit"${state.logFilterAction === 'rate_limit' ? ' selected' : ''}>429 限流</option>
             <option value="fallback"${state.logFilterAction === 'fallback' ? ' selected' : ''}>平滑回退</option>
             <option value="audit"${state.logFilterAction === 'audit' ? ' selected' : ''}>仅记录</option>
             <option value="upstream_poison"${state.logFilterAction === 'upstream_poison' ? ' selected' : ''}>上游投毒</option>
+            <option value="upstream_content_filter"${state.logFilterAction === 'upstream_content_filter' ? ' selected' : ''}>内容安全</option>
             <option value="upstream_error"${state.logFilterAction === 'upstream_error' ? ' selected' : ''}>上游异常</option>
           </select>
           <input id="logQueryInp" type="text" placeholder="搜索用户 / IP / 原因..." value="${esc(state.logFilterQuery)}" style="width:190px;" />
           <button type="button" class="btn btn-sm btn-primary" id="logSearchBtn">查询</button>
+          ${hasFilters ? '<button type="button" class="btn btn-sm" id="logResetBtn">重置</button>' : ''}
           <button type="button" class="btn btn-sm" id="logExportCsv">导出 CSV</button>
           <button type="button" class="btn btn-sm" id="logExportJsonl">导出 JSONL</button>
         </div>
@@ -381,7 +394,7 @@ function renderLogsView(container: HTMLElement, onQueryEvents: () => Promise<voi
                       <td class="mono">${esc(ev.caller_display || ev.caller_id || '—')}</td>
                       <td>${esc(ev.detected_client || '—')}${ev.spoofed ? ' <span class="badge badge-danger">伪造</span>' : ''}</td>
                       <td class="mono">${esc(ev.provider || '—')}</td>
-                      <td><span class="badge ${ev.action === 'reject' || ev.action === 'upstream_poison' ? 'badge-danger' : ev.action === 'fallback' || ev.action === 'audit' ? 'badge-warn' : 'badge-neutral'}">${esc(ev.action || ev.kind)}</span></td>
+                      <td><span class="badge ${ev.action === 'reject' || ev.action === 'rate_limit' || ev.action === 'upstream_poison' || ev.action === 'upstream_content_filter' ? 'badge-danger' : ev.action === 'fallback' || ev.action === 'audit' ? 'badge-warn' : 'badge-neutral'}">${esc(ev.action || ev.kind)}</span></td>
                       <td style="max-width:260px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${esc(ev.reason || ev.error_summary || '')}">${esc(ev.reason || ev.error_summary || '—')}</td>
                       <td><button type="button" class="btn btn-sm btn-ghost" data-ev-idx="${idx}">详情</button></td>
                     </tr>`,
@@ -390,10 +403,10 @@ function renderLogsView(container: HTMLElement, onQueryEvents: () => Promise<voi
               </tbody>
             </table></div>
             <div style="display:flex;justify-content:space-between;align-items:center;margin-top:12px;font-size:13px;color:var(--text-3);">
-              <span>共 ${page.total} 条记录（当前第 ${page.offset + 1} ~ ${Math.min(page.offset + page.events.length, page.total)} 条）</span>
+              <span>共 ${page.total} 条记录 · 第 ${currentPageNum} / ${totalPages} 页（第 ${pageOffset + 1} ~ ${Math.min(pageOffset + page.events.length, page.total)} 条）</span>
               <div style="display:flex;gap:8px;">
-                <button type="button" class="btn btn-sm" id="logPrevBtn" ${page.offset <= 0 ? 'disabled' : ''}>上一页</button>
-                <button type="button" class="btn btn-sm" id="logNextBtn" ${page.offset + page.limit >= page.total ? 'disabled' : ''}>下一页</button>
+                <button type="button" class="btn btn-sm" id="logPrevBtn" ${pageOffset <= 0 ? 'disabled' : ''}>上一页</button>
+                <button type="button" class="btn btn-sm" id="logNextBtn" ${pageOffset + pageLimit >= page.total ? 'disabled' : ''}>下一页</button>
               </div>
             </div>`
       }
@@ -420,25 +433,53 @@ function renderLogsView(container: HTMLElement, onQueryEvents: () => Promise<voi
     state.logFilterAction = (container.querySelector('#logActSel') as HTMLSelectElement).value;
     state.logFilterQuery = (container.querySelector('#logQueryInp') as HTMLInputElement).value.trim();
     state.logOffset = 0;
-    await onQueryEvents();
+    try {
+      await onQueryEvents();
+    } catch (err) {
+      toast(err instanceof Error ? err.message : '查询日志失败', 'err');
+    }
   };
-  (container.querySelector('#logSearchBtn') as HTMLButtonElement).onclick = doSearch;
+  (container.querySelector('#logNodeSel') as HTMLSelectElement).onchange = () => void doSearch();
+  (container.querySelector('#logActSel') as HTMLSelectElement).onchange = () => void doSearch();
+  (container.querySelector('#logSearchBtn') as HTMLButtonElement).onclick = () => void doSearch();
   (container.querySelector('#logQueryInp') as HTMLInputElement).onkeydown = (e) => {
     if (e.key === 'Enter') void doSearch();
   };
+  const resetBtn = container.querySelector('#logResetBtn') as HTMLButtonElement | null;
+  if (resetBtn) {
+    resetBtn.onclick = async () => {
+      state.logFilterNode = '';
+      state.logFilterAction = '';
+      state.logFilterQuery = '';
+      state.logOffset = 0;
+      try {
+        await onQueryEvents();
+      } catch (err) {
+        toast(err instanceof Error ? err.message : '重置失败', 'err');
+      }
+    };
+  }
 
   const prev = container.querySelector('#logPrevBtn') as HTMLButtonElement | null;
   if (prev) {
     prev.onclick = async () => {
-      state.logOffset = Math.max(0, state.logOffset - page.limit);
-      await onQueryEvents();
+      state.logOffset = Math.max(0, pageOffset - pageLimit);
+      try {
+        await onQueryEvents();
+      } catch (err) {
+        toast(err instanceof Error ? err.message : '翻页失败', 'err');
+      }
     };
   }
   const next = container.querySelector('#logNextBtn') as HTMLButtonElement | null;
   if (next) {
     next.onclick = async () => {
-      state.logOffset = state.logOffset + page.limit;
-      await onQueryEvents();
+      state.logOffset = pageOffset + pageLimit;
+      try {
+        await onQueryEvents();
+      } catch (err) {
+        toast(err instanceof Error ? err.message : '翻页失败', 'err');
+      }
     };
   }
 

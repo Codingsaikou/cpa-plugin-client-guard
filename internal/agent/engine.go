@@ -80,13 +80,14 @@ type cachedAuthMeta struct {
 // Engine is the ultra-thin, fail-open data-plane agent running inside each CPA process.
 // It contains zero SQL drivers, zero risk-scoring state, and zero heavy UI bundles.
 type Engine struct {
-	startedAt time.Time
-	nowFunc   func() time.Time
-	host      HostGateway
-	pluginID  atomic.Value
-	cfg       atomic.Pointer[AgentConfig]
-	snap      atomic.Pointer[CompiledSnapshot]
-	leases    *OAuthLeasePool
+	startedAt    time.Time
+	nowFunc      func() time.Time
+	host         HostGateway
+	pluginID     atomic.Value
+	cfg          atomic.Pointer[AgentConfig]
+	snap         atomic.Pointer[CompiledSnapshot]
+	leases       *OAuthLeasePool
+	modelLimiter *ModelLimiter
 
 	shipperMu sync.Mutex
 	shipper   *Shipper
@@ -109,12 +110,13 @@ func NewEngine(host HostGateway, nowFunc func() time.Time) *Engine {
 	}
 	now := nowFunc()
 	e := &Engine{
-		startedAt: now,
-		nowFunc:   nowFunc,
-		host:      host,
-		leases:    NewOAuthLeasePool(nowFunc),
-		reqCache:  make(map[string]*pendingReq),
-		authCache: make(map[string]cachedAuthMeta),
+		startedAt:    now,
+		nowFunc:      nowFunc,
+		host:         host,
+		leases:       NewOAuthLeasePool(nowFunc),
+		modelLimiter: NewModelLimiter(nowFunc),
+		reqCache:     make(map[string]*pendingReq),
+		authCache:    make(map[string]cachedAuthMeta),
 	}
 	e.pluginID.Store(config.PluginDisplayName)
 	defCfg := DefaultAgentConfig()
@@ -403,16 +405,65 @@ func (e *Engine) EvaluateAfterAuth(req InterceptRequest) InterceptOutcome {
 		}
 	}
 
-	// 3. Per-OAuth-account in-flight concurrency slot guard.
-	if isOAuth && snap.Raw.OAuthAuthMaxConcurrency > 0 && authID != "" {
-		ttl := time.Duration(snap.Raw.OAuthLeaseTTLSeconds) * time.Second
-		if ttl <= 0 {
-			ttl = 5 * time.Minute
+	// 3. Generic per-model concurrency & RPM/RPH gates (per_caller / per_oauth_auth / per_node).
+	ttl := time.Duration(snap.Raw.OAuthLeaseTTLSeconds) * time.Second
+	if ttl <= 0 {
+		ttl = 5 * time.Minute
+	}
+	modelName := strings.TrimSpace(req.Model)
+	if modelName == "" {
+		modelName = strings.TrimSpace(st.requestedModel)
+	}
+	if len(snap.Raw.ModelRateLimits) > 0 && modelName != "" {
+		mDec := e.modelLimiter.EvaluateAndAcquire(
+			req.RequestID, modelName, st.callerID, authID, cfg.NodeID,
+			isOAuth, st.whitelisted, snap.Raw.ModelRateLimits, ttl,
+			mode == config.GlobalModeEnforce,
+		)
+		if mDec.Exceeded {
+			if mode == config.GlobalModeEnforce {
+				hdrs := rateLimitHeaders()
+				if mDec.RetryAfterSeconds > 0 {
+					hdrs.Set("Retry-After", fmt.Sprintf("%d", mDec.RetryAfterSeconds))
+				}
+				if mDec.Fallback {
+					e.totalFallbacks.Add(1)
+					e.enqueueEvent(e.buildTelemetryEvent(protocol.EventKindRequest, req.RequestID, req.TraceID, st, config.ActionFallback, mDec.Reason, false))
+					return InterceptOutcome{
+						Terminate:      true,
+						TerminateScope: "credential",
+						StatusCode:     http.StatusTooManyRequests,
+						ResponseHeader: hdrs,
+						ResponseBody:   policy.BuildRateLimitResponseBody(req.SourceFormat, snap.Raw.ErrorDetailMode, mDec.Reason),
+					}
+				}
+				st.localRejected = true
+				e.totalBlocked.Add(1)
+				e.enqueueEvent(e.buildTelemetryEvent(protocol.EventKindBlock, req.RequestID, req.TraceID, st, config.ActionRateLimit, mDec.Reason, true))
+				return InterceptOutcome{
+					Terminate:      true,
+					StatusCode:     http.StatusTooManyRequests,
+					ResponseHeader: hdrs,
+					ResponseBody:   policy.BuildRateLimitResponseBody(req.SourceFormat, snap.Raw.ErrorDetailMode, mDec.Reason),
+				}
+			}
+			e.totalAudited.Add(1)
+			e.enqueueEvent(e.buildTelemetryEvent(protocol.EventKindRequest, req.RequestID, req.TraceID, st, config.ActionAudit, "audit(model_limit): "+mDec.Reason, false))
+			// Continue to acquire outer OAuth lease so total in-flight tracking stays accurate, then return.
+			if isOAuth && snap.Raw.OAuthAuthMaxConcurrency > 0 && authID != "" {
+				_, _ = e.leases.TryAcquire(req.RequestID, authID, snap.Raw.OAuthAuthMaxConcurrency, ttl)
+			}
+			return InterceptOutcome{}
 		}
+	}
+
+	// 4. Outer per-OAuth-account in-flight concurrency slot guard.
+	if isOAuth && snap.Raw.OAuthAuthMaxConcurrency > 0 && authID != "" {
 		okLease, cur := e.leases.TryAcquire(req.RequestID, authID, snap.Raw.OAuthAuthMaxConcurrency, ttl)
 		if !okLease {
 			reason := fmt.Sprintf("OAuth account %s in-flight concurrency saturated (%d/%d)", authID, cur, snap.Raw.OAuthAuthMaxConcurrency)
 			if mode == config.GlobalModeEnforce {
+				e.modelLimiter.Release(req.RequestID)
 				if snap.Raw.OAuthConcurrencyFallback {
 					e.totalFallbacks.Add(1)
 					e.enqueueEvent(e.buildTelemetryEvent(protocol.EventKindRequest, req.RequestID, req.TraceID, st, config.ActionFallback, reason, false))
@@ -449,6 +500,7 @@ func (e *Engine) EvaluateAfterAuth(req InterceptRequest) InterceptOutcome {
 // to the control plane for cross-node OAuth poison attribution.
 func (e *Engine) HandleRequestComplete(req CompletionRequest) {
 	e.leases.Release(req.RequestID)
+	e.modelLimiter.Release(req.RequestID)
 
 	st := e.popPending(req.RequestID)
 	if !e.CurrentConfig().Enabled {

@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"strings"
 	"sync"
@@ -65,7 +66,10 @@ func (d *Dispatcher) loop() {
 		case <-d.stopCh:
 			return
 		case evt := <-d.queue:
-			_, _ = d.deliver(context.Background(), evt)
+			if status, err := d.deliver(context.Background(), evt); err != nil {
+				log.Printf("WARN client-guard webhook delivery failed action=%s node=%s caller=%s status=%d err=%v",
+					evt.Action, evt.NodeID, evt.CallerID, status, err)
+			}
 		}
 	}
 }
@@ -75,7 +79,8 @@ func (d *Dispatcher) Enqueue(cfg config.AlertingConfig, evt alert.Event) bool {
 		return false
 	}
 	isUpstreamAlert := strings.HasPrefix(evt.Action, "upstream_")
-	if !isUpstreamAlert && config.RiskLevelRank(evt.RiskLevel) < config.RiskLevelRank(cfg.MinLevel) {
+	isNodeAlert := evt.Action == "node_offline" || evt.Action == "node_recovered"
+	if !isUpstreamAlert && !isNodeAlert && config.RiskLevelRank(evt.RiskLevel) < config.RiskLevelRank(cfg.MinLevel) {
 		return false
 	}
 	evt.WebhookURL = strings.TrimSpace(cfg.WebhookURL)
@@ -88,12 +93,17 @@ func (d *Dispatcher) Enqueue(cfg config.AlertingConfig, evt alert.Event) bool {
 		cooldown = 5 * time.Minute
 	}
 	dedupKey := evt.CallerID + "|" + evt.RiskLevel
-	if isUpstreamAlert {
+	if isNodeAlert {
+		dedupKey = evt.Action + "|" + evt.NodeID
+		if evt.Action == "node_recovered" {
+			cooldown = 15 * time.Second
+		}
+	} else if isUpstreamAlert {
 		tag := ""
 		if len(evt.RiskTags) > 0 {
 			tag = evt.RiskTags[0]
 		}
-		if evt.Action == "upstream_poison" || evt.Action == "upstream_poison_isolated" {
+		if evt.Action == "upstream_poison" || evt.Action == "upstream_poison_isolated" || evt.Action == "upstream_content_filter" {
 			dedupKey = evt.Action + "|" + evt.CallerID + "|" + evt.TargetAuthID
 		} else {
 			dedupKey = evt.Action + "|" + evt.NodeID + "|" + evt.TargetAuthID + "|" + tag

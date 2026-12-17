@@ -53,6 +53,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("/api/v1/admin/decisions/action", s.withAdminAuth(s.handleDecisionAction))
 	s.mux.HandleFunc("/api/v1/admin/newapi/user-action", s.withAdminAuth(s.handleNewAPIUserAction))
 	s.mux.HandleFunc("/api/v1/admin/incidents", s.withAdminAuth(s.handleIncidents))
+	s.mux.HandleFunc("/api/v1/admin/auth-health", s.withAdminAuth(s.handleAuthHealth))
 	s.mux.HandleFunc("/api/v1/admin/policy", s.withAdminAuth(s.handlePolicy))
 	s.mux.HandleFunc("/api/v1/admin/events", s.withAdminAuth(s.handleEvents))
 	s.mux.HandleFunc("/api/v1/admin/events/export", s.withAdminAuth(s.handleEventsExport))
@@ -233,6 +234,14 @@ func (s *Server) handleNodes(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"nodes": s.svc.ListNodes()})
+}
+
+func (s *Server) handleAuthHealth(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"auth_health": s.svc.ListAuthHealth()})
 }
 
 func (s *Server) handleCallers(w http.ResponseWriter, r *http.Request) {

@@ -8,6 +8,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Codingsaikou/cpa-plugin-client-guard/internal/domain/alert"
 	"github.com/Codingsaikou/cpa-plugin-client-guard/internal/domain/config"
 	"github.com/Codingsaikou/cpa-plugin-client-guard/internal/domain/upstream"
 	"github.com/Codingsaikou/cpa-plugin-client-guard/internal/infra/alert/webhook"
@@ -23,16 +24,18 @@ type Service struct {
 	alerts   *webhook.Dispatcher
 	newapi   *NewAPIClient
 
-	mu              sync.RWMutex
-	policy          protocol.PolicyConfig
-	policyRev       int64
-	policyUpdatedBy string
-	policyUpdatedAt time.Time
-	decisions       map[string]protocol.DecisionEntry
-	nodes           map[string]protocol.NodeStatus
-	snapshotRev     int64
-	cachedSnap      protocol.RuntimeSnapshot
-	cachedSnapJSON  []byte
+	mu                 sync.RWMutex
+	policy             protocol.PolicyConfig
+	policyRev          int64
+	policyUpdatedBy    string
+	policyUpdatedAt    time.Time
+	decisions          map[string]protocol.DecisionEntry
+	nodes              map[string]protocol.NodeStatus
+	nodeOfflineAlerted map[string]bool
+	nowFunc            func() time.Time
+	snapshotRev        int64
+	cachedSnap         protocol.RuntimeSnapshot
+	cachedSnapJSON     []byte
 
 	stopCh chan struct{}
 	wg     sync.WaitGroup
@@ -45,15 +48,17 @@ func NewService(cfg ServerConfig) (*Service, error) {
 	}
 
 	s := &Service{
-		cfg:       cfg,
-		store:     st,
-		enricher:  NewAppUserEnricher(cfg.AppPGDSN),
-		analyzer:  NewAnalyzer(time.Now),
-		alerts:    webhook.NewDispatcher(time.Now),
-		newapi:    NewNewAPIClient(cfg.NewAPIBaseURL, cfg.NewAPIAdminToken, cfg.NewAPIAdminUser),
-		decisions: make(map[string]protocol.DecisionEntry),
-		nodes:     make(map[string]protocol.NodeStatus),
-		stopCh:    make(chan struct{}),
+		cfg:                cfg,
+		store:              st,
+		enricher:           NewAppUserEnricher(cfg.AppPGDSN),
+		analyzer:           NewAnalyzer(time.Now),
+		alerts:             webhook.NewDispatcher(time.Now),
+		newapi:             NewNewAPIClient(cfg.NewAPIBaseURL, cfg.NewAPIAdminToken, cfg.NewAPIAdminUser),
+		decisions:          make(map[string]protocol.DecisionEntry),
+		nodes:              make(map[string]protocol.NodeStatus),
+		nodeOfflineAlerted: make(map[string]bool),
+		nowFunc:            time.Now,
+		stopCh:             make(chan struct{}),
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -92,6 +97,11 @@ func NewService(cfg ServerConfig) (*Service, error) {
 		}
 	}
 
+	// Hydrate 24h OAuth health indicators from persisted incidents so restarts preserve error visibility.
+	if incs, errInc := st.ListIncidents(ctx, "", 200); errInc == nil && len(incs) > 0 {
+		s.analyzer.HydrateAuthHealthFromIncidents(incs)
+	}
+
 	// Best-effort initial app DB enrichment (non-fatal if unavailable).
 	_ = s.enricher.Refresh(ctx)
 
@@ -117,13 +127,17 @@ func (s *Service) startBackgroundLoops() {
 	go func() {
 		defer s.wg.Done()
 		enrichTicker := time.NewTicker(60 * time.Second)
+		livenessTicker := time.NewTicker(15 * time.Second)
 		pruneTicker := time.NewTicker(10 * time.Minute)
 		defer enrichTicker.Stop()
+		defer livenessTicker.Stop()
 		defer pruneTicker.Stop()
 		for {
 			select {
 			case <-s.stopCh:
 				return
+			case <-livenessTicker.C:
+				s.checkNodeLiveness()
 			case <-enrichTicker.C:
 				_ = s.enricher.Refresh(context.Background())
 				s.expireDecisionsAndRebuild()
@@ -182,6 +196,8 @@ func (s *Service) rebuildSnapshotLocked() {
 		nodeModes[k] = v
 	}
 
+	modelLimits := append([]protocol.ModelRateLimitRule(nil), s.policy.ModelRateLimits...)
+
 	snap := protocol.RuntimeSnapshot{
 		Revision:                 s.snapshotRev,
 		GeneratedAt:              now,
@@ -194,6 +210,7 @@ func (s *Service) rebuildSnapshotLocked() {
 		OAuthAuthMaxConcurrency:  s.policy.OAuthAuthMaxConcurrency,
 		OAuthLeaseTTLSeconds:     s.policy.OAuthLeaseTTLSeconds,
 		OAuthConcurrencyFallback: s.policy.OAuthConcurrencyFallback,
+		ModelRateLimits:          modelLimits,
 		CallerIDHeaders:          s.policy.CallerIDHeaders,
 		TrustedIPHeaders:         s.policy.TrustedIPHeaders,
 		WhitelistCallers:         s.policy.WhitelistCallers,
@@ -260,19 +277,75 @@ func (s *Service) IngestEvents(ctx context.Context, events []protocol.TelemetryE
 	return protocol.IngestResponse{Accepted: len(events), Revision: rev}
 }
 
-// RecordHeartbeat updates live node status for one CPA agent.
+// RecordHeartbeat updates live node status for one CPA agent and emits a recovery alert if it was offline.
 func (s *Service) RecordHeartbeat(hb protocol.NodeHeartbeat) {
-	if strings.TrimSpace(hb.NodeID) == "" {
+	nid := strings.TrimSpace(hb.NodeID)
+	if nid == "" {
 		return
 	}
-	now := time.Now()
+	now := s.nowFunc()
+	var recoveredAlert *alert.Event
+	var polAlert config.AlertingConfig
 	s.mu.Lock()
-	s.nodes[hb.NodeID] = protocol.NodeStatus{
+	wasOffline := s.nodeOfflineAlerted[nid]
+	if wasOffline {
+		delete(s.nodeOfflineAlerted, nid)
+		polAlert = s.policy.Alerting
+		recoveredAlert = &alert.Event{
+			Timestamp:     now.UTC(),
+			PluginID:      config.PluginDisplayName,
+			NodeID:        nid,
+			CallerID:      "node:" + nid,
+			CallerDisplay: nid,
+			RiskScore:     0,
+			RiskLevel:     config.RiskLevelNormal,
+			Action:        "node_recovered",
+			Reason:        fmt.Sprintf("CPA 节点 %s 已重新上报心跳恢复在线（v%s / 模式 %s）", nid, hb.AgentVersion, hb.GlobalMode),
+		}
+	}
+	s.nodes[nid] = protocol.NodeStatus{
 		NodeHeartbeat: hb,
 		LastSeen:      now,
 		Online:        true,
 	}
 	s.mu.Unlock()
+	if recoveredAlert != nil {
+		s.alerts.Enqueue(polAlert, *recoveredAlert)
+	}
+}
+
+// checkNodeLiveness detects any previously active CPA node that stopped sending heartbeats for >60s
+// and fires a deduplicated node_offline alert.
+func (s *Service) checkNodeLiveness() {
+	const offlineAlertThreshold = 60 * time.Second
+	now := s.nowFunc()
+	var toAlert []alert.Event
+	var polAlert config.AlertingConfig
+
+	s.mu.Lock()
+	polAlert = s.policy.Alerting
+	for nid, st := range s.nodes {
+		age := now.Sub(st.LastSeen)
+		if age > offlineAlertThreshold && !s.nodeOfflineAlerted[nid] {
+			s.nodeOfflineAlerted[nid] = true
+			toAlert = append(toAlert, alert.Event{
+				Timestamp:     now.UTC(),
+				PluginID:      config.PluginDisplayName,
+				NodeID:        nid,
+				CallerID:      "node:" + nid,
+				CallerDisplay: nid,
+				RiskScore:     100,
+				RiskLevel:     config.RiskLevelBlock,
+				Action:        "node_offline",
+				Reason:        fmt.Sprintf("CPA 节点 %s 已失联 %d 秒（最后心跳: %s，版本 v%s，模式 %s），请检查容器或 Tailscale 网络", nid, int(age.Seconds()), st.LastSeen.UTC().Format(time.RFC3339), st.AgentVersion, st.GlobalMode),
+			})
+		}
+	}
+	s.mu.Unlock()
+
+	for _, evt := range toAlert {
+		s.alerts.Enqueue(polAlert, evt)
+	}
 }
 
 // ListNodes returns all known CPA nodes with live online status (< 45s heartbeat age).
@@ -322,6 +395,41 @@ func (s *Service) UpdatePolicy(ctx context.Context, next protocol.PolicyConfig, 
 	}
 	if next.UpstreamRules == nil {
 		next.UpstreamRules = map[string]protocol.UpstreamGuardRule{}
+	}
+	if len(next.ModelRateLimits) > 0 {
+		cleanLimits := make([]protocol.ModelRateLimitRule, 0, len(next.ModelRateLimits))
+		for i, r := range next.ModelRateLimits {
+			r.ModelPattern = strings.TrimSpace(r.ModelPattern)
+			if r.ModelPattern == "" {
+				continue
+			}
+			r.Name = strings.TrimSpace(r.Name)
+			r.ID = strings.TrimSpace(r.ID)
+			if r.ID == "" {
+				r.ID = fmt.Sprintf("mrl-%d", i+1)
+			}
+			switch strings.ToLower(strings.TrimSpace(r.Scope)) {
+			case protocol.LimitScopePerCaller:
+				r.Scope = protocol.LimitScopePerCaller
+			case protocol.LimitScopePerNode:
+				r.Scope = protocol.LimitScopePerNode
+			default:
+				r.Scope = protocol.LimitScopePerOAuthAuth
+			}
+			if r.MaxConcurrency < 0 {
+				r.MaxConcurrency = 0
+			}
+			if r.MaxRPM < 0 {
+				r.MaxRPM = 0
+			}
+			if r.MaxRPH < 0 {
+				r.MaxRPH = 0
+			}
+			cleanLimits = append(cleanLimits, r)
+		}
+		next.ModelRateLimits = cleanLimits
+	} else {
+		next.ModelRateLimits = nil
 	}
 	rev, errSave := s.store.SavePolicy(ctx, next, updatedBy)
 	if errSave != nil {
@@ -487,6 +595,11 @@ func (s *Service) ListDecisions(ctx context.Context, includeInactive bool) ([]pr
 // ListIncidents returns recent upstream OAuth poison/error incidents.
 func (s *Service) ListIncidents(ctx context.Context, category string, limit int) ([]upstream.Incident, error) {
 	return s.store.ListIncidents(ctx, category, limit)
+}
+
+// ListAuthHealth returns 24h upstream OAuth credential crowding and health summaries across all nodes.
+func (s *Service) ListAuthHealth() []OAuthAuthHealthView {
+	return s.analyzer.ListAuthHealthViews()
 }
 
 // QueryEvents queries persisted audit events.

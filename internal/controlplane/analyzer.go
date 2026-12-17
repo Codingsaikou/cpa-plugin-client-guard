@@ -71,32 +71,33 @@ type tokSample struct {
 }
 
 type clusterProfile struct {
-	callerID       string
-	callerDisplay  string
-	userID         int64
-	username       string
-	userGroup      string
-	tokenNames     map[string]struct{}
-	activeNodes    map[string]time.Time
-	lastClient     string
-	lastIP         string
-	lastSeen       time.Time
-	totalRequests  int64
-	blockedCount   int64
-	reqTimestamps  []time.Time
-	subnetActivity map[string]*subnetSpan
-	deviceActivity map[string]time.Time
-	uaActivity     map[string]time.Time
-	activeHours    map[int64]struct{}
-	proxyHits      []time.Time
-	datacenterHits []time.Time
-	samples        []reqSample
-	usageSamples   []tokSample
-	lastScore      int
-	lastLevel      string
-	lastTags       []string
-	lastBreakdown  []behavior.RiskSignalScore
-	lastAnomalyAt  time.Time
+	callerID          string
+	callerDisplay     string
+	userID            int64
+	username          string
+	userGroup         string
+	tokenNames        map[string]struct{}
+	activeNodes       map[string]time.Time
+	lastClient        string
+	lastIP            string
+	lastSeen          time.Time
+	totalRequests     int64
+	blockedCount      int64
+	reqTimestamps     []time.Time
+	subnetActivity    map[string]*subnetSpan
+	deviceActivity    map[string]time.Time
+	uaActivity        map[string]time.Time
+	activeHours       map[int64]struct{}
+	proxyHits         []time.Time
+	datacenterHits    []time.Time
+	contentFilterHits []time.Time
+	samples           []reqSample
+	usageSamples      []tokSample
+	lastScore         int
+	lastLevel         string
+	lastTags          []string
+	lastBreakdown     []behavior.RiskSignalScore
+	lastAnomalyAt     time.Time
 }
 
 // Analyzer aggregates telemetry events across all CPA nodes into unified caller risk profiles
@@ -105,6 +106,7 @@ type Analyzer struct {
 	mu           sync.RWMutex
 	nowFunc      func() time.Time
 	profiles     map[string]*clusterProfile
+	authHealth   map[string]*oauthAuthHealthState
 	reqToCaller  map[string]string // req_id/trace_id -> canonical callerID
 	byClient     map[string]int64
 	totalEvents  int64
@@ -124,6 +126,7 @@ func NewAnalyzer(nowFunc func() time.Time) *Analyzer {
 	return &Analyzer{
 		nowFunc:     nowFunc,
 		profiles:    make(map[string]*clusterProfile),
+		authHealth:  make(map[string]*oauthAuthHealthState),
 		reqToCaller: make(map[string]string),
 		byClient:    make(map[string]int64),
 		whitelist:   make(map[string]struct{}),
@@ -220,6 +223,8 @@ func (a *Analyzer) ProcessEvent(ev protocol.TelemetryEvent, pol protocol.PolicyC
 			out.AuditEvent = &evCopy
 		}
 
+		a.recordAuthHealthRequestLocked(ev, canonicalID, nonEmpty(meta.Username, ev.CallerDisplay, canonicalID), now)
+
 		if canonicalID != "anonymous" && !isWhitelisted {
 			p := a.getOrCreateProfileLocked(canonicalID, ev, meta, enriched, now)
 			p.totalRequests++
@@ -234,6 +239,8 @@ func (a *Analyzer) ProcessEvent(ev protocol.TelemetryEvent, pol protocol.PolicyC
 		}
 
 	case protocol.EventKindUsage:
+		a.recordAuthHealthRequestLocked(ev, canonicalID, nonEmpty(meta.Username, ev.CallerDisplay, canonicalID), now)
+
 		if canonicalID != "anonymous" && !isWhitelisted {
 			p := a.getOrCreateProfileLocked(canonicalID, ev, meta, enriched, now)
 			// CPA v8.0.80 populates both CachedTokens and CacheReadTokens for Codex/Gemini,
@@ -308,14 +315,34 @@ func (a *Analyzer) ProcessEvent(ev protocol.TelemetryEvent, pol protocol.PolicyC
 			}
 
 			out.Incident = &inc
+			a.recordAuthHealthIncidentLocked(
+				ev.NodeID, inc.TargetProvider, inc.TargetAuthID, inc.TargetAuthType,
+				inc.Category, inc.ErrorSummary, inc.Timestamp,
+			)
 			evAudit := ev
-			if inc.Category == upstream.CategoryPoison {
+			switch inc.Category {
+			case upstream.CategoryPoison:
 				evAudit.EffectiveAction = "upstream_poison"
-			} else {
+			case upstream.CategoryContentFilter:
+				evAudit.EffectiveAction = "upstream_content_filter"
+			default:
 				evAudit.EffectiveAction = "upstream_error"
 			}
 			evAudit.Reason = inc.ErrorSummary
 			out.AuditEvent = &evAudit
+
+			// Content safety / Usage Policy rejections are strong signals for Safeguards account_on_hold:
+			// attribute directly to the caller's 24h risk score so operators spot repeat triggers early.
+			if inc.Category == upstream.CategoryContentFilter && canonicalID != "anonymous" && !isWhitelisted {
+				p := a.getOrCreateProfileLocked(canonicalID, ev, meta, enriched, now)
+				p.contentFilterHits = append(p.contentFilterHits, now)
+				p.contentFilterHits = pruneWindow(p.contentFilterHits, now, 24*time.Hour)
+				dec, _ := a.recomputeRiskLocked(p, pol, ev.NodeID, now)
+				if out.NewDecision == nil && dec != nil {
+					out.NewDecision = dec
+				}
+				out.ChangedCallerID = canonicalID
+			}
 
 			if pol.UpstreamMonitor.AlertOnPoison {
 				if inc.Category == upstream.CategoryPoison {
@@ -343,6 +370,28 @@ func (a *Analyzer) ProcessEvent(ev protocol.TelemetryEvent, pol protocol.PolicyC
 						UpstreamModel:  inc.UpstreamModel,
 						AutoIsolated:   shouldIsolate,
 						Reason:         fmt.Sprintf("上游凭证 %s/%s (%s) 触发 HTTP %d [%s]: %s", inc.TargetProvider, inc.TargetAuthID, inc.TargetAuthType, inc.StatusCode, inc.Category, inc.ErrorSummary),
+					}
+				} else if inc.Category == upstream.CategoryContentFilter {
+					out.AlertEvent = &alert.Event{
+						Timestamp:      inc.Timestamp,
+						PluginID:       config.PluginDisplayName,
+						NodeID:         ev.NodeID,
+						CallerID:       canonicalID,
+						CallerDisplay:  nonEmpty(meta.Username, ev.CallerDisplay, canonicalID),
+						ClientIP:       ev.ClientIP,
+						DetectedClient: string(ev.DetectedClient),
+						RiskScore:      95,
+						RiskLevel:      config.RiskLevelBlock,
+						RiskTags:       []string{"content_safety_violation"},
+						Action:         "upstream_content_filter",
+						TargetProvider: inc.TargetProvider,
+						TargetAuthID:   inc.TargetAuthID,
+						TargetAuthType: inc.TargetAuthType,
+						TraceID:        ev.TraceID,
+						StatusCode:     inc.StatusCode,
+						UpstreamModel:  inc.UpstreamModel,
+						AutoIsolated:   shouldIsolate,
+						Reason:         fmt.Sprintf("用户触发上游内容安全/Usage Policy 审查 (%s/%s HTTP %d): %s", inc.TargetProvider, inc.TargetAuthID, inc.StatusCode, inc.ErrorSummary),
 					}
 				} else {
 					actionName := "upstream_error"
@@ -587,6 +636,16 @@ func (a *Analyzer) recomputeRiskLocked(p *clusterProfile, pol protocol.PolicyCon
 				break
 			}
 		}
+	}
+
+	// 4. Upstream content safety / Usage Policy rejections in 24h window.
+	p.contentFilterHits = pruneWindow(p.contentFilterHits, now, 24*time.Hour)
+	if len(p.contentFilterHits) > 0 {
+		pts := len(p.contentFilterHits) * 25
+		if pts > 75 {
+			pts = 75
+		}
+		addScore("content_safety_violation", pts, fmt.Sprintf("24h 内触发 %d 次上游内容安全 / Usage Policy 拦截", len(p.contentFilterHits)))
 	}
 
 	if score > 100 {

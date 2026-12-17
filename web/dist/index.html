@@ -4,12 +4,12 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Client Guard v3 · 全集群风控控制台</title>
-  <script type="module" crossorigin>(function(){const a=document.createElement("link").relList;if(a&&a.supports&&a.supports("modulepreload"))return;for(const n of document.querySelectorAll('link[rel="modulepreload"]'))l(n);new MutationObserver(n=>{for(const c of n)if(c.type==="childList")for(const i of c.addedNodes)i.tagName==="LINK"&&i.rel==="modulepreload"&&l(i)}).observe(document,{childList:!0,subtree:!0});function t(n){const c={};return n.integrity&&(c.integrity=n.integrity),n.referrerPolicy&&(c.referrerPolicy=n.referrerPolicy),n.crossOrigin==="use-credentials"?c.credentials="include":n.crossOrigin==="anonymous"?c.credentials="omit":c.credentials="same-origin",c}function l(n){if(n.ep)return;n.ep=!0;const c=t(n);fetch(n.href,c)}})();const M="cg_v3_admin_token";let f=null,C=null;function Z(){const e=window.location.pathname||"/";if(e.endsWith("/"))return e.slice(0,-1);const a=e.lastIndexOf("/");return a>0?e.slice(0,a):""}function D(){try{return sessionStorage.getItem(M)||""}catch{return""}}function O(e){try{const a=e.trim();a?sessionStorage.setItem(M,a):sessionStorage.removeItem(M)}catch{}}class ee extends Error{constructor(a="需要管理员鉴权"){super(a),this.name="UnauthorizedError"}}async function L(e=!1){return!e&&f&&f.token&&f.expiresAtMs-Date.now()>3e4?f:C||(C=(async()=>{try{const a=async o=>{const b={Accept:"application/json"};return o&&(b["X-Auth-Session"]=o),fetch("/api/user/auth/refresh",{method:"POST",credentials:"same-origin",cache:"no-store",headers:b})};let t=await a((f==null?void 0:f.sid)||""),l=await t.text();if(!t.ok&&(f!=null&&f.sid)&&l.includes("AUTH_SESSION_MISMATCH")&&(t=await a(""),l=await t.text()),!t.ok||!l)return f=null,null;const n=JSON.parse(l),c=n.data&&typeof n.data=="object"?n.data:n,i=typeof c.access_token=="string"?c.access_token.trim():"",p=c.user&&typeof c.user=="object"?c.user:null,u=c.session&&typeof c.session=="object"?c.session:null;if(!i||p&&typeof p.role=="number"&&p.role<10)return f=null,null;let r=Date.now()+5*6e4;const v=c.access_expires_at;return typeof v=="number"&&Number.isFinite(v)&&(r=v>1e12?v:v*1e3),f={token:i,expiresAtMs:r,sid:typeof(u==null?void 0:u.sid)=="string"?u.sid:"",username:typeof(p==null?void 0:p.username)=="string"?p.username:""},f}catch{return f=null,null}finally{C=null}})(),C)}async function x(e,a={}){const l=Z()+(e.startsWith("/")?e:"/"+e);let n=a.tokenOverride!==void 0?a.tokenOverride:D();if(!n){const r=await L(!1);r!=null&&r.token&&(n=r.token)}const c={Accept:"application/json"};n&&(c.Authorization="Bearer "+n),a.body!==void 0&&(c["Content-Type"]="application/json");const i=await fetch(l,{method:a.method||"GET",headers:c,credentials:"same-origin",body:a.body!==void 0?JSON.stringify(a.body):void 0});if(i.status===401&&!a._retried&&!a.tokenOverride&&!D()){const r=await L(!0);if(r!=null&&r.token)return x(e,{...a,_retried:!0})}if(i.status===401)throw new ee("尚未检测到有效的 NewAPI 管理员登录态，请先登录管理后台");const p=await i.text();let u={};if(p)try{u=JSON.parse(p)}catch{if(!i.ok)throw new Error(p.slice(0,200))}if(!i.ok){const r=typeof u.error=="string"?u.error:`请求失败 (HTTP ${i.status})`;throw new Error(r)}return u}function ue(e){const a=Z(),t=new URLSearchParams(e);return`${a}/api/v1/admin/events/export?${t.toString()}`}async function G(e,a){const t=ue(e);let l=D();if(!l){const r=await L(!1);r!=null&&r.token&&(l=r.token)}const n={};l&&(n.Authorization="Bearer "+l);const c=await fetch(t,{method:"GET",headers:n,credentials:"same-origin"});if(!c.ok)throw new Error(`导出失败 (HTTP ${c.status})`);const i=await c.blob(),p=URL.createObjectURL(i),u=document.createElement("a");u.href=p,u.download=a,document.body.appendChild(u),u.click(),u.remove(),URL.revokeObjectURL(p)}function pe(e){return document.getElementById(e)}function m(e){const a=document.getElementById(e);if(!a)throw new Error(`Missing required element #${e}`);return a}function J(e){return m(e)}function y(e){return m(e)}function d(e){return String(e??"").replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;")}function q(e){return JSON.parse(JSON.stringify(e))}function B(e,a,t){m("drawerTitle").textContent=e,m("drawerBody").innerHTML=a;const l=m("drawerFoot");l.innerHTML=t!==void 0?t:'<button type="button" class="btn" id="drawerCancelDefault">关闭</button>',l.classList.toggle("hidden",t==="");const n=pe("drawerCancelDefault");n&&(n.onclick=_),m("drawerBackdrop").classList.add("open"),m("drawer").classList.add("open"),m("drawer").setAttribute("aria-hidden","false")}function _(){m("drawerBackdrop").classList.remove("open"),m("drawer").classList.remove("open"),m("drawer").setAttribute("aria-hidden","true")}function te(){return m("drawer").classList.contains("open")}function ve(){m("drawerBackdrop").onclick=_,m("drawerCloseBtn").onclick=_}function g(e,a="ok"){const t=m("toastStack"),l=document.createElement("div");l.className="toast-item toast-"+a;const n=a==="err"?'<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#dc2626" stroke-width="2.2"><circle cx="12" cy="12" r="10"/><line x1="15" y1="9" x2="9" y2="15"/><line x1="9" y1="9" x2="15" y2="15"/></svg>':a==="warn"?'<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#d97706" stroke-width="2.2"><path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>':'<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#059669" stroke-width="2.2"><path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"/><polyline points="22 4 12 14.01 9 11.01"/></svg>';l.innerHTML=n+"<span>"+d(e)+"</span>",t.appendChild(l),window.setTimeout(()=>{l.style.opacity="0",l.style.transition="opacity .2s",window.setTimeout(()=>l.remove(),220)},3200)}function Q(e){m("modalTitle").innerHTML=(e.danger?'<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#dc2626" stroke-width="2.2"><path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>':'<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#2563eb" stroke-width="2.2"><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg>')+"<span>"+d(e.title)+"</span>",m("modalContent").innerHTML=e.html||d(e.message||"");const a=e.danger?"btn btn-danger":"btn btn-primary";m("modalFoot").innerHTML='<button type="button" class="btn" id="modalCancelBtn">'+d(e.cancelText||"取消")+'</button><button type="button" class="'+a+'" id="modalOkBtn">'+d(e.okText||"确认")+"</button>",m("modalWrap").classList.remove("hidden"),y("modalCancelBtn").onclick=F,y("modalOkBtn").onclick=async()=>{const t=y("modalOkBtn");t.disabled=!0;try{e.onConfirm&&await e.onConfirm(),F()}catch(l){g(l instanceof Error?l.message:"操作失败","err"),t.disabled=!1}}}function F(){m("modalWrap").classList.add("hidden")}function ae(){return!m("modalWrap").classList.contains("hidden")}function me(){const e=m("modalWrap");e.addEventListener("click",a=>{a.target===e&&F()})}const s={currentPage:"dashboard",focusNode:"",embedMode:!1,overview:null,policy:null,policyDraft:null,policyRev:0,policyUpdatedBy:"",policyUpdatedAt:"",callers:[],incidents:[],eventsPage:{events:[],total:0,limit:50,offset:0},riskFilterLevel:"",riskFilterSearch:"",rulesLogsTab:"rules",logFilterNode:"",logFilterAction:"",logFilterQuery:"",logOffset:0,dirty:!1};let P=null;function be(e){P=e}function ge(e,a,t,l){s.policy=q(e),s.dirty||(s.policyDraft=q(e)),s.policyRev=a,s.policyUpdatedBy=t,s.policyUpdatedAt=l}function h(){s.dirty=!0,P&&P()}function he(){s.policy&&(s.policyDraft=q(s.policy)),s.dirty=!1,P&&P()}function fe(){s.dirty=!1,P&&P()}function ye(e){if(!e)return"—";const a=new Date(e);return Number.isNaN(a.getTime())?e:a.toLocaleString("zh-CN",{hour12:!1})}function _e(e,a){const t=s.overview;if(!t){e.innerHTML='<div class="empty-state">正在加载全集群数据...</div>';return}const l=t.nodes||[],n=t.by_client||{},c=Object.entries(n).sort((v,o)=>o[1]-v[1]),i=c.reduce((v,[,o])=>v+o,0)||1,p=s.callers.filter(v=>v.risk_score>0||v.decision).slice(0,6);e.innerHTML=`
+  <script type="module" crossorigin>(function(){const a=document.createElement("link").relList;if(a&&a.supports&&a.supports("modulepreload"))return;for(const r of document.querySelectorAll('link[rel="modulepreload"]'))l(r);new MutationObserver(r=>{for(const u of r)if(u.type==="childList")for(const c of u.addedNodes)c.tagName==="LINK"&&c.rel==="modulepreload"&&l(c)}).observe(document,{childList:!0,subtree:!0});function t(r){const u={};return r.integrity&&(u.integrity=r.integrity),r.referrerPolicy&&(u.referrerPolicy=r.referrerPolicy),r.crossOrigin==="use-credentials"?u.credentials="include":r.crossOrigin==="anonymous"?u.credentials="omit":u.credentials="same-origin",u}function l(r){if(r.ep)return;r.ep=!0;const u=t(r);fetch(r.href,u)}})();const D="cg_v3_admin_token";let y=null,L=null;function ee(){const e=window.location.pathname||"/";if(e.endsWith("/"))return e.slice(0,-1);const a=e.lastIndexOf("/");return a>0?e.slice(0,a):""}function R(){try{return sessionStorage.getItem(D)||""}catch{return""}}function F(e){try{const a=e.trim();a?sessionStorage.setItem(D,a):sessionStorage.removeItem(D)}catch{}}class te extends Error{constructor(a="需要管理员鉴权"){super(a),this.name="UnauthorizedError"}}async function O(e=!1){return!e&&y&&y.token&&y.expiresAtMs-Date.now()>3e4?y:L||(L=(async()=>{try{const a=async n=>{const h={Accept:"application/json"};return n&&(h["X-Auth-Session"]=n),fetch("/api/user/auth/refresh",{method:"POST",credentials:"same-origin",cache:"no-store",headers:h})};let t=await a((y==null?void 0:y.sid)||""),l=await t.text();if(!t.ok&&(y!=null&&y.sid)&&l.includes("AUTH_SESSION_MISMATCH")&&(t=await a(""),l=await t.text()),!t.ok||!l)return y=null,null;const r=JSON.parse(l),u=r.data&&typeof r.data=="object"?r.data:r,c=typeof u.access_token=="string"?u.access_token.trim():"",b=u.user&&typeof u.user=="object"?u.user:null,s=u.session&&typeof u.session=="object"?u.session:null;if(!c||b&&typeof b.role=="number"&&b.role<10)return y=null,null;let d=Date.now()+5*6e4;const p=u.access_expires_at;return typeof p=="number"&&Number.isFinite(p)&&(d=p>1e12?p:p*1e3),y={token:c,expiresAtMs:d,sid:typeof(s==null?void 0:s.sid)=="string"?s.sid:"",username:typeof(b==null?void 0:b.username)=="string"?b.username:""},y}catch{return y=null,null}finally{L=null}})(),L)}async function $(e,a={}){const l=ee()+(e.startsWith("/")?e:"/"+e);let r=a.tokenOverride!==void 0?a.tokenOverride:R();if(!r){const d=await O(!1);d!=null&&d.token&&(r=d.token)}const u={Accept:"application/json"};r&&(u.Authorization="Bearer "+r),a.body!==void 0&&(u["Content-Type"]="application/json");const c=await fetch(l,{method:a.method||"GET",headers:u,credentials:"same-origin",body:a.body!==void 0?JSON.stringify(a.body):void 0});if(c.status===401&&!a._retried&&!a.tokenOverride&&!R()){const d=await O(!0);if(d!=null&&d.token)return $(e,{...a,_retried:!0})}if(c.status===401)throw new te("尚未检测到有效的 NewAPI 管理员登录态，请先登录管理后台");const b=await c.text();let s={};if(b)try{s=JSON.parse(b)}catch{if(!c.ok)throw new Error(b.slice(0,200))}if(!c.ok){const d=typeof s.error=="string"?s.error:`请求失败 (HTTP ${c.status})`;throw new Error(d)}return s}function ue(e){const a=ee(),t=new URLSearchParams(e);return`${a}/api/v1/admin/events/export?${t.toString()}`}async function G(e,a){const t=ue(e);let l=R();if(!l){const d=await O(!1);d!=null&&d.token&&(l=d.token)}const r={};l&&(r.Authorization="Bearer "+l);const u=await fetch(t,{method:"GET",headers:r,credentials:"same-origin"});if(!u.ok)throw new Error(`导出失败 (HTTP ${u.status})`);const c=await u.blob(),b=URL.createObjectURL(c),s=document.createElement("a");s.href=b,s.download=a,document.body.appendChild(s),s.click(),s.remove(),URL.revokeObjectURL(b)}function ve(e){return document.getElementById(e)}function m(e){const a=document.getElementById(e);if(!a)throw new Error(`Missing required element #${e}`);return a}function Q(e){return m(e)}function w(e){return m(e)}function o(e){return String(e??"").replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;")}function j(e){return JSON.parse(JSON.stringify(e))}function E(e,a,t){m("drawerTitle").textContent=e,m("drawerBody").innerHTML=a;const l=m("drawerFoot");l.innerHTML=t!==void 0?t:'<button type="button" class="btn" id="drawerCancelDefault">关闭</button>',l.classList.toggle("hidden",t==="");const r=ve("drawerCancelDefault");r&&(r.onclick=_),m("drawerBackdrop").classList.add("open"),m("drawer").classList.add("open"),m("drawer").setAttribute("aria-hidden","false")}function _(){m("drawerBackdrop").classList.remove("open"),m("drawer").classList.remove("open"),m("drawer").setAttribute("aria-hidden","true")}function ae(){return m("drawer").classList.contains("open")}function me(){m("drawerBackdrop").onclick=_,m("drawerCloseBtn").onclick=_}function g(e,a="ok"){const t=m("toastStack"),l=document.createElement("div");l.className="toast-item toast-"+a;const r=a==="err"?'<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#dc2626" stroke-width="2.2"><circle cx="12" cy="12" r="10"/><line x1="15" y1="9" x2="9" y2="15"/><line x1="9" y1="9" x2="15" y2="15"/></svg>':a==="warn"?'<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#d97706" stroke-width="2.2"><path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>':'<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#059669" stroke-width="2.2"><path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"/><polyline points="22 4 12 14.01 9 11.01"/></svg>';l.innerHTML=r+"<span>"+o(e)+"</span>",t.appendChild(l),window.setTimeout(()=>{l.style.opacity="0",l.style.transition="opacity .2s",window.setTimeout(()=>l.remove(),220)},3200)}function J(e){m("modalTitle").innerHTML=(e.danger?'<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#dc2626" stroke-width="2.2"><path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>':'<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#2563eb" stroke-width="2.2"><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg>')+"<span>"+o(e.title)+"</span>",m("modalContent").innerHTML=e.html||o(e.message||"");const a=e.danger?"btn btn-danger":"btn btn-primary";m("modalFoot").innerHTML='<button type="button" class="btn" id="modalCancelBtn">'+o(e.cancelText||"取消")+'</button><button type="button" class="'+a+'" id="modalOkBtn">'+o(e.okText||"确认")+"</button>",m("modalWrap").classList.remove("hidden"),w("modalCancelBtn").onclick=H,w("modalOkBtn").onclick=async()=>{const t=w("modalOkBtn");t.disabled=!0;try{e.onConfirm&&await e.onConfirm(),H()}catch(l){g(l instanceof Error?l.message:"操作失败","err"),t.disabled=!1}}}function H(){m("modalWrap").classList.add("hidden")}function se(){return!m("modalWrap").classList.contains("hidden")}function be(){const e=m("modalWrap");e.addEventListener("click",a=>{a.target===e&&H()})}const i={currentPage:"dashboard",focusNode:"",embedMode:!1,overview:null,policy:null,policyDraft:null,policyRev:0,policyUpdatedBy:"",policyUpdatedAt:"",callers:[],incidents:[],authHealth:[],eventsPage:{events:[],total:0,limit:50,offset:0},riskFilterLevel:"",riskFilterSearch:"",rulesLogsTab:"rules",logFilterNode:"",logFilterAction:"",logFilterQuery:"",logOffset:0,dirty:!1};let B=null;function he(e){B=e}function ge(e,a,t,l){i.policy=j(e),i.dirty||(i.policyDraft=j(e)),i.policyRev=a,i.policyUpdatedBy=t,i.policyUpdatedAt=l}function f(){i.dirty=!0,B&&B()}function fe(){i.policy&&(i.policyDraft=j(i.policy)),i.dirty=!1,B&&B()}function ye(){i.dirty=!1,B&&B()}function _e(e){if(!e)return"—";const a=new Date(e);return Number.isNaN(a.getTime())?e:a.toLocaleString("zh-CN",{hour12:!1})}function xe(e,a){const t=i.overview;if(!t){e.innerHTML='<div class="empty-state">正在加载全集群数据...</div>';return}const l=t.nodes||[],r=t.by_client||{},u=Object.entries(r).sort((p,n)=>n[1]-p[1]),c=u.reduce((p,[,n])=>p+n,0)||1,b=i.callers.filter(p=>p.risk_score>0||p.decision).slice(0,6);e.innerHTML=`
     <div class="kpi-grid">
       <div class="kpi-card">
         <div class="kpi-label">在线 CPA 节点</div>
         <div class="kpi-val">${t.online_nodes} <span style="font-size:14px;color:var(--text-3);font-weight:500;">/ ${l.length}</span></div>
-        <div class="kpi-sub">快照版本 rev-${t.snapshot_revision} · 存储 ${d(t.store_driver)}</div>
+        <div class="kpi-sub">快照版本 rev-${t.snapshot_revision} · 存储 ${o(t.store_driver)}</div>
       </div>
       <div class="kpi-card">
         <div class="kpi-label">集群拦截 / 放行</div>
@@ -51,16 +51,16 @@
                 </tr>
               </thead>
               <tbody>
-                ${l.map(v=>{var o,b;return`<tr${s.focusNode&&s.focusNode===v.node_id?' style="background:#eff6ff;"':""}>
-                      <td><strong>${d(v.node_id)}</strong></td>
-                      <td><span class="badge ${v.online?"badge-ok":"badge-danger"}">${v.online?"在线":"离线"}</span></td>
-                      <td class="mono">v${d(v.agent_version)}</td>
-                      <td><span class="badge ${v.global_mode==="enforce"?"badge-danger":v.global_mode==="bypass"?"badge-neutral":"badge-warn"}">${v.global_mode==="enforce"?"拦截生效":v.global_mode==="bypass"?"旁路":"仅观察"}</span>${(b=(o=s.policy)==null?void 0:o.node_modes)!=null&&b[v.node_id]?' <span class="badge badge-info" title="该节点启用了独立模式覆盖">独立</span>':""}</td>
-                      <td class="mono">rev-${v.snapshot_revision}${v.snapshot_revision<t.snapshot_revision?' <span style="color:var(--warn);">(同步中)</span>':""}</td>
-                      <td class="mono">${v.in_flight_oauth}</td>
-                      <td class="mono">${v.total_requests} / ${v.total_blocked}</td>
-                      <td class="mono" style="color:${v.dropped_events>0?"var(--warn)":"var(--text-3)"};">${v.dropped_events}</td>
-                      <td class="mono">${d(ye(v.last_seen))}</td>
+                ${l.map(p=>{var n,h;return`<tr${i.focusNode&&i.focusNode===p.node_id?' style="background:#eff6ff;"':""}>
+                      <td><strong>${o(p.node_id)}</strong></td>
+                      <td><span class="badge ${p.online?"badge-ok":"badge-danger"}">${p.online?"在线":"离线"}</span></td>
+                      <td class="mono">v${o(p.agent_version)}</td>
+                      <td><span class="badge ${p.global_mode==="enforce"?"badge-danger":p.global_mode==="bypass"?"badge-neutral":"badge-warn"}">${p.global_mode==="enforce"?"拦截生效":p.global_mode==="bypass"?"旁路":"仅观察"}</span>${(h=(n=i.policy)==null?void 0:n.node_modes)!=null&&h[p.node_id]?' <span class="badge badge-info" title="该节点启用了独立模式覆盖">独立</span>':""}</td>
+                      <td class="mono">rev-${p.snapshot_revision}${p.snapshot_revision<t.snapshot_revision?' <span style="color:var(--warn);">(同步中)</span>':""}</td>
+                      <td class="mono">${p.in_flight_oauth}</td>
+                      <td class="mono">${p.total_requests} / ${p.total_blocked}</td>
+                      <td class="mono" style="color:${p.dropped_events>0?"var(--warn)":"var(--text-3)"};">${p.dropped_events}</td>
+                      <td class="mono">${o(_e(p.last_seen))}</td>
                     </tr>`}).join("")}
               </tbody>
             </table></div>`}
@@ -75,14 +75,14 @@
           </div>
           <button type="button" class="btn btn-sm" id="dashGoRisk">前往处置 →</button>
         </div>
-        ${p.length===0?'<div class="empty-state">当前无高风险异常用户</div>':`<div class="table-wrap"><table>
+        ${b.length===0?'<div class="empty-state">当前无高风险异常用户</div>':`<div class="table-wrap"><table>
                 <thead><tr><th>用户</th><th>分数</th><th>活跃节点</th><th>命中特征</th></tr></thead>
                 <tbody>
-                  ${p.map(v=>`<tr>
-                        <td><strong>${d(v.username||v.caller_display)}</strong></td>
-                        <td><span class="badge ${v.risk_score>=80?"badge-danger":v.risk_score>=60?"badge-warn":"badge-info"}">${v.risk_score} 分</span></td>
-                        <td class="mono">${d((v.active_nodes||[]).join(", ")||"—")}</td>
-                        <td>${(v.risk_tags||[]).slice(0,2).map(o=>`<span class="badge badge-neutral" style="margin-right:4px;">${d(o)}</span>`).join("")||"—"}</td>
+                  ${b.map(p=>`<tr>
+                        <td><strong>${o(p.username||p.caller_display)}</strong></td>
+                        <td><span class="badge ${p.risk_score>=80?"badge-danger":p.risk_score>=60?"badge-warn":"badge-info"}">${p.risk_score} 分</span></td>
+                        <td class="mono">${o((p.active_nodes||[]).join(", ")||"—")}</td>
+                        <td>${(p.risk_tags||[]).slice(0,2).map(n=>`<span class="badge badge-neutral" style="margin-right:4px;">${o(n)}</span>`).join("")||"—"}</td>
                       </tr>`).join("")}
                 </tbody>
               </table></div>`}
@@ -96,20 +96,20 @@
           </div>
           <button type="button" class="btn btn-sm" id="dashGoLogs">查看日志 →</button>
         </div>
-        ${c.length===0?'<div class="empty-state">暂无请求流量统计</div>':`<div style="display:flex;flex-direction:column;gap:12px;">
-                ${c.map(([v,o])=>{const b=Math.round(o/i*100);return`<div>
+        ${u.length===0?'<div class="empty-state">暂无请求流量统计</div>':`<div style="display:flex;flex-direction:column;gap:12px;">
+                ${u.map(([p,n])=>{const h=Math.round(n/c*100);return`<div>
                       <div style="display:flex;justify-content:space-between;font-size:13px;margin-bottom:4px;">
-                        <span><strong>${d(v)}</strong></span>
-                        <span class="mono">${o} (${b}%)</span>
+                        <span><strong>${o(p)}</strong></span>
+                        <span class="mono">${n} (${h}%)</span>
                       </div>
                       <div style="height:8px;border-radius:999px;background:#eef2f7;overflow:hidden;">
-                        <div style="height:100%;width:${b}%;background:#2563eb;border-radius:999px;"></div>
+                        <div style="height:100%;width:${h}%;background:#2563eb;border-radius:999px;"></div>
                       </div>
                     </div>`}).join("")}
               </div>`}
       </div>
     </div>
-  `;const u=e.querySelector("#dashGoRisk");u&&(u.onclick=()=>a("risk"));const r=e.querySelector("#dashGoLogs");r&&(r.onclick=()=>a("rules_logs"))}function se(e){var a,t;if((a=e.decision)!=null&&a.active&&e.decision.action==="block")return e.decision.newapi_banned?'<span class="badge badge-danger">NewAPI 已封号</span>':'<span class="badge badge-danger">CPA 临时隔离</span>';if((t=e.decision)!=null&&t.active&&e.decision.action==="degrade")return'<span class="badge badge-warn">已降级避让 OAuth</span>';switch(e.risk_level){case"block":return'<span class="badge badge-danger">极高风险</span>';case"degrade":return'<span class="badge badge-warn">高风险</span>';case"warn":return'<span class="badge badge-info">关注</span>';default:return'<span class="badge badge-ok">正常</span>'}}function xe(e,a){var c;const t=!!((c=s.overview)!=null&&c.newapi_configured),l=s.callers;e.innerHTML=`
+  `;const s=e.querySelector("#dashGoRisk");s&&(s.onclick=()=>a("risk"));const d=e.querySelector("#dashGoLogs");d&&(d.onclick=()=>a("rules_logs"))}function ie(e){var a,t;if((a=e.decision)!=null&&a.active&&e.decision.action==="block")return e.decision.newapi_banned?'<span class="badge badge-danger">NewAPI 已封号</span>':'<span class="badge badge-danger">CPA 临时隔离</span>';if((t=e.decision)!=null&&t.active&&e.decision.action==="degrade")return'<span class="badge badge-warn">已降级避让 OAuth</span>';switch(e.risk_level){case"block":return'<span class="badge badge-danger">极高风险</span>';case"degrade":return'<span class="badge badge-warn">高风险</span>';case"warn":return'<span class="badge badge-info">关注</span>';default:return'<span class="badge badge-ok">正常</span>'}}function we(e,a){var u;const t=!!((u=i.overview)!=null&&u.newapi_configured),l=i.callers;e.innerHTML=`
     <div class="card">
       <div class="card-head">
         <div>
@@ -119,12 +119,12 @@
         <div style="display:flex;gap:8px;align-items:center;">
           <select id="riskLevelSel" style="width:130px;">
             <option value="">全部等级</option>
-            <option value="banned"${s.riskFilterLevel==="banned"?" selected":""}>隔离中</option>
-            <option value="block"${s.riskFilterLevel==="block"?" selected":""}>极高风险</option>
-            <option value="degrade"${s.riskFilterLevel==="degrade"?" selected":""}>高风险</option>
-            <option value="warn"${s.riskFilterLevel==="warn"?" selected":""}>关注</option>
+            <option value="banned"${i.riskFilterLevel==="banned"?" selected":""}>隔离中</option>
+            <option value="block"${i.riskFilterLevel==="block"?" selected":""}>极高风险</option>
+            <option value="degrade"${i.riskFilterLevel==="degrade"?" selected":""}>高风险</option>
+            <option value="warn"${i.riskFilterLevel==="warn"?" selected":""}>关注</option>
           </select>
-          <input id="riskSearchInp" type="text" placeholder="搜索用户名 / IP / 特征..." value="${d(s.riskFilterSearch)}" style="width:210px;" />
+          <input id="riskSearchInp" type="text" placeholder="搜索用户名 / IP / 特征..." value="${o(i.riskFilterSearch)}" style="width:210px;" />
           <button type="button" class="btn btn-sm" id="riskQueryBtn">筛选</button>
         </div>
       </div>
@@ -143,44 +143,44 @@
                 </tr>
               </thead>
               <tbody>
-                ${l.map((i,p)=>`<tr>
+                ${l.map((c,b)=>`<tr>
                       <td>
-                        <div><strong>${d(i.username||i.caller_display)}</strong>${i.user_group?` <span class="badge badge-neutral">${d(i.user_group)}</span>`:""}</div>
-                        <div class="mono" style="font-size:11px;color:var(--text-3);">${d(i.caller_id)}${i.user_id?` · uid=${i.user_id}`:""}${i.last_ip?` · ${d(i.last_ip)}`:""}</div>
+                        <div><strong>${o(c.username||c.caller_display)}</strong>${c.user_group?` <span class="badge badge-neutral">${o(c.user_group)}</span>`:""}</div>
+                        <div class="mono" style="font-size:11px;color:var(--text-3);">${o(c.caller_id)}${c.user_id?` · uid=${c.user_id}`:""}${c.last_ip?` · ${o(c.last_ip)}`:""}</div>
                       </td>
-                      <td>${se(i)}</td>
-                      <td><strong style="color:${i.risk_score>=80?"var(--danger)":i.risk_score>=60?"var(--warn)":"var(--text-1)"};">${i.risk_score}</strong></td>
-                      <td class="mono">${i.overlap_subnets_10m} 网段 / ${i.device_ids_24h} 设备</td>
-                      <td class="mono">${Math.round((i.cache_hit_ratio||0)*100)}% / ${Math.round((i.single_turn_ratio||0)*100)}%</td>
-                      <td class="mono">${d((i.active_nodes||[]).join(", ")||"—")}</td>
-                      <td class="mono">${i.total_requests} / ${i.blocked_count}</td>
-                      <td><button type="button" class="btn btn-sm" data-risk-idx="${p}">详情与处置</button></td>
+                      <td>${ie(c)}</td>
+                      <td><strong style="color:${c.risk_score>=80?"var(--danger)":c.risk_score>=60?"var(--warn)":"var(--text-1)"};">${c.risk_score}</strong></td>
+                      <td class="mono">${c.overlap_subnets_10m} 网段 / ${c.device_ids_24h} 设备</td>
+                      <td class="mono">${Math.round((c.cache_hit_ratio||0)*100)}% / ${Math.round((c.single_turn_ratio||0)*100)}%</td>
+                      <td class="mono">${o((c.active_nodes||[]).join(", ")||"—")}</td>
+                      <td class="mono">${c.total_requests} / ${c.blocked_count}</td>
+                      <td><button type="button" class="btn btn-sm" data-risk-idx="${b}">详情与处置</button></td>
                     </tr>`).join("")}
               </tbody>
             </table></div>`}
     </div>
-  `;const n=async()=>{s.riskFilterLevel=e.querySelector("#riskLevelSel").value,s.riskFilterSearch=e.querySelector("#riskSearchInp").value.trim(),await a()};e.querySelector("#riskLevelSel").onchange=n,e.querySelector("#riskQueryBtn").onclick=n,e.querySelector("#riskSearchInp").onkeydown=i=>{i.key==="Enter"&&n()},e.querySelectorAll("[data-risk-idx]").forEach(i=>{i.onclick=()=>{const p=l[Number(i.dataset.riskIdx)];p&&we(p,t,a)}})}function we(e,a,t){var U,z,H;const l=!!((U=e.decision)!=null&&U.active&&e.decision.action==="block"),n=!!((z=e.decision)!=null&&z.active&&e.decision.action==="degrade"),c=(e.breakdown||[]).length>0?(e.breakdown||[]).map(A=>`<div style="display:flex;justify-content:space-between;padding:8px 10px;border:1px solid var(--border);border-radius:8px;margin-bottom:6px;background:#fafbfd;">
-              <div><strong>${d(A.tag)}</strong><div style="font-size:12px;color:var(--text-3);">${d(A.detail)}</div></div>
-              <span class="badge badge-danger">+${A.points} 分</span>
-            </div>`).join(""):'<div style="color:var(--text-3);font-size:13px;">当前无异常加分项</div>',i=`
+  `;const r=async()=>{i.riskFilterLevel=e.querySelector("#riskLevelSel").value,i.riskFilterSearch=e.querySelector("#riskSearchInp").value.trim(),await a()};e.querySelector("#riskLevelSel").onchange=r,e.querySelector("#riskQueryBtn").onclick=r,e.querySelector("#riskSearchInp").onkeydown=c=>{c.key==="Enter"&&r()},e.querySelectorAll("[data-risk-idx]").forEach(c=>{c.onclick=()=>{const b=l[Number(c.dataset.riskIdx)];b&&$e(b,t,a)}})}function $e(e,a,t){var v,S,U;const l=!!((v=e.decision)!=null&&v.active&&e.decision.action==="block"),r=!!((S=e.decision)!=null&&S.active&&e.decision.action==="degrade"),u=(e.breakdown||[]).length>0?(e.breakdown||[]).map(P=>`<div style="display:flex;justify-content:space-between;padding:8px 10px;border:1px solid var(--border);border-radius:8px;margin-bottom:6px;background:#fafbfd;">
+              <div><strong>${o(P.tag)}</strong><div style="font-size:12px;color:var(--text-3);">${o(P.detail)}</div></div>
+              <span class="badge badge-danger">+${P.points} 分</span>
+            </div>`).join(""):'<div style="color:var(--text-3);font-size:13px;">当前无异常加分项</div>',c=`
     <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:14px;">
       <div>
-        <div style="font-size:16px;font-weight:700;">${d(e.username||e.caller_display)}</div>
-        <div class="mono" style="font-size:12px;color:var(--text-3);">${d(e.caller_id)}${e.user_id?` · NewAPI UID #${e.user_id}`:""}</div>
+        <div style="font-size:16px;font-weight:700;">${o(e.username||e.caller_display)}</div>
+        <div class="mono" style="font-size:12px;color:var(--text-3);">${o(e.caller_id)}${e.user_id?` · NewAPI UID #${e.user_id}`:""}</div>
       </div>
-      ${se(e)}
+      ${ie(e)}
     </div>
 
-    ${(H=e.decision)!=null&&H.active?`<div style="padding:10px 12px;border-radius:8px;background:#fef2f2;border:1px solid #fecaca;margin-bottom:14px;font-size:13px;">
-            <strong>当前生效处置：</strong>${d(e.decision.reason)}<br/>
-            <span style="color:var(--text-3);">来源：${d(e.decision.source)} · 操作人：${d(e.decision.created_by||"auto")}${e.decision.expires_at?` · 截止：${d(new Date(e.decision.expires_at).toLocaleString("zh-CN",{hour12:!1}))}`:" · 长期有效"}</span>
+    ${(U=e.decision)!=null&&U.active?`<div style="padding:10px 12px;border-radius:8px;background:#fef2f2;border:1px solid #fecaca;margin-bottom:14px;font-size:13px;">
+            <strong>当前生效处置：</strong>${o(e.decision.reason)}<br/>
+            <span style="color:var(--text-3);">来源：${o(e.decision.source)} · 操作人：${o(e.decision.created_by||"auto")}${e.decision.expires_at?` · 截止：${o(new Date(e.decision.expires_at).toLocaleString("zh-CN",{hour12:!1}))}`:" · 长期有效"}</span>
           </div>`:""}
 
     <div class="kv-grid" style="margin-bottom:16px;">
       <div class="kv-item"><span>风险总分</span><strong>${e.risk_score} / 100</strong></div>
-      <div class="kv-item"><span>活跃 CPA 节点</span><strong class="mono">${d((e.active_nodes||[]).join(", ")||"—")}</strong></div>
-      <div class="kv-item"><span>合并令牌名</span><strong>${d((e.token_names||[]).join(", ")||"—")}</strong></div>
-      <div class="kv-item"><span>最近 IP / 客户端</span><strong class="mono">${d(e.last_ip||"—")} / ${d(e.last_client_type||"—")}</strong></div>
+      <div class="kv-item"><span>活跃 CPA 节点</span><strong class="mono">${o((e.active_nodes||[]).join(", ")||"—")}</strong></div>
+      <div class="kv-item"><span>合并令牌名</span><strong>${o((e.token_names||[]).join(", ")||"—")}</strong></div>
+      <div class="kv-item"><span>最近 IP / 客户端</span><strong class="mono">${o(e.last_ip||"—")} / ${o(e.last_client_type||"—")}</strong></div>
       <div class="kv-item"><span>并发网段 / 24h 设备</span><strong class="mono">${e.overlap_subnets_10m} / ${e.device_ids_24h}</strong></div>
       <div class="kv-item"><span>Prompt 缓存 / 单轮占比</span><strong class="mono">${Math.round((e.cache_hit_ratio||0)*100)}% / ${Math.round((e.single_turn_ratio||0)*100)}%</strong></div>
       <div class="kv-item"><span>工具占比 / 输出输入比</span><strong class="mono">${Math.round((e.tool_usage_ratio||0)*100)}% / ${(e.output_input_ratio||0).toFixed(3)}</strong></div>
@@ -188,43 +188,122 @@
     </div>
 
     <h4 style="margin:0 0 8px;font-size:13px;color:var(--text-2);">全集群风险扣分明细</h4>
-    <div style="margin-bottom:18px;">${c}</div>
+    <div style="margin-bottom:18px;">${u}</div>
 
     <h4 style="margin:0 0 8px;font-size:13px;color:var(--text-2);">CPA 侧快捷处置（3 秒内广播至全集群 CPA 节点）</h4>
     <div style="display:flex;flex-wrap:wrap;gap:8px;margin-bottom:18px;">
       <button type="button" class="btn btn-sm btn-danger" id="actBan60">CPA 临时隔离 1 小时</button>
       <button type="button" class="btn btn-sm" id="actDegrade">CPA 降级避让 OAuth</button>
-      ${l||n?'<button type="button" class="btn btn-sm btn-primary" id="actUnban">解除 CPA 隔离/降级</button>':""}
+      ${l||r?'<button type="button" class="btn btn-sm btn-primary" id="actUnban">解除 CPA 隔离/降级</button>':""}
       <button type="button" class="btn btn-sm" id="actReset">清零风险历史</button>
     </div>
 
     <div style="padding:12px;border-radius:10px;border:1px solid #fecaca;background:#fff5f5;">
       <div style="font-weight:600;color:#991b1b;font-size:13px;margin-bottom:6px;">NewAPI 源头永久封号（严格人工确认，绝不自动执行）</div>
-      ${e.user_id?a?`<div style="font-size:12px;color:#7f1d1d;margin-bottom:10px;">将直接调用 NewAPI <code>/api/user/manage</code> 禁用用户 <strong>${d(e.username||"")}</strong> (UID #${e.user_id}) 并同步全集群 CPA 封禁。</div>
+      ${e.user_id?a?`<div style="font-size:12px;color:#7f1d1d;margin-bottom:10px;">将直接调用 NewAPI <code>/api/user/manage</code> 禁用用户 <strong>${o(e.username||"")}</strong> (UID #${e.user_id}) 并同步全集群 CPA 封禁。</div>
                <div style="display:flex;gap:8px;">
                  <button type="button" class="btn btn-sm btn-danger" id="actNewAPIDisable">人工确认：NewAPI 源头封号</button>
                  <button type="button" class="btn btn-sm" id="actNewAPIEnable">NewAPI 源头解封</button>
                </div>`:'<div style="font-size:12px;color:var(--text-3);">尚未配置控制面 NewAPI 管理员令牌（环境变量 CG_NEWAPI_ADMIN_TOKEN），当前仅可使用 CPA 侧隔离。</div>':'<div style="font-size:12px;color:var(--text-3);">该调用方尚未映射至 NewAPI 用户 ID（请确认 Nginx 透传与 app 只读库同步正常）。</div>'}
     </div>
-  `;B("风险用户详情与处置",i,'<button type="button" class="btn" id="drawerCloseOk">关闭</button>');const p=document.getElementById("drawerCloseOk");p&&(p.onclick=_);const u=async(A,E,re,ce)=>{try{await x("/api/v1/admin/decisions/action",{method:"POST",body:{caller_id:e.caller_id,action:A,duration_minutes:E,reason:re}}),g(ce,"ok"),_(),await t()}catch(W){g(W instanceof Error?W.message:"操作失败","err")}},r=document.getElementById("actBan60");r&&(r.onclick=()=>u("ban",60,"管理员手动 CPA 临时隔离 1 小时","已广播 CPA 临时隔离（1 小时）"));const v=document.getElementById("actDegrade");v&&(v.onclick=()=>u("degrade",120,"管理员手动降级避让 OAuth 凭证","已广播 CPA 降级策略"));const o=document.getElementById("actUnban");o&&(o.onclick=()=>u("unban",0,"管理员手动解封","已解除 CPA 侧隔离/降级"));const b=document.getElementById("actReset");b&&(b.onclick=()=>u("reset",0,"管理员清零历史","已清零该用户风险历史"));const w=document.getElementById("actNewAPIDisable");w&&e.user_id&&(w.onclick=()=>{Q({title:"确认执行 NewAPI 源头永久封号？",danger:!0,okText:"确认永久封号",html:`<p>此操作将立即禁用 NewAPI 账号 <strong>${d(e.username||e.caller_display)}</strong>（UID <code>#${e.user_id}</code>），该用户旗下所有 API Key 将同时失效，且全集群 CPA 会同步封禁。</p>
-               <div class="field" style="margin-top:10px;"><label>封号原因（记入审计）</label><input id="newapiReasonInp" type="text" value="全集群风控确认高危滥用（风险分 ${e.risk_score}）" /></div>`,onConfirm:async()=>{var E;const A=((E=document.getElementById("newapiReasonInp"))==null?void 0:E.value.trim())||"管理员手动确认封号";await x("/api/v1/admin/newapi/user-action",{method:"POST",body:{user_id:e.user_id,action:"disable",reason:A,confirm:!0}}),g(`已在 NewAPI 源头禁用用户 ${e.username||e.user_id}`,"ok"),_(),await t()}})});const R=document.getElementById("actNewAPIEnable");R&&e.user_id&&(R.onclick=()=>{Q({title:"确认解封 NewAPI 账号？",okText:"确认解封",message:`将恢复 NewAPI 用户 ${e.username||e.caller_display} (UID #${e.user_id}) 的正常状态，并同步解除 CPA 侧隔离。`,onConfirm:async()=>{await x("/api/v1/admin/newapi/user-action",{method:"POST",body:{user_id:e.user_id,action:"enable",reason:"管理员手动解封",confirm:!0}}),g(`已在 NewAPI 源头恢复用户 ${e.username||e.user_id}`,"ok"),_(),await t()}})})}const K=["claude-code","codex","gemini-cli","generic"];function ke(e,a){const t=s.policyDraft;if(!t){e.innerHTML='<div class="empty-state">策略加载中...</div>';return}const l=t.upstream_rules||{},n=Object.entries(l).sort((i,p)=>i[0].localeCompare(p[0])),c=s.incidents||[];e.innerHTML=`
+  `;E("风险用户详情与处置",c,'<button type="button" class="btn" id="drawerCloseOk">关闭</button>');const b=document.getElementById("drawerCloseOk");b&&(b.onclick=_);const s=async(P,M,ce,pe)=>{try{await $("/api/v1/admin/decisions/action",{method:"POST",body:{caller_id:e.caller_id,action:P,duration_minutes:M,reason:ce}}),g(pe,"ok"),_(),await t()}catch(W){g(W instanceof Error?W.message:"操作失败","err")}},d=document.getElementById("actBan60");d&&(d.onclick=()=>s("ban",60,"管理员手动 CPA 临时隔离 1 小时","已广播 CPA 临时隔离（1 小时）"));const p=document.getElementById("actDegrade");p&&(p.onclick=()=>s("degrade",120,"管理员手动降级避让 OAuth 凭证","已广播 CPA 降级策略"));const n=document.getElementById("actUnban");n&&(n.onclick=()=>s("unban",0,"管理员手动解封","已解除 CPA 侧隔离/降级"));const h=document.getElementById("actReset");h&&(h.onclick=()=>s("reset",0,"管理员清零历史","已清零该用户风险历史"));const x=document.getElementById("actNewAPIDisable");x&&e.user_id&&(x.onclick=()=>{J({title:"确认执行 NewAPI 源头永久封号？",danger:!0,okText:"确认永久封号",html:`<p>此操作将立即禁用 NewAPI 账号 <strong>${o(e.username||e.caller_display)}</strong>（UID <code>#${e.user_id}</code>），该用户旗下所有 API Key 将同时失效，且全集群 CPA 会同步封禁。</p>
+               <div class="field" style="margin-top:10px;"><label>封号原因（记入审计）</label><input id="newapiReasonInp" type="text" value="全集群风控确认高危滥用（风险分 ${e.risk_score}）" /></div>`,onConfirm:async()=>{var M;const P=((M=document.getElementById("newapiReasonInp"))==null?void 0:M.value.trim())||"管理员手动确认封号";await $("/api/v1/admin/newapi/user-action",{method:"POST",body:{user_id:e.user_id,action:"disable",reason:P,confirm:!0}}),g(`已在 NewAPI 源头禁用用户 ${e.username||e.user_id}`,"ok"),_(),await t()}})});const I=document.getElementById("actNewAPIEnable");I&&e.user_id&&(I.onclick=()=>{J({title:"确认解封 NewAPI 账号？",okText:"确认解封",message:`将恢复 NewAPI 用户 ${e.username||e.caller_display} (UID #${e.user_id}) 的正常状态，并同步解除 CPA 侧隔离。`,onConfirm:async()=>{await $("/api/v1/admin/newapi/user-action",{method:"POST",body:{user_id:e.user_id,action:"enable",reason:"管理员手动解封",confirm:!0}}),g(`已在 NewAPI 源头恢复用户 ${e.username||e.user_id}`,"ok"),_(),await t()}})})}const K=["claude-code","codex","gemini-cli","generic"];function ke(e){switch(e.health_status){case"poisoned":return'<span class="badge badge-danger">已封禁/投毒</span>';case"overloaded":return'<span class="badge badge-danger">过载预警</span>';case"crowded":return'<span class="badge badge-warn">偏拥挤</span>';default:return'<span class="badge badge-ok">健康</span>'}}function Ae(e){switch(e){case"per_caller":return"单用户防独占";case"per_node":return"单节点总量";default:return"单 OAuth 凭证"}}function Se(e){switch(e){case"poison":return'<span class="badge badge-danger">投毒/封禁</span>';case"content_filter":return'<span class="badge badge-danger">内容安全</span>';case"rate_limit":return'<span class="badge badge-warn">429 限流</span>';case"client_400":return'<span class="badge badge-warn">400 异常</span>';default:return`<span class="badge badge-neutral">${o(e)}</span>`}}function Pe(e,a){const t=i.policyDraft;if(!t){e.innerHTML='<div class="empty-state">策略加载中...</div>';return}const l=t.upstream_rules||{},r=Object.entries(l).sort((s,d)=>s[0].localeCompare(d[0])),u=t.model_rate_limits||[],c=i.authHealth||[],b=i.incidents||[];e.innerHTML=`
     <div class="card">
       <div class="card-head">
         <div>
-          <h3 class="card-title">单 OAuth 账号并发槽位保护（CPA 进程内强一致）</h3>
-          <p class="card-desc">Nginx 无法知道请求具体被 CPA 分配给了哪个 OAuth 账号；开启此保护可在单 OAuth 满载时自动平滑切换至池内其他账号。</p>
+          <h3 class="card-title">上游 OAuth 凭证健康度与拥挤度看板（近 24h）</h3>
+          <p class="card-desc">实时监控每张 OAuth 账号的共号人数、请求强度、429 限流、并发顶满与内容安全拦截，提前发现过载号并及时拆人保号。</p>
+        </div>
+        <span class="badge ${c.some(s=>s.health_status==="poisoned"||s.health_status==="overloaded")?"badge-danger":"badge-ok"}">活跃凭证 ${c.length} 张</span>
+      </div>
+      ${c.length===0?'<div class="empty-state">近 24h 暂无 OAuth 凭证流量统计（新流量进入后自动汇总）</div>':`<div class="table-wrap"><table>
+              <thead>
+                <tr>
+                  <th>节点</th>
+                  <th>OAuth 凭证</th>
+                  <th>健康状态</th>
+                  <th>24h 共用人数</th>
+                  <th>1m / 1h / 24h 请求</th>
+                  <th>429 / 并发满 / 5xx</th>
+                  <th>内容安全 / 封号</th>
+                  <th>最近异常</th>
+                </tr>
+              </thead>
+              <tbody>
+                ${c.map(s=>{const d=s.caller_names||[],p=d.slice(0,3).join(", ")+(d.length>3?` 等 ${d.length} 人`:"");return`<tr>
+                      <td class="mono"><strong>${o(s.node_id)}</strong></td>
+                      <td class="mono" style="max-width:220px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${o(s.auth_id)}">${o(s.auth_id)}</td>
+                      <td>${ke(s)}</td>
+                      <td>
+                        <strong style="color:${s.active_callers_24h>=3?"var(--warn)":"var(--text)"};">${s.active_callers_24h} 人</strong>
+                        ${p?`<div style="font-size:11px;color:var(--text-3);max-width:200px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${o(d.join(", "))}">${o(p)}</div>`:""}
+                      </td>
+                      <td class="mono">${s.reqs_1m} / ${s.reqs_1h} / ${s.reqs_24h}</td>
+                      <td class="mono">
+                        <span style="color:${s.rate_limit_429_24h>0?"var(--danger)":"inherit"};font-weight:${s.rate_limit_429_24h>0?"700":"400"};">${s.rate_limit_429_24h}</span> /
+                        <span style="color:${s.cap_hits_24h>0?"var(--warn)":"inherit"};">${s.cap_hits_24h}</span> /
+                        <span style="color:${s.error_5xx_24h>0?"var(--danger)":"inherit"};">${s.error_5xx_24h}</span>
+                      </td>
+                      <td class="mono">
+                        <span style="color:${s.content_filter_24h>0?"var(--danger)":"inherit"};font-weight:${s.content_filter_24h>0?"700":"400"};">${s.content_filter_24h}</span> /
+                        <span style="color:${s.poison_count_24h>0?"var(--danger)":"inherit"};font-weight:${s.poison_count_24h>0?"700":"400"};">${s.poison_count_24h}</span>
+                      </td>
+                      <td style="max-width:220px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:12px;color:var(--text-3);" title="${o(s.last_error||"")}">${o(s.last_error||"—")}</td>
+                    </tr>`}).join("")}
+              </tbody>
+            </table></div>`}
+    </div>
+
+    <div class="card">
+      <div class="card-head">
+        <div>
+          <h3 class="card-title">通用按模型并发与速率闸门（model_rate_limits）</h3>
+          <p class="card-desc">支持通配符模型匹配（如 <code>claude-fable-5*</code>、<code>claude-opus-*</code>、<code>*</code>），同作用域按顺序命中首条规则；在撞上游 429 前主动温和削峰或平滑切换凭证（需节点升级至 v3.1.0）。</p>
+        </div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;">
+          <button type="button" class="btn btn-sm" id="presetHeavyAuthBtn">+ 预设：重模型单号防 429</button>
+          <button type="button" class="btn btn-sm" id="presetScarceCallerBtn">+ 预设：稀缺模型单人防独占</button>
+          <button type="button" class="btn btn-sm btn-primary" id="addModelLimitBtn">+ 新增模型闸门</button>
+        </div>
+      </div>
+      <div class="table-wrap"><table>
+        <thead>
+          <tr><th>规则名称</th><th>模型通配符</th><th>作用域</th><th>并发 / RPM / RPH</th><th>超限动作</th><th>状态</th><th>操作</th></tr>
+        </thead>
+        <tbody>
+          ${u.length===0?'<tr><td colspan="7" style="text-align:center;color:var(--text-3);padding:20px;">暂未配置按模型闸门（可点击右上角一键添加预设或自定义通配符规则）</td></tr>':u.map((s,d)=>`<tr>
+                      <td><strong>${o(s.name||s.id||`规则 #${d+1}`)}</strong></td>
+                      <td class="mono">${o(s.model_pattern)}</td>
+                      <td><span class="badge ${s.scope==="per_oauth_auth"?"badge-info":s.scope==="per_caller"?"badge-warn":"badge-neutral"}">${Ae(s.scope)}</span></td>
+                      <td class="mono">${s.max_concurrency||"不限"} / ${s.max_rpm||"不限"} / ${s.max_rph||"不限"}</td>
+                      <td>${s.scope==="per_oauth_auth"&&s.fallback_on_exceed?'<span class="badge badge-info">优先切备用号</span>':'<span class="badge badge-warn">返回 429 削峰</span>'}</td>
+                      <td><span class="badge ${s.enabled?"badge-ok":"badge-neutral"}">${s.enabled?"启用":"停用"}</span></td>
+                      <td>
+                        <button type="button" class="btn btn-sm" data-edit-mrl="${d}">编辑</button>
+                        <button type="button" class="btn btn-sm btn-ghost" data-del-mrl="${d}">删除</button>
+                      </td>
+                    </tr>`).join("")}
+        </tbody>
+      </table></div>
+    </div>
+
+    <div class="card">
+      <div class="card-head">
+        <div>
+          <h3 class="card-title">单 OAuth 账号兜底并发槽位保护（CPA 进程内强一致）</h3>
+          <p class="card-desc">不区分模型的外层硬并发上限；满载时自动平滑切换至池内其他账号或返回 429。</p>
         </div>
       </div>
       <div class="form-row-3">
         <div class="field">
           <label>单 OAuth 账号最大同时在途并发</label>
           <input id="upOAuthMax" type="number" min="0" max="50" value="${t.oauth_auth_max_concurrency}" />
-          <div class="hint">建议设为 3～5；填 0 表示关闭槽位上限</div>
+          <div class="hint">单号多用户建议设 4～6；填 0 表示仅由上方模型闸门控制</div>
         </div>
         <div class="field">
           <label>在途租约兜底超时（秒）</label>
           <input id="upOAuthTTL" type="number" min="30" max="1800" value="${t.oauth_lease_ttl_seconds}" />
-          <div class="hint">防止异常断流导致槽位泄漏，默认 300 秒</div>
+          <div class="hint">防止异常断流导致槽位泄漏，默认 900 秒</div>
         </div>
         <div class="field">
           <label>槽位满载时的动作</label>
@@ -249,14 +328,14 @@
           <tr><th>上游渠道</th><th>保护范围</th><th>允许的客户端</th><th>违例动作</th><th>操作</th></tr>
         </thead>
         <tbody>
-          ${n.length===0?'<tr><td colspan="5" style="text-align:center;color:var(--text-3);padding:20px;">暂无上游保护规则</td></tr>':n.map(([i,p])=>`<tr>
-                      <td><strong>${d(i)}</strong></td>
-                      <td><span class="badge ${p.credential_scope==="oauth_only"?"badge-info":p.credential_scope==="all"?"badge-warn":"badge-neutral"}">${p.credential_scope==="oauth_only"?"仅保护 OAuth 账号":p.credential_scope==="all"?"全部凭证":"已关闭"}</span></td>
-                      <td>${(p.allowed_clients||[]).map(u=>`<span class="badge badge-neutral" style="margin-right:4px;">${d(u)}</span>`).join("")||"不限"}</td>
-                      <td><span class="badge ${p.action==="reject"?"badge-danger":p.action==="fallback"?"badge-warn":"badge-info"}">${p.action==="reject"?"拒绝请求":p.action==="fallback"?"切换其他凭证":p.action==="audit"?"仅记录":"放行"}</span></td>
+          ${r.length===0?'<tr><td colspan="5" style="text-align:center;color:var(--text-3);padding:20px;">暂无上游保护规则</td></tr>':r.map(([s,d])=>`<tr>
+                      <td><strong>${o(s)}</strong></td>
+                      <td><span class="badge ${d.credential_scope==="oauth_only"?"badge-info":d.credential_scope==="all"?"badge-warn":"badge-neutral"}">${d.credential_scope==="oauth_only"?"仅保护 OAuth 账号":d.credential_scope==="all"?"全部凭证":"已关闭"}</span></td>
+                      <td>${(d.allowed_clients||[]).map(p=>`<span class="badge badge-neutral" style="margin-right:4px;">${o(p)}</span>`).join("")||"不限"}</td>
+                      <td><span class="badge ${d.action==="reject"?"badge-danger":d.action==="fallback"?"badge-warn":"badge-info"}">${d.action==="reject"?"拒绝请求":d.action==="fallback"?"切换其他凭证":d.action==="audit"?"仅记录":"放行"}</span></td>
                       <td>
-                        <button type="button" class="btn btn-sm" data-edit-prov="${d(i)}">编辑</button>
-                        <button type="button" class="btn btn-sm btn-ghost" data-del-prov="${d(i)}">删除</button>
+                        <button type="button" class="btn btn-sm" data-edit-prov="${o(s)}">编辑</button>
+                        <button type="button" class="btn btn-sm btn-ghost" data-del-prov="${o(s)}">删除</button>
                       </td>
                     </tr>`).join("")}
         </tbody>
@@ -267,31 +346,60 @@
       <div class="card-head">
         <div>
           <h3 class="card-title">上游 OAuth 投毒与异常溯源（全集群汇总）</h3>
-          <p class="card-desc">实时捕获上游返回的 401/403 封号、权限撤销或连续 400 污染事件，自动反查始作俑者并可配置自动临时隔离。</p>
+          <p class="card-desc">实时捕获上游返回的 401/403 封号、内容安全审查、代理断连、429 限流与 5xx 异常，自动反查触发用户并推送飞书告警。</p>
         </div>
         <button type="button" class="btn btn-sm" id="cfgMonitorBtn">溯源与自动隔离设置</button>
       </div>
-      ${c.length===0?'<div class="empty-state">近期无上游 OAuth 异常或投毒事件</div>':`<div class="table-wrap"><table>
+      ${b.length===0?'<div class="empty-state">近期无上游 OAuth 异常或投毒事件</div>':`<div class="table-wrap"><table>
               <thead>
                 <tr><th>时间</th><th>节点</th><th>类别</th><th>状态码</th><th>上游渠道 / 凭证</th><th>归因用户</th><th>错误摘要</th></tr>
               </thead>
               <tbody>
-                ${c.map(i=>`<tr>
-                      <td class="mono">${d(new Date(i.timestamp).toLocaleString("zh-CN",{hour12:!1}))}</td>
-                      <td class="mono">${d(i.node_id)}</td>
-                      <td><span class="badge ${i.category==="poison"?"badge-danger":i.category==="client_400"?"badge-warn":"badge-neutral"}">${i.category==="poison"?"投毒/封禁":d(i.category)}</span>${i.auto_isolated?' <span class="badge badge-danger">已隔离</span>':""}</td>
-                      <td class="mono">${i.status_code}</td>
-                      <td class="mono">${d(i.target_provider||"—")} / ${d(i.target_auth_id||"—")}</td>
-                      <td class="mono">${d(i.caller_id||"—")}</td>
-                      <td style="max-width:320px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${d(i.error_summary)}">${d(i.error_summary)}</td>
+                ${b.map(s=>`<tr>
+                      <td class="mono">${o(new Date(s.timestamp).toLocaleString("zh-CN",{hour12:!1}))}</td>
+                      <td class="mono">${o(s.node_id)}</td>
+                      <td>${Se(s.category)}${s.auto_isolated?' <span class="badge badge-danger">已隔离</span>':""}</td>
+                      <td class="mono">${s.status_code}</td>
+                      <td class="mono">${o(s.target_provider||"—")} / ${o(s.target_auth_id||"—")}</td>
+                      <td class="mono">${o(s.caller_id||"—")}</td>
+                      <td style="max-width:320px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${o(s.error_summary)}">${o(s.error_summary)}</td>
                     </tr>`).join("")}
               </tbody>
             </table></div>`}
     </div>
-  `,e.querySelector("#upOAuthMax").onchange=i=>{t.oauth_auth_max_concurrency=Math.max(0,Number(i.target.value)||0),h()},e.querySelector("#upOAuthTTL").onchange=i=>{t.oauth_lease_ttl_seconds=Math.max(30,Number(i.target.value)||300),h()},e.querySelector("#upOAuthFallback").onchange=i=>{t.oauth_concurrency_fallback=i.target.value==="true",h()},e.querySelector("#addUpstreamRuleBtn").onclick=()=>V("",{credential_scope:"oauth_only",allowed_clients:["claude-code"],action:"reject"},a),e.querySelectorAll("[data-edit-prov]").forEach(i=>{i.onclick=()=>{const p=i.dataset.editProv||"",u=l[p];u&&V(p,u,a)}}),e.querySelectorAll("[data-del-prov]").forEach(i=>{i.onclick=()=>{const p=i.dataset.delProv||"";p&&t.upstream_rules&&(delete t.upstream_rules[p],h(),a())}}),e.querySelector("#cfgMonitorBtn").onclick=()=>$e()}function V(e,a,t){const l=s.policyDraft;if(!l)return;const n=!e,c=`
+  `,e.querySelector("#upOAuthMax").onchange=s=>{t.oauth_auth_max_concurrency=Math.max(0,Number(s.target.value)||0),f()},e.querySelector("#upOAuthTTL").onchange=s=>{t.oauth_lease_ttl_seconds=Math.max(30,Number(s.target.value)||300),f()},e.querySelector("#upOAuthFallback").onchange=s=>{t.oauth_concurrency_fallback=s.target.value==="true",f()},e.querySelector("#addModelLimitBtn").onclick=()=>V(-1,{name:"",model_pattern:"claude-fable-5*",scope:"per_oauth_auth",enabled:!0,max_concurrency:2,max_rpm:12,max_rph:150,fallback_on_exceed:!0},a),e.querySelector("#presetHeavyAuthBtn").onclick=()=>{t.model_rate_limits=t.model_rate_limits||[],t.model_rate_limits.push({id:"heavy-oauth-"+Date.now().toString(36),name:"重模型单号防 429 保护",model_pattern:"claude-fable-5*,claude-opus-*",scope:"per_oauth_auth",enabled:!0,max_concurrency:3,max_rpm:15,max_rph:200,fallback_on_exceed:!0}),f(),a(),g("已加入「重模型单号防 429 保护」草稿，点击底部保存即广播生效","ok")},e.querySelector("#presetScarceCallerBtn").onclick=()=>{t.model_rate_limits=t.model_rate_limits||[],t.model_rate_limits.push({id:"scarce-caller-"+Date.now().toString(36),name:"稀缺模型单人防独占",model_pattern:"claude-fable-5*",scope:"per_caller",enabled:!0,max_concurrency:1,max_rpm:6,max_rph:60,fallback_on_exceed:!1}),f(),a(),g("已加入「稀缺模型单人防独占」草稿，点击底部保存即广播生效","ok")},e.querySelectorAll("[data-edit-mrl]").forEach(s=>{s.onclick=()=>{const d=Number(s.dataset.editMrl),p=(t.model_rate_limits||[])[d];p&&V(d,p,a)}}),e.querySelectorAll("[data-del-mrl]").forEach(s=>{s.onclick=()=>{const d=Number(s.dataset.delMrl);t.model_rate_limits&&d>=0&&d<t.model_rate_limits.length&&(t.model_rate_limits.splice(d,1),f(),a())}}),e.querySelector("#addUpstreamRuleBtn").onclick=()=>X("",{credential_scope:"oauth_only",allowed_clients:["claude-code"],action:"reject"},a),e.querySelectorAll("[data-edit-prov]").forEach(s=>{s.onclick=()=>{const d=s.dataset.editProv||"",p=l[d];p&&X(d,p,a)}}),e.querySelectorAll("[data-del-prov]").forEach(s=>{s.onclick=()=>{const d=s.dataset.delProv||"";d&&t.upstream_rules&&(delete t.upstream_rules[d],f(),a())}}),e.querySelector("#cfgMonitorBtn").onclick=()=>Be()}function V(e,a,t){const l=i.policyDraft;if(!l)return;const r=e<0,u=`
+    <div class="field">
+      <label>规则名称</label>
+      <input id="mrlName" type="text" value="${o(a.name||"")}" placeholder="例如：Fable 稀缺模型保护" />
+    </div>
+    <div class="field">
+      <label>模型匹配通配符（支持 * / ?，多个用英文逗号分隔）</label>
+      <input id="mrlPattern" type="text" value="${o(a.model_pattern)}" placeholder="claude-fable-5*,claude-opus-*" />
+      <div class="hint">同作用域下按列表顺序匹配第一条启用规则；填 <code>*</code> 可作为兜底规则</div>
+    </div>
+    <div class="field">
+      <label>限流作用域</label>
+      <select id="mrlScope">
+        <option value="per_oauth_auth"${a.scope==="per_oauth_auth"?" selected":""}>单 OAuth 凭证（保护单张账号防撞 429，推荐）</option>
+        <option value="per_caller"${a.scope==="per_caller"?" selected":""}>单用户防独占（白名单用户自动免检）</option>
+        <option value="per_node"${a.scope==="per_node"?" selected":""}>单 CPA 节点总量</option>
+      </select>
+    </div>
+    <div class="form-row-3">
+      <div class="field"><label>并发上限（0=不限）</label><input id="mrlConc" type="number" min="0" value="${a.max_concurrency}" /></div>
+      <div class="field"><label>每分钟 RPM（0=不限）</label><input id="mrlRpm" type="number" min="0" value="${a.max_rpm}" /></div>
+      <div class="field"><label>每小时 RPH（0=不限）</label><input id="mrlRph" type="number" min="0" value="${a.max_rph}" /></div>
+    </div>
+    <div class="field">
+      <label><input id="mrlFb" type="checkbox" ${a.fallback_on_exceed?"checked":""} /> 仅对「单 OAuth 凭证」生效：超限时优先平滑切换同池其他凭证（无备用号则返回 429）</label>
+    </div>
+    <div class="field">
+      <label><input id="mrlEn" type="checkbox" ${a.enabled?"checked":""} /> 启用此规则</label>
+    </div>
+  `;E(r?"新增按模型并发/速率闸门":`编辑模型闸门：${a.name||a.model_pattern}`,u,'<button type="button" class="btn" id="mrlCancel">取消</button><button type="button" class="btn btn-primary" id="mrlOk">确定</button>'),document.getElementById("mrlCancel").onclick=_,document.getElementById("mrlOk").onclick=()=>{const c=document.getElementById("mrlPattern").value.trim();if(!c){g("请填写模型匹配通配符","warn");return}const b={id:a.id||"mrl-"+Date.now().toString(36),name:document.getElementById("mrlName").value.trim()||c,model_pattern:c,scope:document.getElementById("mrlScope").value,enabled:document.getElementById("mrlEn").checked,max_concurrency:Math.max(0,Number(document.getElementById("mrlConc").value)||0),max_rpm:Math.max(0,Number(document.getElementById("mrlRpm").value)||0),max_rph:Math.max(0,Number(document.getElementById("mrlRph").value)||0),fallback_on_exceed:document.getElementById("mrlFb").checked};l.model_rate_limits=l.model_rate_limits||[],r?l.model_rate_limits.push(b):l.model_rate_limits[e]=b,f(),_(),t()}}function X(e,a,t){const l=i.policyDraft;if(!l)return;const r=!e,u=`
     <div class="field">
       <label>上游渠道名（如 claude、codex、gemini）</label>
-      <input id="drProv" type="text" value="${d(e)}" ${n?"":"readonly"} placeholder="claude" />
+      <input id="drProv" type="text" value="${o(e)}" ${r?"":"readonly"} placeholder="claude" />
     </div>
     <div class="field">
       <label>保护范围</label>
@@ -304,11 +412,11 @@
     <div class="field">
       <label>允许的客户端类型（可多选，逗号分隔自定义类型）</label>
       <div style="display:flex;flex-wrap:wrap;gap:8px;margin-bottom:8px;">
-        ${K.map(i=>`<label style="display:inline-flex;align-items:center;gap:4px;font-weight:500;">
-            <input type="checkbox" name="drClient" value="${i}" ${(a.allowed_clients||[]).includes(i)?"checked":""} /> ${i}
+        ${K.map(c=>`<label style="display:inline-flex;align-items:center;gap:4px;font-weight:500;">
+            <input type="checkbox" name="drClient" value="${c}" ${(a.allowed_clients||[]).includes(c)?"checked":""} /> ${c}
           </label>`).join("")}
       </div>
-      <input id="drExtraClients" type="text" placeholder="其他自定义客户端名（逗号分隔，可选）" value="${d((a.allowed_clients||[]).filter(i=>!K.includes(i)).join(", "))}" />
+      <input id="drExtraClients" type="text" placeholder="其他自定义客户端名（逗号分隔，可选）" value="${o((a.allowed_clients||[]).filter(c=>!K.includes(c)).join(", "))}" />
     </div>
     <div class="field">
       <label>检测到不匹配客户端时的动作</label>
@@ -319,9 +427,9 @@
         <option value="allow"${a.action==="allow"?" selected":""}>放行</option>
       </select>
     </div>
-  `;B(n?"新增上游渠道保护规则":`编辑上游规则：${e}`,c,'<button type="button" class="btn" id="drCancel">取消</button><button type="button" class="btn btn-primary" id="drOk">确定</button>'),document.getElementById("drCancel").onclick=_,document.getElementById("drOk").onclick=()=>{const i=document.getElementById("drProv").value.trim().toLowerCase();if(!i){g("请填写上游渠道名","warn");return}const p=Array.from(document.querySelectorAll('input[name="drClient"]:checked')).map(r=>r.value),u=document.getElementById("drExtraClients").value.split(",").map(r=>r.trim()).filter(Boolean);l.upstream_rules=l.upstream_rules||{},l.upstream_rules[i]={credential_scope:document.getElementById("drScope").value,allowed_clients:Array.from(new Set([...p,...u])),action:document.getElementById("drAction").value},h(),_(),t()}}function $e(){const e=s.policyDraft;if(!e)return;const a=e.upstream_monitor,t=`
+  `;E(r?"新增上游渠道保护规则":`编辑上游规则：${e}`,u,'<button type="button" class="btn" id="drCancel">取消</button><button type="button" class="btn btn-primary" id="drOk">确定</button>'),document.getElementById("drCancel").onclick=_,document.getElementById("drOk").onclick=()=>{const c=document.getElementById("drProv").value.trim().toLowerCase();if(!c){g("请填写上游渠道名","warn");return}const b=Array.from(document.querySelectorAll('input[name="drClient"]:checked')).map(d=>d.value),s=document.getElementById("drExtraClients").value.split(",").map(d=>d.trim()).filter(Boolean);l.upstream_rules=l.upstream_rules||{},l.upstream_rules[c]={credential_scope:document.getElementById("drScope").value,allowed_clients:Array.from(new Set([...b,...s])),action:document.getElementById("drAction").value},f(),_(),t()}}function Be(){const e=i.policyDraft;if(!e)return;const a=e.upstream_monitor,t=`
     <div class="field"><label><input id="umEn" type="checkbox" ${a.enabled?"checked":""} /> 启用上游 OAuth 投毒与异常溯源</label></div>
-    <div class="field"><label><input id="umAlert" type="checkbox" ${a.alert_on_poison?"checked":""} /> 命中 OAuth 投毒/封禁关键词时立即推送告警</label></div>
+    <div class="field"><label><input id="umAlert" type="checkbox" ${a.alert_on_poison?"checked":""} /> 命中封号、代理故障、内容安全或 429/5xx 时推送飞书告警</label></div>
     <div class="field"><label><input id="umIso" type="checkbox" ${a.auto_isolate_enabled?"checked":""} /> 命中投毒或频繁 400 时在 CPA 侧自动临时隔离始作俑者</label></div>
     <div class="form-row-2">
       <div class="field"><label>400 错误隔离阈值（次）</label><input id="umTh" type="number" min="1" value="${a.isolate_threshold_400}" /></div>
@@ -330,47 +438,47 @@
     <div class="field"><label>CPA 自动临时隔离时长（分钟）</label><input id="umDur" type="number" min="5" value="${a.isolate_duration_minutes}" /></div>
     <div class="field">
       <label>投毒判定关键词（每行一个，命中即标红并溯源）</label>
-      <textarea id="umKw" rows="5">${d((a.poison_keywords||[]).join(`
+      <textarea id="umKw" rows="5">${o((a.poison_keywords||[]).join(`
 `))}</textarea>
     </div>
-  `;B("上游 OAuth 溯源设置",t,'<button type="button" class="btn" id="umCancel">取消</button><button type="button" class="btn btn-primary" id="umSave">应用到草稿</button>'),document.getElementById("umCancel").onclick=_,document.getElementById("umSave").onclick=()=>{a.enabled=document.getElementById("umEn").checked,a.alert_on_poison=document.getElementById("umAlert").checked,a.auto_isolate_enabled=document.getElementById("umIso").checked,a.isolate_threshold_400=Math.max(1,Number(document.getElementById("umTh").value)||3),a.isolate_window_minutes=Math.max(1,Number(document.getElementById("umWin").value)||5),a.isolate_duration_minutes=Math.max(5,Number(document.getElementById("umDur").value)||30),a.poison_keywords=document.getElementById("umKw").value.split(`
-`).map(l=>l.trim()).filter(Boolean),h(),_(),g("已更新草稿，请点击底部「保存并全集群广播」生效","ok")}}function Ae(e,a,t){const l=s.rulesLogsTab;e.innerHTML=`
+  `;E("上游 OAuth 溯源设置",t,'<button type="button" class="btn" id="umCancel">取消</button><button type="button" class="btn btn-primary" id="umSave">应用到草稿</button>'),document.getElementById("umCancel").onclick=_,document.getElementById("umSave").onclick=()=>{a.enabled=document.getElementById("umEn").checked,a.alert_on_poison=document.getElementById("umAlert").checked,a.auto_isolate_enabled=document.getElementById("umIso").checked,a.isolate_threshold_400=Math.max(1,Number(document.getElementById("umTh").value)||3),a.isolate_window_minutes=Math.max(1,Number(document.getElementById("umWin").value)||5),a.isolate_duration_minutes=Math.max(5,Number(document.getElementById("umDur").value)||10),a.poison_keywords=document.getElementById("umKw").value.split(`
+`).map(l=>l.trim()).filter(Boolean),f(),_(),g("已更新上游溯源设置，请保存生效","ok")}}function Ce(e,a,t){const l=i.rulesLogsTab;e.innerHTML=`
     <div style="display:flex;gap:8px;margin-bottom:16px;">
       <button type="button" class="btn ${l==="rules"?"btn-primary":""}" id="tabRulesBtn">风控策略配置</button>
-      <button type="button" class="btn ${l==="logs"?"btn-primary":""}" id="tabLogsBtn">全集群审计日志 (${s.eventsPage.total})</button>
+      <button type="button" class="btn ${l==="logs"?"btn-primary":""}" id="tabLogsBtn">全集群审计日志 (${i.eventsPage.total})</button>
     </div>
     <div id="rulesLogsBody"></div>
-  `,e.querySelector("#tabRulesBtn").onclick=()=>{s.rulesLogsTab="rules",a()},e.querySelector("#tabLogsBtn").onclick=async()=>{s.rulesLogsTab="logs",await t(),a()};const n=e.querySelector("#rulesLogsBody");l==="rules"?Pe(n,a):Ce(n,t)}function Pe(e,a){var v;const t=s.policyDraft;if(!t){e.innerHTML='<div class="empty-state">策略加载中...</div>';return}const l=[{val:"audit",title:"仅观察模式（首周推荐）",desc:"全集群照常采集、评分与告警，但不执行任何拦截或降级，零业务风险。"},{val:"enforce",title:"拦截生效模式",desc:"命中隔离、伪造客户端、上游不匹配或 OAuth 满载时立即生效处置。"},{val:"bypass",title:"全局紧急旁路",desc:"一键放行全部流量，仅保留心跳状态，用于极端故障演练或排查。"}],n=Array.from(new Set([...(((v=s.overview)==null?void 0:v.nodes)||[]).map(o=>o.node_id),...Object.keys(t.node_modes||{})])).sort(),c=t.node_modes||{},i=Object.keys(c).length;e.innerHTML=`
+  `,e.querySelector("#tabRulesBtn").onclick=()=>{i.rulesLogsTab="rules",a()},e.querySelector("#tabLogsBtn").onclick=async()=>{i.rulesLogsTab="logs",await t(),a()};const r=e.querySelector("#rulesLogsBody");l==="rules"?Ee(r,a):Le(r,t)}function Ee(e,a){var p;const t=i.policyDraft;if(!t){e.innerHTML='<div class="empty-state">策略加载中...</div>';return}const l=[{val:"audit",title:"仅观察模式（首周推荐）",desc:"全集群照常采集、评分与告警，但不执行任何拦截或降级，零业务风险。"},{val:"enforce",title:"拦截生效模式",desc:"命中隔离、伪造客户端、上游不匹配或 OAuth 满载时立即生效处置。"},{val:"bypass",title:"全局紧急旁路",desc:"一键放行全部流量，仅保留心跳状态，用于极端故障演练或排查。"}],r=Array.from(new Set([...(((p=i.overview)==null?void 0:p.nodes)||[]).map(n=>n.node_id),...Object.keys(t.node_modes||{})])).sort(),u=t.node_modes||{},c=Object.keys(u).length;e.innerHTML=`
     <div class="card">
       <div class="card-head">
         <div>
           <h3 class="card-title">全集群总阀门</h3>
-          <p class="card-desc">默认对全部在线 CPA 节点生效；也支持下方按节点/渠道单独覆盖（例如仅对 <code>cpa-i</code> 开启拦截），保存后 3 秒内广播（当前策略版本 v${s.policyRev}）</p>
+          <p class="card-desc">默认对全部在线 CPA 节点生效；也支持下方按节点/渠道单独覆盖（例如仅对 <code>cpa-i</code> 开启拦截），保存后 3 秒内广播（当前策略版本 v${i.policyRev}）</p>
         </div>
         <button type="button" class="btn btn-sm" id="openWhitelistBtn">白名单与自定义规则 (${(t.whitelist_callers||[]).length})</button>
       </div>
       <div class="mode-grid">
-        ${l.map(o=>`<button type="button" class="mode-card ${t.global_mode===o.val?"active":""}" data-set-mode="${o.val}">
-              <div class="mode-card-title">${o.title}</div>
-              <div class="mode-card-desc">${o.desc}</div>
+        ${l.map(n=>`<button type="button" class="mode-card ${t.global_mode===n.val?"active":""}" data-set-mode="${n.val}">
+              <div class="mode-card-title">${n.title}</div>
+              <div class="mode-card-desc">${n.desc}</div>
             </button>`).join("")}
       </div>
       <div style="margin-top:16px;padding:14px;border-radius:10px;border:1px solid var(--border);background:var(--surface-subtle);">
         <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:10px;flex-wrap:wrap;">
           <div>
-            <div style="font-size:13px;font-weight:600;color:var(--text);">分节点 / 分渠道独立模式覆盖（灰度拦截）${i>0?` <span class="badge badge-info">已覆盖 ${i} 个节点</span>`:""}</div>
+            <div style="font-size:13px;font-weight:600;color:var(--text);">分节点 / 分渠道独立模式覆盖（灰度拦截）${c>0?` <span class="badge badge-info">已覆盖 ${c} 个节点</span>`:""}</div>
             <div style="font-size:12px;color:var(--text-3);margin-top:2px;">未单独设置的节点自动跟随上方全局模式；可先挑单个渠道节点（如 <code>cpa-i</code>）切为「拦截生效」做灰度验证，其他节点不受影响。</div>
           </div>
-          ${i>0?'<button type="button" class="btn btn-sm" id="clearNodeModesBtn">全部恢复跟随全局</button>':""}
+          ${c>0?'<button type="button" class="btn btn-sm" id="clearNodeModesBtn">全部恢复跟随全局</button>':""}
         </div>
-        ${n.length===0?'<div style="font-size:12px;color:var(--text-3);">暂无在线 CPA 节点</div>':`<div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(200px,1fr));gap:8px;">
-                ${n.map(o=>{const b=c[o]||"";return`<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding:7px 10px;border-radius:8px;border:1px solid;${b==="enforce"?"border-color:#fca5a5;background:#fff5f5;":b==="audit"?"border-color:#93c5fd;background:#eff6ff;":b==="bypass"?"border-color:#cbd5e1;background:#f8fafc;":"border-color:var(--border);background:#fff;"}">
-                      <span class="mono" style="font-size:12px;font-weight:600;color:var(--text);">${d(o)}</span>
-                      <select data-node-mode="${d(o)}" style="width:auto;min-width:102px;height:28px;padding:0 6px;font-size:12px;">
-                        <option value=""${b===""?" selected":""}>跟随全局</option>
-                        <option value="audit"${b==="audit"?" selected":""}>仅观察</option>
-                        <option value="enforce"${b==="enforce"?" selected":""}>拦截生效</option>
-                        <option value="bypass"${b==="bypass"?" selected":""}>全局旁路</option>
+        ${r.length===0?'<div style="font-size:12px;color:var(--text-3);">暂无在线 CPA 节点</div>':`<div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(200px,1fr));gap:8px;">
+                ${r.map(n=>{const h=u[n]||"";return`<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding:7px 10px;border-radius:8px;border:1px solid;${h==="enforce"?"border-color:#fca5a5;background:#fff5f5;":h==="audit"?"border-color:#93c5fd;background:#eff6ff;":h==="bypass"?"border-color:#cbd5e1;background:#f8fafc;":"border-color:var(--border);background:#fff;"}">
+                      <span class="mono" style="font-size:12px;font-weight:600;color:var(--text);">${o(n)}</span>
+                      <select data-node-mode="${o(n)}" style="width:auto;min-width:102px;height:28px;padding:0 6px;font-size:12px;">
+                        <option value=""${h===""?" selected":""}>跟随全局</option>
+                        <option value="audit"${h==="audit"?" selected":""}>仅观察</option>
+                        <option value="enforce"${h==="enforce"?" selected":""}>拦截生效</option>
+                        <option value="bypass"${h==="bypass"?" selected":""}>全局旁路</option>
                       </select>
                     </div>`}).join("")}
               </div>`}
@@ -466,50 +574,53 @@
         </div>
       </div>
     </div>
-  `,e.querySelectorAll("[data-set-mode]").forEach(o=>{o.onclick=()=>{t.global_mode=o.dataset.setMode,h(),a()}}),e.querySelectorAll("[data-node-mode]").forEach(o=>{o.onchange=()=>{const b=o.dataset.nodeMode||"";if(!b)return;t.node_modes||(t.node_modes={});const w=o.value;w?t.node_modes[b]=w:delete t.node_modes[b],h(),a()}});const p=e.querySelector("#clearNodeModesBtn");p&&(p.onclick=()=>{t.node_modes={},h(),a()});const u=(o,b)=>{e.querySelector("#"+o).onchange=w=>{b(Number(w.target.value)),h()}},r=(o,b)=>{e.querySelector("#"+o).onchange=w=>{b(w.target.checked),h()}};e.querySelector("#polDetLevel").onchange=o=>{t.detection_level=o.target.value,h()},e.querySelector("#polErrDetail").onchange=o=>{t.error_detail_mode=o.target.value,h()},u("polRejectCode",o=>t.reject_status_code=o||403),r("miEn",o=>t.multi_ip.enabled=o),u("miOverlap",o=>t.multi_ip.overlap_seconds=Math.max(5,o||60)),u("miWin",o=>t.multi_ip.window_minutes=Math.max(1,o||10)),u("miWarn",o=>t.multi_ip.warn_concurrent_subnets=Math.max(2,o||2)),u("miAbuse",o=>t.multi_ip.abuse_concurrent_subnets=Math.max(2,o||3)),r("apEn",o=>t.anti_proxy.enabled=o),u("apDev",o=>t.anti_proxy.max_device_ids_24h=Math.max(1,o||4)),u("apUA",o=>t.anti_proxy.max_ua_variants_10m=Math.max(1,o||3)),r("apHdr",o=>t.anti_proxy.detect_proxy_headers=o),r("adEn",o=>t.anti_distill.enabled=o),u("adMin",o=>t.anti_distill.min_samples=Math.max(3,o||12)),u("adCache",o=>t.anti_distill.low_cache_hit_ratio=o),u("adSingle",o=>t.anti_distill.high_single_turn_ratio=o),u("adTool",o=>t.anti_distill.low_tool_usage_ratio=o),u("adCV",o=>t.anti_distill.low_interval_cv=o),u("adHrs",o=>t.anti_distill.max_active_hours_24h=Math.max(6,o||18)),u("adOutIn",o=>t.anti_distill.high_output_input_ratio=o||.6),u("thWarn",o=>t.thresholds.warn_score=Math.max(1,o||40)),u("thDeg",o=>t.thresholds.degrade_score=Math.max(1,o||60)),u("thBlk",o=>t.thresholds.block_score=Math.max(1,o||80)),u("thBanMin",o=>t.thresholds.auto_ban_minutes=Math.max(5,o||60)),e.querySelector("#openWhitelistBtn").onclick=()=>Se(a)}function Se(e){const a=s.policyDraft;if(!a)return;const t=`
+  `,e.querySelectorAll("[data-set-mode]").forEach(n=>{n.onclick=()=>{t.global_mode=n.dataset.setMode,f(),a()}}),e.querySelectorAll("[data-node-mode]").forEach(n=>{n.onchange=()=>{const h=n.dataset.nodeMode||"";if(!h)return;t.node_modes||(t.node_modes={});const x=n.value;x?t.node_modes[h]=x:delete t.node_modes[h],f(),a()}});const b=e.querySelector("#clearNodeModesBtn");b&&(b.onclick=()=>{t.node_modes={},f(),a()});const s=(n,h)=>{e.querySelector("#"+n).onchange=x=>{h(Number(x.target.value)),f()}},d=(n,h)=>{e.querySelector("#"+n).onchange=x=>{h(x.target.checked),f()}};e.querySelector("#polDetLevel").onchange=n=>{t.detection_level=n.target.value,f()},e.querySelector("#polErrDetail").onchange=n=>{t.error_detail_mode=n.target.value,f()},s("polRejectCode",n=>t.reject_status_code=n||403),d("miEn",n=>t.multi_ip.enabled=n),s("miOverlap",n=>t.multi_ip.overlap_seconds=Math.max(5,n||60)),s("miWin",n=>t.multi_ip.window_minutes=Math.max(1,n||10)),s("miWarn",n=>t.multi_ip.warn_concurrent_subnets=Math.max(2,n||2)),s("miAbuse",n=>t.multi_ip.abuse_concurrent_subnets=Math.max(2,n||3)),d("apEn",n=>t.anti_proxy.enabled=n),s("apDev",n=>t.anti_proxy.max_device_ids_24h=Math.max(1,n||4)),s("apUA",n=>t.anti_proxy.max_ua_variants_10m=Math.max(1,n||3)),d("apHdr",n=>t.anti_proxy.detect_proxy_headers=n),d("adEn",n=>t.anti_distill.enabled=n),s("adMin",n=>t.anti_distill.min_samples=Math.max(3,n||12)),s("adCache",n=>t.anti_distill.low_cache_hit_ratio=n),s("adSingle",n=>t.anti_distill.high_single_turn_ratio=n),s("adTool",n=>t.anti_distill.low_tool_usage_ratio=n),s("adCV",n=>t.anti_distill.low_interval_cv=n),s("adHrs",n=>t.anti_distill.max_active_hours_24h=Math.max(6,n||18)),s("adOutIn",n=>t.anti_distill.high_output_input_ratio=n||.6),s("thWarn",n=>t.thresholds.warn_score=Math.max(1,n||40)),s("thDeg",n=>t.thresholds.degrade_score=Math.max(1,n||60)),s("thBlk",n=>t.thresholds.block_score=Math.max(1,n||80)),s("thBanMin",n=>t.thresholds.auto_ban_minutes=Math.max(5,n||60)),e.querySelector("#openWhitelistBtn").onclick=()=>Ie(a)}function Ie(e){const a=i.policyDraft;if(!a)return;const t=`
     <div class="field">
       <label>免检白名单调用方（每行一个，支持 <code>user:42</code> 或 <code>tk_xxx</code>）</label>
-      <textarea id="wlCallers" rows="5" placeholder="user:1">${d((a.whitelist_callers||[]).join(`
+      <textarea id="wlCallers" rows="5" placeholder="user:1">${o((a.whitelist_callers||[]).join(`
 `))}</textarea>
     </div>
     <div class="field">
       <label>云机房 CIDR 列表（命中加 +20 反代风险分，每行一个 CIDR）</label>
-      <textarea id="wlCIDRs" rows="4" placeholder="198.51.100.0/24">${d((a.anti_proxy.datacenter_cidrs||[]).join(`
+      <textarea id="wlCIDRs" rows="4" placeholder="198.51.100.0/24">${o((a.anti_proxy.datacenter_cidrs||[]).join(`
 `))}</textarea>
     </div>
     <div class="field">
       <label>调用方身份透传 Header 优先级（每行一个）</label>
-      <textarea id="wlCallerHdrs" rows="3">${d((a.caller_id_headers||["X-Guard-Caller-Id"]).join(`
+      <textarea id="wlCallerHdrs" rows="3">${o((a.caller_id_headers||["X-Guard-Caller-Id"]).join(`
 `))}</textarea>
     </div>
     <div class="field">
       <label>客户端真实 IP Header 优先级（每行一个）</label>
-      <textarea id="wlIPHdrs" rows="3">${d((a.trusted_ip_headers||["X-Guard-Real-IP","CF-Connecting-IP","X-Real-IP","X-Forwarded-For"]).join(`
+      <textarea id="wlIPHdrs" rows="3">${o((a.trusted_ip_headers||["X-Guard-Real-IP","CF-Connecting-IP","X-Real-IP","X-Forwarded-For"]).join(`
 `))}</textarea>
     </div>
-  `;B("白名单与接入透传配置",t,'<button type="button" class="btn" id="wlCancel">取消</button><button type="button" class="btn btn-primary" id="wlSave">应用到草稿</button>'),document.getElementById("wlCancel").onclick=_,document.getElementById("wlSave").onclick=()=>{const l=n=>document.getElementById(n).value.split(`
-`).map(c=>c.trim()).filter(Boolean);a.whitelist_callers=l("wlCallers"),a.anti_proxy.datacenter_cidrs=l("wlCIDRs"),a.caller_id_headers=l("wlCallerHdrs"),a.trusted_ip_headers=l("wlIPHdrs"),h(),_(),e(),g("已更新白名单与透传配置，请保存生效","ok")}}function Ce(e,a){var u;const t=s.eventsPage,l=((u=s.overview)==null?void 0:u.nodes)||[];e.innerHTML=`
+  `;E("白名单与接入透传配置",t,'<button type="button" class="btn" id="wlCancel">取消</button><button type="button" class="btn btn-primary" id="wlSave">应用到草稿</button>'),document.getElementById("wlCancel").onclick=_,document.getElementById("wlSave").onclick=()=>{const l=r=>document.getElementById(r).value.split(`
+`).map(u=>u.trim()).filter(Boolean);a.whitelist_callers=l("wlCallers"),a.anti_proxy.datacenter_cidrs=l("wlCIDRs"),a.caller_id_headers=l("wlCallerHdrs"),a.trusted_ip_headers=l("wlIPHdrs"),f(),_(),e(),g("已更新白名单与透传配置，请保存生效","ok")}}function Le(e,a){var I;const t=i.eventsPage,l=t.limit>0?t.limit:50,r=typeof t.offset=="number"&&Number.isFinite(t.offset)?t.offset:i.logOffset,u=Math.max(1,Math.ceil((t.total||0)/l)),c=Math.min(u,Math.floor(r/l)+1),b=!!(i.logFilterNode||i.logFilterAction||i.logFilterQuery),s=Array.from(new Set([...(((I=i.overview)==null?void 0:I.nodes)||[]).map(v=>v.node_id),...t.nodes||[]])).sort();e.innerHTML=`
     <div class="card">
       <div class="card-head">
         <div>
           <h3 class="card-title">全集群拦截与审计日志</h3>
-          <p class="card-desc">持久化存储于控制面数据库，支持跨所有 CPA 节点统一检索与导出</p>
+          <p class="card-desc">持久化存储于控制面数据库，支持跨所有 CPA 节点统一检索与导出（大小写不敏感）</p>
         </div>
         <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
           <select id="logNodeSel" style="width:120px;">
             <option value="">全部节点</option>
-            ${l.map(r=>`<option value="${d(r.node_id)}"${s.logFilterNode===r.node_id?" selected":""}>${d(r.node_id)}</option>`).join("")}
+            ${s.map(v=>`<option value="${o(v)}"${i.logFilterNode===v?" selected":""}>${o(v)}</option>`).join("")}
           </select>
           <select id="logActSel" style="width:130px;">
             <option value="">全部动作</option>
-            <option value="reject"${s.logFilterAction==="reject"?" selected":""}>拒绝拦截</option>
-            <option value="fallback"${s.logFilterAction==="fallback"?" selected":""}>平滑回退</option>
-            <option value="audit"${s.logFilterAction==="audit"?" selected":""}>仅记录</option>
-            <option value="upstream_poison"${s.logFilterAction==="upstream_poison"?" selected":""}>上游投毒</option>
-            <option value="upstream_error"${s.logFilterAction==="upstream_error"?" selected":""}>上游异常</option>
+            <option value="reject"${i.logFilterAction==="reject"?" selected":""}>拒绝拦截</option>
+            <option value="rate_limit"${i.logFilterAction==="rate_limit"?" selected":""}>429 限流</option>
+            <option value="fallback"${i.logFilterAction==="fallback"?" selected":""}>平滑回退</option>
+            <option value="audit"${i.logFilterAction==="audit"?" selected":""}>仅记录</option>
+            <option value="upstream_poison"${i.logFilterAction==="upstream_poison"?" selected":""}>上游投毒</option>
+            <option value="upstream_content_filter"${i.logFilterAction==="upstream_content_filter"?" selected":""}>内容安全</option>
+            <option value="upstream_error"${i.logFilterAction==="upstream_error"?" selected":""}>上游异常</option>
           </select>
-          <input id="logQueryInp" type="text" placeholder="搜索用户 / IP / 原因..." value="${d(s.logFilterQuery)}" style="width:190px;" />
+          <input id="logQueryInp" type="text" placeholder="搜索用户 / IP / 原因..." value="${o(i.logFilterQuery)}" style="width:190px;" />
           <button type="button" class="btn btn-sm btn-primary" id="logSearchBtn">查询</button>
+          ${b?'<button type="button" class="btn btn-sm" id="logResetBtn">重置</button>':""}
           <button type="button" class="btn btn-sm" id="logExportCsv">导出 CSV</button>
           <button type="button" class="btn btn-sm" id="logExportJsonl">导出 JSONL</button>
         </div>
@@ -520,40 +631,40 @@
                 <tr><th>时间</th><th>节点</th><th>用户 / 调用方</th><th>客户端</th><th>上游渠道</th><th>动作</th><th>说明</th><th></th></tr>
               </thead>
               <tbody>
-                ${t.events.map((r,v)=>`<tr>
-                      <td class="mono">${d(new Date(r.ts).toLocaleString("zh-CN",{hour12:!1}))}</td>
-                      <td class="mono">${d(r.node_id)}</td>
-                      <td class="mono">${d(r.caller_display||r.caller_id||"—")}</td>
-                      <td>${d(r.detected_client||"—")}${r.spoofed?' <span class="badge badge-danger">伪造</span>':""}</td>
-                      <td class="mono">${d(r.provider||"—")}</td>
-                      <td><span class="badge ${r.action==="reject"||r.action==="upstream_poison"?"badge-danger":r.action==="fallback"||r.action==="audit"?"badge-warn":"badge-neutral"}">${d(r.action||r.kind)}</span></td>
-                      <td style="max-width:260px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${d(r.reason||r.error_summary||"")}">${d(r.reason||r.error_summary||"—")}</td>
-                      <td><button type="button" class="btn btn-sm btn-ghost" data-ev-idx="${v}">详情</button></td>
+                ${t.events.map((v,S)=>`<tr>
+                      <td class="mono">${o(new Date(v.ts).toLocaleString("zh-CN",{hour12:!1}))}</td>
+                      <td class="mono">${o(v.node_id)}</td>
+                      <td class="mono">${o(v.caller_display||v.caller_id||"—")}</td>
+                      <td>${o(v.detected_client||"—")}${v.spoofed?' <span class="badge badge-danger">伪造</span>':""}</td>
+                      <td class="mono">${o(v.provider||"—")}</td>
+                      <td><span class="badge ${v.action==="reject"||v.action==="rate_limit"||v.action==="upstream_poison"||v.action==="upstream_content_filter"?"badge-danger":v.action==="fallback"||v.action==="audit"?"badge-warn":"badge-neutral"}">${o(v.action||v.kind)}</span></td>
+                      <td style="max-width:260px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${o(v.reason||v.error_summary||"")}">${o(v.reason||v.error_summary||"—")}</td>
+                      <td><button type="button" class="btn btn-sm btn-ghost" data-ev-idx="${S}">详情</button></td>
                     </tr>`).join("")}
               </tbody>
             </table></div>
             <div style="display:flex;justify-content:space-between;align-items:center;margin-top:12px;font-size:13px;color:var(--text-3);">
-              <span>共 ${t.total} 条记录（当前第 ${t.offset+1} ~ ${Math.min(t.offset+t.events.length,t.total)} 条）</span>
+              <span>共 ${t.total} 条记录 · 第 ${c} / ${u} 页（第 ${r+1} ~ ${Math.min(r+t.events.length,t.total)} 条）</span>
               <div style="display:flex;gap:8px;">
-                <button type="button" class="btn btn-sm" id="logPrevBtn" ${t.offset<=0?"disabled":""}>上一页</button>
-                <button type="button" class="btn btn-sm" id="logNextBtn" ${t.offset+t.limit>=t.total?"disabled":""}>下一页</button>
+                <button type="button" class="btn btn-sm" id="logPrevBtn" ${r<=0?"disabled":""}>上一页</button>
+                <button type="button" class="btn btn-sm" id="logNextBtn" ${r+l>=t.total?"disabled":""}>下一页</button>
               </div>
             </div>`}
     </div>
-  `;const n={};s.logFilterNode&&(n.node_id=s.logFilterNode),s.logFilterAction&&(n.action=s.logFilterAction),s.logFilterQuery&&(n.q=s.logFilterQuery),e.querySelector("#logExportCsv").onclick=()=>{G({...n,format:"csv"},"client-guard-v3-audit.csv").catch(r=>g(r instanceof Error?r.message:"导出失败","err"))},e.querySelector("#logExportJsonl").onclick=()=>{G({...n,format:"jsonl"},"client-guard-v3-audit.jsonl").catch(r=>g(r instanceof Error?r.message:"导出失败","err"))};const c=async()=>{s.logFilterNode=e.querySelector("#logNodeSel").value,s.logFilterAction=e.querySelector("#logActSel").value,s.logFilterQuery=e.querySelector("#logQueryInp").value.trim(),s.logOffset=0,await a()};e.querySelector("#logSearchBtn").onclick=c,e.querySelector("#logQueryInp").onkeydown=r=>{r.key==="Enter"&&c()};const i=e.querySelector("#logPrevBtn");i&&(i.onclick=async()=>{s.logOffset=Math.max(0,s.logOffset-t.limit),await a()});const p=e.querySelector("#logNextBtn");p&&(p.onclick=async()=>{s.logOffset=s.logOffset+t.limit,await a()}),e.querySelectorAll("[data-ev-idx]").forEach(r=>{r.onclick=()=>{const v=t.events[Number(r.dataset.evIdx)];v&&Ie(v)}})}function Ie(e){const a=`
+  `;const d={};i.logFilterNode&&(d.node_id=i.logFilterNode),i.logFilterAction&&(d.action=i.logFilterAction),i.logFilterQuery&&(d.q=i.logFilterQuery),e.querySelector("#logExportCsv").onclick=()=>{G({...d,format:"csv"},"client-guard-v3-audit.csv").catch(v=>g(v instanceof Error?v.message:"导出失败","err"))},e.querySelector("#logExportJsonl").onclick=()=>{G({...d,format:"jsonl"},"client-guard-v3-audit.jsonl").catch(v=>g(v instanceof Error?v.message:"导出失败","err"))};const p=async()=>{i.logFilterNode=e.querySelector("#logNodeSel").value,i.logFilterAction=e.querySelector("#logActSel").value,i.logFilterQuery=e.querySelector("#logQueryInp").value.trim(),i.logOffset=0;try{await a()}catch(v){g(v instanceof Error?v.message:"查询日志失败","err")}};e.querySelector("#logNodeSel").onchange=()=>void p(),e.querySelector("#logActSel").onchange=()=>void p(),e.querySelector("#logSearchBtn").onclick=()=>void p(),e.querySelector("#logQueryInp").onkeydown=v=>{v.key==="Enter"&&p()};const n=e.querySelector("#logResetBtn");n&&(n.onclick=async()=>{i.logFilterNode="",i.logFilterAction="",i.logFilterQuery="",i.logOffset=0;try{await a()}catch(v){g(v instanceof Error?v.message:"重置失败","err")}});const h=e.querySelector("#logPrevBtn");h&&(h.onclick=async()=>{i.logOffset=Math.max(0,r-l);try{await a()}catch(v){g(v instanceof Error?v.message:"翻页失败","err")}});const x=e.querySelector("#logNextBtn");x&&(x.onclick=async()=>{i.logOffset=r+l;try{await a()}catch(v){g(v instanceof Error?v.message:"翻页失败","err")}}),e.querySelectorAll("[data-ev-idx]").forEach(v=>{v.onclick=()=>{const S=t.events[Number(v.dataset.evIdx)];S&&Ne(S)}})}function Ne(e){const a=`
     <div class="kv-grid" style="margin-bottom:14px;">
-      <div class="kv-item"><span>时间</span><strong class="mono">${d(e.ts)}</strong></div>
-      <div class="kv-item"><span>CPA 节点</span><strong class="mono">${d(e.node_id)}</strong></div>
-      <div class="kv-item"><span>调用方</span><strong class="mono">${d(e.caller_display||e.caller_id||"—")}</strong></div>
-      <div class="kv-item"><span>客户端 IP / 网段</span><strong class="mono">${d(e.client_ip||"—")} (${d(e.subnet||"—")})</strong></div>
-      <div class="kv-item"><span>识别客户端</span><strong>${d(e.detected_client||"—")}</strong></div>
-      <div class="kv-item"><span>上游渠道 / 凭证</span><strong class="mono">${d(e.provider||"—")} / ${d(e.auth_id||"—")}</strong></div>
-      <div class="kv-item"><span>模型</span><strong class="mono">${d(e.model||"—")}</strong></div>
-      <div class="kv-item"><span>执行动作</span><strong>${d(e.action||e.kind)}</strong></div>
+      <div class="kv-item"><span>时间</span><strong class="mono">${o(e.ts)}</strong></div>
+      <div class="kv-item"><span>CPA 节点</span><strong class="mono">${o(e.node_id)}</strong></div>
+      <div class="kv-item"><span>调用方</span><strong class="mono">${o(e.caller_display||e.caller_id||"—")}</strong></div>
+      <div class="kv-item"><span>客户端 IP / 网段</span><strong class="mono">${o(e.client_ip||"—")} (${o(e.subnet||"—")})</strong></div>
+      <div class="kv-item"><span>识别客户端</span><strong>${o(e.detected_client||"—")}</strong></div>
+      <div class="kv-item"><span>上游渠道 / 凭证</span><strong class="mono">${o(e.provider||"—")} / ${o(e.auth_id||"—")}</strong></div>
+      <div class="kv-item"><span>模型</span><strong class="mono">${o(e.model||"—")}</strong></div>
+      <div class="kv-item"><span>执行动作</span><strong>${o(e.action||e.kind)}</strong></div>
     </div>
     <div style="font-size:12px;color:var(--text-3);margin-bottom:6px;">完整原始 JSON 事件</div>
-    <pre style="margin:0;padding:12px;border-radius:8px;background:#0f172a;color:#e2e8f0;font-size:12px;overflow:auto;max-height:360px;">${d(JSON.stringify(e,null,2))}</pre>
-  `;B("审计事件详情",a)}function Le(e){const a=s.overview,t=s.policyDraft;if(!a||!t){e.innerHTML='<div class="empty-state">加载系统状态中...</div>';return}const l="http://127.0.0.1:9180/metrics";e.innerHTML=`
+    <pre style="margin:0;padding:12px;border-radius:8px;background:#0f172a;color:#e2e8f0;font-size:12px;overflow:auto;max-height:360px;">${o(JSON.stringify(e,null,2))}</pre>
+  `;E("审计事件详情",a)}function Oe(e){const a=i.overview,t=i.policyDraft;if(!a||!t){e.innerHTML='<div class="empty-state">加载系统状态中...</div>';return}const l="http://127.0.0.1:9180/metrics";e.innerHTML=`
     <div class="grid-2">
       <div class="card">
         <div class="card-head">
@@ -561,10 +672,10 @@
             <h3 class="card-title">控制面与持久化状态</h3>
             <p class="card-desc">独立运行于 guard-control-plane，不占用 CPA 请求主进程</p>
           </div>
-          <span class="badge badge-ok">v${d(a.version)}</span>
+          <span class="badge badge-ok">v${o(a.version)}</span>
         </div>
         <div class="kv-grid">
-          <div class="kv-item"><span>存储后端</span><strong class="mono">${d(a.store_driver)}</strong></div>
+          <div class="kv-item"><span>存储后端</span><strong class="mono">${o(a.store_driver)}</strong></div>
           <div class="kv-item"><span>策略 / 快照版本</span><strong class="mono">v${a.policy_revision} / rev-${a.snapshot_revision}</strong></div>
           <div class="kv-item"><span>在线 CPA 节点</span><strong>${a.online_nodes} / ${(a.nodes||[]).length}</strong></div>
           <div class="kv-item"><span>Nginx 统一鉴权</span><strong>${a.trust_proxy_auth?"已对接 /_ops_cpa/auth":"令牌模式"}</strong></div>
@@ -586,10 +697,10 @@
         <div class="kv-grid">
           <div class="kv-item"><span>已映射密钥数</span><strong class="mono">${a.mapped_tokens}</strong></div>
           <div class="kv-item"><span>已归并用户数</span><strong class="mono">${a.mapped_users}</strong></div>
-          <div class="kv-item"><span>最近同步时间</span><strong class="mono">${a.enricher_last_sync?d(new Date(a.enricher_last_sync).toLocaleString("zh-CN",{hour12:!1})):"—"}</strong></div>
+          <div class="kv-item"><span>最近同步时间</span><strong class="mono">${a.enricher_last_sync?o(new Date(a.enricher_last_sync).toLocaleString("zh-CN",{hour12:!1})):"—"}</strong></div>
           <div class="kv-item"><span>源头人工封号通道</span><strong>${a.newapi_configured?'<span style="color:var(--ok);">已就绪（需人工确认）</span>':'<span style="color:var(--text-3);">未配置令牌</span>'}</strong></div>
         </div>
-        ${a.enricher_error?`<div style="margin-top:10px;padding:8px 10px;border-radius:8px;background:#fef2f2;color:#991b1b;font-size:12px;">最近同步错误：${d(a.enricher_error)}</div>`:""}
+        ${a.enricher_error?`<div style="margin-top:10px;padding:8px 10px;border-radius:8px;background:#fef2f2;color:#991b1b;font-size:12px;">最近同步错误：${o(a.enricher_error)}</div>`:""}
       </div>
     </div>
 
@@ -604,7 +715,7 @@
       <div class="form-row-3">
         <div class="field" style="grid-column:span 2;">
           <label>Webhook 地址（飞书机器人 / 通用 JSON Webhook）</label>
-          <input id="alUrl" type="url" placeholder="https://open.feishu.cn/open-apis/bot/v2/hook/..." value="${d(t.alerting.webhook_url||"")}" />
+          <input id="alUrl" type="url" placeholder="https://open.feishu.cn/open-apis/bot/v2/hook/..." value="${o(t.alerting.webhook_url||"")}" />
         </div>
         <div class="field">
           <label>最低告警级别</label>
@@ -633,11 +744,11 @@
         <span class="badge badge-ok">仅内网开放</span>
       </div>
       <div style="display:flex;gap:10px;align-items:center;">
-        <input type="text" readonly class="mono" value="${d(l)}" style="flex:1;" />
+        <input type="text" readonly class="mono" value="${o(l)}" style="flex:1;" />
         <button type="button" class="btn btn-sm" id="copyMetricsBtn">复制内网地址</button>
       </div>
     </div>
-  `,e.querySelector("#setRetention").onchange=n=>{t.retention_days=Math.max(1,Number(n.target.value)||30),h()},e.querySelector("#alEn").onchange=n=>{t.alerting.enabled=n.target.checked,h()},e.querySelector("#alUrl").oninput=n=>{t.alerting.webhook_url=n.target.value.trim(),h()},e.querySelector("#alLevel").onchange=n=>{t.alerting.min_level=n.target.value,h()},e.querySelector("#alCool").onchange=n=>{t.alerting.cooldown_seconds=Math.max(30,Number(n.target.value)||300),h()},e.querySelector("#testAlertBtn").onclick=async()=>{const n=e.querySelector("#alUrl").value.trim();if(!n){g("请先填写 Webhook 地址","warn");return}try{await x("/api/v1/admin/alert/test",{method:"POST",body:{webhook_url:n}}),g("测试告警发送成功，请检查飞书群消息","ok")}catch(c){g(c instanceof Error?c.message:"测试发送失败","err")}},e.querySelector("#copyMetricsBtn").onclick=async()=>{try{await navigator.clipboard.writeText(l),g("已复制 Prometheus 指标地址","ok")}catch{g("请手动复制输入框中的地址","warn")}}}const Be={dashboard:{group:"全集群监控与处置",title:"全集群大盘"},risk:{group:"全集群监控与处置",title:"风险用户与处置"},upstreams:{group:"全集群监控与处置",title:"上游 OAuth 守护"},rules_logs:{group:"策略与系统",title:"风控策略与日志"},settings:{group:"策略与系统",title:"系统集成设置"}};function Ee(){m("saveBar").classList.toggle("show",s.dirty)}function ie(){const e=s.overview,a=Be[s.currentPage];if(m("bcGroup").textContent=a.group,m("bcPage").textContent=a.title,document.querySelectorAll("#sidebarNav .nav-item").forEach(u=>{u.classList.toggle("active",u.dataset.page===s.currentPage)}),s.focusNode){const u=m("nodeFocusTag");u.textContent=`来自节点：${s.focusNode}`,u.classList.remove("hidden")}if(!e)return;m("brandVer").textContent="v"+e.version,m("topSnapPill").textContent="rev-"+e.snapshot_revision;const t=m("topModePill"),l=m("topModeText");t.className="mode-pill "+(e.global_mode==="enforce"?"mp-enforce":e.global_mode==="bypass"?"mp-bypass":"mp-audit"),l.textContent=e.global_mode==="enforce"?"拦截生效":e.global_mode==="bypass"?"全局旁路":"仅观察";const n=m("navRiskBadge"),c=e.high_risk_callers+e.active_bans;n.textContent=String(c),n.classList.toggle("hidden",c===0);const i=m("navPoisonBadge");i.textContent=String(e.upstream_poisons),i.classList.toggle("hidden",e.upstream_poisons===0);const p=m("globalNoticeBanner");e.global_mode!=="enforce"?(m("globalNoticeText").textContent=e.global_mode==="bypass"?"当前处于「全局旁路」状态，所有拦截与降级均已暂停。":"当前处于「仅观察」模式：全集群正常采集、打分与告警，但不会真实拦截请求。",p.classList.remove("hidden")):p.classList.add("hidden")}function S(){ie();const e=m("pagesRoot");switch(s.currentPage){case"dashboard":_e(e,j);break;case"risk":xe(e,$);break;case"upstreams":ke(e,S);break;case"rules_logs":Ae(e,S,oe);break;case"settings":Le(e);break}}function j(e){s.currentPage=e,S(),e==="rules_logs"&&s.rulesLogsTab==="logs"&&oe().then(S)}async function oe(){const e=new URLSearchParams;e.set("limit","50"),e.set("offset",String(s.logOffset)),s.logFilterNode&&e.set("node_id",s.logFilterNode),s.logFilterAction&&e.set("action",s.logFilterAction),s.logFilterQuery&&e.set("q",s.logFilterQuery);const a=await x("/api/v1/admin/events?"+e.toString());s.eventsPage=a,s.currentPage==="rules_logs"&&s.rulesLogsTab==="logs"&&S()}const ne="cg_v3_auto_refresh_sec";let k=10,N=null,T=!1;function Ne(){try{const e=window.localStorage.getItem(ne);if(e===null)return 10;const a=Number(e);return a===0||a===5||a===10||a===30?a:10}catch{return 10}}function Oe(e){try{window.localStorage.setItem(ne,String(e))}catch{}}function le(){const e=document.activeElement;if(!e)return!1;const a=document.getElementById("pagesRoot");if(!a||!a.contains(e))return!1;const t=e.tagName;return t==="INPUT"||t==="TEXTAREA"||t==="SELECT"}function de(){return!!(document.hidden||!m("authGate").classList.contains("hidden")||s.dirty||te()||ae()||le())}function I(e=!1){const a=document.getElementById("autoRefreshDot");a&&(a.classList.remove("active","paused"),!(k<=0)&&a.classList.add(e?"paused":"active"))}function Te(){const e=document.getElementById("lastRefreshText");e&&(e.textContent=new Date().toLocaleTimeString("zh-CN",{hour12:!1}))}function X(){N!==null&&(window.clearInterval(N),N=null),I(!1),!(k<=0)&&(N=window.setInterval(()=>{if(de()){I(!0);return}I(!1),$(!0)},k*1e3))}async function $(e=!1){if(!T){T=!0;try{const a=new URLSearchParams({limit:"150"});s.riskFilterLevel&&a.set("level",s.riskFilterLevel),s.riskFilterSearch&&a.set("search",s.riskFilterSearch);const t=s.currentPage==="rules_logs"&&s.rulesLogsTab==="logs"&&s.logOffset===0,l=[x("/api/v1/admin/overview"),x("/api/v1/admin/policy"),x("/api/v1/admin/callers?"+a.toString()),x("/api/v1/admin/incidents?limit=100"),t?(()=>{const r=new URLSearchParams;return r.set("limit","50"),r.set("offset","0"),s.logFilterNode&&r.set("node_id",s.logFilterNode),s.logFilterAction&&r.set("action",s.logFilterAction),s.logFilterQuery&&r.set("q",s.logFilterQuery),x("/api/v1/admin/events?"+r.toString())})():Promise.resolve(null)],[n,c,i,p,u]=await Promise.all(l);if(e&&(s.dirty||te()||ae()||le())){s.overview=n,ie(),I(!0);return}s.overview=n,s.dirty||ge(c.policy,c.revision,c.updated_by,c.updated_at),s.callers=i.callers||[],s.incidents=p.incidents||[],u&&(s.eventsPage=u),Te(),I(!1),S()}catch(a){if(!e)throw a}finally{T=!1}}}async function Y(){if(!s.policyDraft)return;const e=y("saveBtn");e.disabled=!0;try{const a=await x("/api/v1/admin/policy",{method:"PUT",body:s.policyDraft});fe(),g(`策略 v${a.revision} 已保存，并生成集群快照 rev-${a.snapshot_revision}（3 秒内同步全部 CPA）`,"ok"),await $()}catch(a){g(a instanceof Error?a.message:"保存失败","err")}finally{e.disabled=!1}}async function Me(){ve(),me(),be(Ee);const e=new URLSearchParams(window.location.search);s.focusNode=e.get("node")||"",s.embedMode=e.get("embed")==="1",document.querySelectorAll("#sidebarNav .nav-item").forEach(t=>{t.onclick=()=>{const l=t.dataset.page;l&&j(l)}}),y("collapseBtn").onclick=()=>{m("app").classList.toggle("collapsed")},y("topRefreshBtn").onclick=()=>{$().then(()=>g("已刷新全集群数据","ok")).catch(t=>g(t instanceof Error?t.message:"刷新失败","err"))},k=Ne();const a=document.getElementById("autoRefreshSel");a&&(a.value=String(k),a.onchange=()=>{k=Number(a.value)||0,Oe(k),X(),g(k>0?`已开启每 ${k} 秒自动刷新`:"已关闭自动刷新","ok")}),document.addEventListener("visibilitychange",()=>{!document.hidden&&k>0&&!de()&&$(!0)}),X(),y("topModePill").onclick=()=>{s.rulesLogsTab="rules",j("rules_logs")},y("bannerSwitchEnforce").onclick=async()=>{s.policyDraft&&(s.policyDraft.global_mode="enforce",await Y())},y("discardBtn").onclick=()=>{he(),S(),g("已放弃未保存改动","warn")},y("saveBtn").onclick=()=>void Y(),y("retrySsoBtn").onclick=async()=>{const t=m("authErr");t.classList.add("hidden"),O(""),await L(!0);try{await $(),m("authGate").classList.add("hidden"),m("app").classList.remove("hidden")}catch(l){t.textContent=l instanceof Error?l.message:"尚未检测到有效管理员登录态，请先点击上方按钮登录 NewAPI 管理后台",t.classList.remove("hidden")}},y("loginBtn").onclick=async()=>{const t=J("adminTokenInput").value.trim(),l=m("authErr");l.classList.add("hidden"),O(t);try{await $(),m("authGate").classList.add("hidden"),m("app").classList.remove("hidden")}catch(n){O(""),l.textContent=n instanceof Error?n.message:"认证失败",l.classList.remove("hidden")}},J("adminTokenInput").onkeydown=t=>{t.key==="Enter"&&y("loginBtn").click()},await L(!1);try{await $(),m("authGate").classList.add("hidden"),m("app").classList.remove("hidden")}catch(t){if(t instanceof ee)m("authGate").classList.remove("hidden"),m("app").classList.add("hidden");else{m("authGate").classList.remove("hidden");const l=m("authErr");l.textContent=t instanceof Error?t.message:"无法连接控制面",l.classList.remove("hidden")}}}Me();</script>
+  `,e.querySelector("#setRetention").onchange=r=>{t.retention_days=Math.max(1,Number(r.target.value)||30),f()},e.querySelector("#alEn").onchange=r=>{t.alerting.enabled=r.target.checked,f()},e.querySelector("#alUrl").oninput=r=>{t.alerting.webhook_url=r.target.value.trim(),f()},e.querySelector("#alLevel").onchange=r=>{t.alerting.min_level=r.target.value,f()},e.querySelector("#alCool").onchange=r=>{t.alerting.cooldown_seconds=Math.max(30,Number(r.target.value)||300),f()},e.querySelector("#testAlertBtn").onclick=async()=>{const r=e.querySelector("#alUrl").value.trim();if(!r){g("请先填写 Webhook 地址","warn");return}try{await $("/api/v1/admin/alert/test",{method:"POST",body:{webhook_url:r}}),g("测试告警发送成功，请检查飞书群消息","ok")}catch(u){g(u instanceof Error?u.message:"测试发送失败","err")}},e.querySelector("#copyMetricsBtn").onclick=async()=>{try{await navigator.clipboard.writeText(l),g("已复制 Prometheus 指标地址","ok")}catch{g("请手动复制输入框中的地址","warn")}}}const Me={dashboard:{group:"全集群监控与处置",title:"全集群大盘"},risk:{group:"全集群监控与处置",title:"风险用户与处置"},upstreams:{group:"全集群监控与处置",title:"上游 OAuth 守护"},rules_logs:{group:"策略与系统",title:"风控策略与日志"},settings:{group:"策略与系统",title:"系统集成设置"}};function Te(){m("saveBar").classList.toggle("show",i.dirty)}function oe(){const e=i.overview,a=Me[i.currentPage];if(m("bcGroup").textContent=a.group,m("bcPage").textContent=a.title,document.querySelectorAll("#sidebarNav .nav-item").forEach(s=>{s.classList.toggle("active",s.dataset.page===i.currentPage)}),i.focusNode){const s=m("nodeFocusTag");s.textContent=`来自节点：${i.focusNode}`,s.classList.remove("hidden")}if(!e)return;m("brandVer").textContent="v"+e.version,m("topSnapPill").textContent="rev-"+e.snapshot_revision;const t=m("topModePill"),l=m("topModeText");t.className="mode-pill "+(e.global_mode==="enforce"?"mp-enforce":e.global_mode==="bypass"?"mp-bypass":"mp-audit"),l.textContent=e.global_mode==="enforce"?"拦截生效":e.global_mode==="bypass"?"全局旁路":"仅观察";const r=m("navRiskBadge"),u=e.high_risk_callers+e.active_bans;r.textContent=String(u),r.classList.toggle("hidden",u===0);const c=m("navPoisonBadge");c.textContent=String(e.upstream_poisons),c.classList.toggle("hidden",e.upstream_poisons===0);const b=m("globalNoticeBanner");e.global_mode!=="enforce"?(m("globalNoticeText").textContent=e.global_mode==="bypass"?"当前处于「全局旁路」状态，所有拦截与降级均已暂停。":"当前处于「仅观察」模式：全集群正常采集、打分与告警，但不会真实拦截请求。",b.classList.remove("hidden")):b.classList.add("hidden")}function C(){oe();const e=m("pagesRoot");switch(i.currentPage){case"dashboard":xe(e,z);break;case"risk":we(e,A);break;case"upstreams":Pe(e,C);break;case"rules_logs":Ce(e,C,le);break;case"settings":Oe(e);break}}function z(e){i.currentPage=e,C(),e==="rules_logs"&&i.rulesLogsTab==="logs"&&le().then(C)}async function le(){const e=new URLSearchParams;e.set("limit","50"),e.set("offset",String(i.logOffset)),i.logFilterNode&&e.set("node_id",i.logFilterNode),i.logFilterAction&&e.set("action",i.logFilterAction),i.logFilterQuery&&e.set("q",i.logFilterQuery);const a=await $("/api/v1/admin/events?"+e.toString());i.eventsPage=a,i.currentPage==="rules_logs"&&i.rulesLogsTab==="logs"&&C()}const ne="cg_v3_auto_refresh_sec";let k=10,T=null,q=!1;function Fe(){try{const e=window.localStorage.getItem(ne);if(e===null)return 10;const a=Number(e);return a===0||a===5||a===10||a===30?a:10}catch{return 10}}function qe(e){try{window.localStorage.setItem(ne,String(e))}catch{}}function re(){const e=document.activeElement;if(!e)return!1;const a=document.getElementById("pagesRoot");if(!a||!a.contains(e))return!1;const t=e.tagName;return t==="INPUT"||t==="TEXTAREA"||t==="SELECT"}function de(){return!!(document.hidden||!m("authGate").classList.contains("hidden")||i.dirty||ae()||se()||re())}function N(e=!1){const a=document.getElementById("autoRefreshDot");a&&(a.classList.remove("active","paused"),!(k<=0)&&a.classList.add(e?"paused":"active"))}function De(){const e=document.getElementById("lastRefreshText");e&&(e.textContent=new Date().toLocaleTimeString("zh-CN",{hour12:!1}))}function Y(){T!==null&&(window.clearInterval(T),T=null),N(!1),!(k<=0)&&(T=window.setInterval(()=>{if(de()){N(!0);return}N(!1),A(!0)},k*1e3))}async function A(e=!1){if(!(e&&q)){q=!0;try{const a=new URLSearchParams({limit:"150"});i.riskFilterLevel&&a.set("level",i.riskFilterLevel),i.riskFilterSearch&&a.set("search",i.riskFilterSearch);const t=i.currentPage==="rules_logs"&&i.rulesLogsTab==="logs"&&i.logOffset===0,l=[$("/api/v1/admin/overview"),$("/api/v1/admin/policy"),$("/api/v1/admin/callers?"+a.toString()),$("/api/v1/admin/incidents?limit=100"),$("/api/v1/admin/auth-health"),t?(()=>{const p=new URLSearchParams;return p.set("limit","50"),p.set("offset","0"),i.logFilterNode&&p.set("node_id",i.logFilterNode),i.logFilterAction&&p.set("action",i.logFilterAction),i.logFilterQuery&&p.set("q",i.logFilterQuery),$("/api/v1/admin/events?"+p.toString())})():Promise.resolve(null)],[r,u,c,b,s,d]=await Promise.all(l);if(e&&(i.dirty||ae()||se()||re())){i.overview=r,oe(),N(!0);return}i.overview=r,i.dirty||ge(u.policy,u.revision,u.updated_by,u.updated_at),i.callers=c.callers||[],i.incidents=b.incidents||[],i.authHealth=s.auth_health||[],d&&(i.eventsPage=d),De(),N(!1),C()}catch(a){if(!e)throw a}finally{q=!1}}}async function Z(){if(!i.policyDraft)return;const e=w("saveBtn");e.disabled=!0;try{const a=await $("/api/v1/admin/policy",{method:"PUT",body:i.policyDraft});ye(),g(`策略 v${a.revision} 已保存，并生成集群快照 rev-${a.snapshot_revision}（3 秒内同步全部 CPA）`,"ok"),await A()}catch(a){g(a instanceof Error?a.message:"保存失败","err")}finally{e.disabled=!1}}async function Re(){me(),be(),he(Te);const e=new URLSearchParams(window.location.search);i.focusNode=e.get("node")||"",i.embedMode=e.get("embed")==="1",document.querySelectorAll("#sidebarNav .nav-item").forEach(t=>{t.onclick=()=>{const l=t.dataset.page;l&&z(l)}}),w("collapseBtn").onclick=()=>{m("app").classList.toggle("collapsed")},w("topRefreshBtn").onclick=()=>{A().then(()=>g("已刷新全集群数据","ok")).catch(t=>g(t instanceof Error?t.message:"刷新失败","err"))},k=Fe();const a=document.getElementById("autoRefreshSel");a&&(a.value=String(k),a.onchange=()=>{k=Number(a.value)||0,qe(k),Y(),g(k>0?`已开启每 ${k} 秒自动刷新`:"已关闭自动刷新","ok")}),document.addEventListener("visibilitychange",()=>{!document.hidden&&k>0&&!de()&&A(!0)}),Y(),w("topModePill").onclick=()=>{i.rulesLogsTab="rules",z("rules_logs")},w("bannerSwitchEnforce").onclick=async()=>{i.policyDraft&&(i.policyDraft.global_mode="enforce",await Z())},w("discardBtn").onclick=()=>{fe(),C(),g("已放弃未保存改动","warn")},w("saveBtn").onclick=()=>void Z(),w("retrySsoBtn").onclick=async()=>{const t=m("authErr");t.classList.add("hidden"),F(""),await O(!0);try{await A(),m("authGate").classList.add("hidden"),m("app").classList.remove("hidden")}catch(l){t.textContent=l instanceof Error?l.message:"尚未检测到有效管理员登录态，请先点击上方按钮登录 NewAPI 管理后台",t.classList.remove("hidden")}},w("loginBtn").onclick=async()=>{const t=Q("adminTokenInput").value.trim(),l=m("authErr");l.classList.add("hidden"),F(t);try{await A(),m("authGate").classList.add("hidden"),m("app").classList.remove("hidden")}catch(r){F(""),l.textContent=r instanceof Error?r.message:"认证失败",l.classList.remove("hidden")}},Q("adminTokenInput").onkeydown=t=>{t.key==="Enter"&&w("loginBtn").click()},await O(!1);try{await A(),m("authGate").classList.add("hidden"),m("app").classList.remove("hidden")}catch(t){if(t instanceof te)m("authGate").classList.remove("hidden"),m("app").classList.add("hidden");else{m("authGate").classList.remove("hidden");const l=m("authErr");l.textContent=t instanceof Error?t.message:"无法连接控制面",l.classList.remove("hidden")}}}Re();</script>
   <style rel="stylesheet" crossorigin>:root{--bg: #f4f6f9;--surface: #ffffff;--surface-subtle: #f8fafc;--border: #e5e7eb;--border-strong: #d1d5db;--text: #0f172a;--text-2: #475569;--text-3: #94a3b8;--primary: #2563eb;--primary-hover: #1d4ed8;--primary-bg: #eff6ff;--primary-border: #bfdbfe;--ok: #059669;--ok-bg: #ecfdf5;--ok-border: #a7f3d0;--warn: #d97706;--warn-bg: #fffbeb;--warn-border: #fde68a;--danger: #dc2626;--danger-hover: #b91c1c;--danger-bg: #fef2f2;--danger-border: #fecaca;--info: #4f46e5;--info-bg: #eef2ff;--radius: 12px;--radius-sm: 8px;--shadow-sm: 0 1px 2px rgba(15, 23, 42, .05);--shadow-md: 0 8px 24px rgba(15, 23, 42, .08);--shadow-lg: 0 20px 50px rgba(15, 23, 42, .16);--sidebar-w: 232px;--topbar-h: 56px;--sans: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Segoe UI", Roboto, sans-serif;--mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace}*{box-sizing:border-box}html,body{height:100%}body{margin:0;background:var(--bg);color:var(--text);font-family:var(--sans);font-size:13px;line-height:1.5;-webkit-font-smoothing:antialiased}.hidden{display:none!important}.mono{font-family:var(--mono)}.num{font-variant-numeric:tabular-nums}.muted{color:var(--text-2)}.faint{color:var(--text-3)}.auth-gate{min-height:100vh;display:flex;align-items:center;justify-content:center;padding:24px;background:radial-gradient(circle at 20% 10%,#e0ebff 0%,transparent 40%),radial-gradient(circle at 80% 90%,#e0f2fe 0%,transparent 40%),var(--bg)}.auth-card{width:100%;max-width:400px;background:var(--surface);border:1px solid var(--border);border-radius:16px;padding:32px;box-shadow:var(--shadow-lg)}.auth-logo{width:44px;height:44px;border-radius:12px;background:linear-gradient(135deg,#2563eb,#4f46e5);color:#fff;display:flex;align-items:center;justify-content:center;margin-bottom:16px;box-shadow:0 6px 16px #2563eb47}.auth-title{margin:0 0 6px;font-size:20px;font-weight:700}.auth-sub{margin:0 0 22px;color:var(--text-2);font-size:13px}.auth-err{margin-top:12px;padding:9px 12px;border-radius:8px;background:var(--danger-bg);border:1px solid var(--danger-border);color:var(--danger);font-size:12px}.shell{display:flex;min-height:100vh}.sidebar{width:var(--sidebar-w);flex:0 0 var(--sidebar-w);background:var(--surface);border-right:1px solid var(--border);display:flex;flex-direction:column;position:fixed;inset:0 auto 0 0;z-index:30;transition:width .2s ease}.shell.collapsed .sidebar{width:64px;flex-basis:64px}.sidebar-head{height:var(--topbar-h);padding:0 16px;border-bottom:1px solid var(--border);display:flex;align-items:center;gap:10px;overflow:hidden}.brand-icon{width:30px;height:30px;flex:0 0 30px;border-radius:8px;background:linear-gradient(135deg,#2563eb,#4f46e5);color:#fff;display:flex;align-items:center;justify-content:center}.brand-text{min-width:0;white-space:nowrap}.brand-name{font-size:14px;font-weight:700;color:var(--text);line-height:1.2}.brand-ver{font-size:11px;color:var(--text-3);font-family:var(--mono)}.shell.collapsed .brand-text{display:none}.sidebar-nav{flex:1;overflow-y:auto;padding:12px 10px}.nav-group{margin-bottom:16px}.nav-group-label{padding:0 10px 6px;font-size:11px;font-weight:600;color:var(--text-3);letter-spacing:.04em;white-space:nowrap}.shell.collapsed .nav-group-label{text-align:center;padding:0 0 6px;font-size:10px}.nav-item{width:100%;border:0;background:transparent;color:var(--text-2);font-family:var(--sans);font-size:13px;font-weight:500;height:36px;padding:0 10px;margin-bottom:2px;border-radius:8px;display:flex;align-items:center;gap:10px;cursor:pointer;transition:background .15s,color .15s;text-align:left;white-space:nowrap;overflow:hidden}.nav-item:hover{background:#f1f5f9;color:var(--text)}.nav-item.active{background:var(--primary-bg);color:var(--primary);font-weight:600}.nav-item svg{width:16px;height:16px;flex:0 0 16px}.nav-item .nav-badge{margin-left:auto;font-size:11px;font-weight:600;padding:1px 6px;border-radius:999px;background:var(--danger-bg);color:var(--danger);font-variant-numeric:tabular-nums}.shell.collapsed .nav-item{justify-content:center;padding:0}.shell.collapsed .nav-item span{display:none}.sidebar-foot{padding:10px;border-top:1px solid var(--border)}.collapse-btn{width:100%;height:32px;border:1px solid var(--border);background:var(--surface-subtle);color:var(--text-2);border-radius:8px;display:flex;align-items:center;justify-content:center;gap:6px;cursor:pointer;font-size:12px}.collapse-btn:hover{background:#eef2f6;color:var(--text)}.shell.collapsed .collapse-btn span{display:none}.main-col{flex:1;margin-left:var(--sidebar-w);min-width:0;display:flex;flex-direction:column;transition:margin-left .2s ease}.shell.collapsed .main-col{margin-left:64px}.topbar{height:var(--topbar-h);background:var(--surface);border-bottom:1px solid var(--border);padding:0 24px;display:flex;align-items:center;justify-content:space-between;position:sticky;top:0;z-index:20}.breadcrumb{display:flex;align-items:center;gap:8px;font-size:14px}.bc-group{color:var(--text-3);font-weight:500}.bc-sep{color:var(--text-3)}.bc-page{color:var(--text);font-weight:700}.topbar-right{display:flex;align-items:center;gap:10px}.refresh-ctrl{display:inline-flex;align-items:center;gap:6px;height:30px;padding:0 10px;border-radius:999px;background:var(--surface-subtle);border:1px solid var(--border);font-size:12px;color:var(--text-2)}.refresh-dot{width:7px;height:7px;border-radius:50%;background:var(--text-3);flex:0 0 7px}.refresh-dot.active{background:var(--ok)}.refresh-dot.paused{background:var(--warn)}.refresh-select{border:0!important;background:transparent!important;padding:0 2px!important;height:auto!important;width:auto!important;font-size:12px!important;font-weight:500;color:var(--text-2);cursor:pointer;outline:none;box-shadow:none!important}.refresh-ts{font-family:var(--mono);font-size:11px;color:var(--text-3);padding-left:6px;border-left:1px solid var(--border);font-variant-numeric:tabular-nums}.mode-pill{display:inline-flex;align-items:center;gap:7px;height:30px;padding:0 12px;border-radius:999px;font-size:12px;font-weight:600;cursor:pointer;border:1px solid transparent;transition:filter .15s}.mode-pill:hover{filter:brightness(.96)}.mode-dot{width:7px;height:7px;border-radius:50%}.mp-enforce{background:var(--ok-bg);color:var(--ok);border-color:var(--ok-border)}.mp-enforce .mode-dot{background:var(--ok)}.mp-audit{background:var(--primary-bg);color:var(--primary);border-color:var(--primary-border)}.mp-audit .mode-dot{background:var(--primary)}.mp-bypass{background:#f1f5f9;color:var(--text-2);border-color:var(--border)}.mp-bypass .mode-dot{background:var(--text-3)}.content{padding:20px 24px 88px;max-width:1320px;width:100%;margin:0 auto}.global-banner{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:10px 14px;border-radius:10px;margin-bottom:16px;font-size:13px;background:var(--warn-bg);border:1px solid var(--warn-border);color:#92400e}.global-banner.banner-bypass{background:var(--danger-bg);border-color:var(--danger-border);color:#991b1b}.global-banner-left{display:flex;align-items:center;gap:8px;font-weight:500}.cascade-strip{display:flex;align-items:center;gap:10px;flex-wrap:wrap;padding:10px 14px;background:var(--surface);border:1px solid var(--border);border-radius:10px;margin-bottom:16px;font-size:12px;color:var(--text-2)}.cascade-node{display:inline-flex;align-items:center;gap:6px;padding:4px 10px;border-radius:6px;background:var(--surface-subtle);border:1px solid var(--border);font-weight:600;color:var(--text)}.cascade-node.active{background:var(--primary-bg);border-color:var(--primary-border);color:var(--primary)}.cascade-num{width:18px;height:18px;border-radius:50%;background:var(--border);color:var(--text);font-size:11px;font-weight:700;display:inline-flex;align-items:center;justify-content:center}.cascade-node.active .cascade-num{background:var(--primary);color:#fff}.cascade-arrow{color:var(--text-3);font-weight:700}@media(max-width:1024px){.grid-4{grid-template-columns:repeat(2,minmax(0,1fr))}.grid-2{grid-template-columns:1fr}}@media(max-width:860px){.mode-grid{grid-template-columns:1fr}}@media(max-width:720px){.sidebar{width:64px;flex-basis:64px}.main-col{margin-left:64px}.brand-text,.nav-item span,.collapse-btn span{display:none}.nav-item{justify-content:center;padding:0}.content{padding:14px 14px 88px}}.card{background:var(--surface);border:1px solid var(--border);border-radius:var(--radius);box-shadow:var(--shadow-sm);margin-bottom:16px}.card-head{padding:14px 18px;border-bottom:1px solid var(--border);display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}.card-title{margin:0;font-size:14.5px;font-weight:700;color:var(--text);display:flex;align-items:center;gap:8px}.card-desc{margin:4px 0 0;font-size:12.5px;color:var(--text-3);line-height:1.5;font-weight:400}.card-body{padding:18px 20px}.card-body.flush{padding:0}.card>.card-head~:not(.table-wrap):not(.filter-bar):not(.pager-bar):not(.empty-state):not(.card-body){padding-left:20px;padding-right:20px}.card>.card-head+:not(.table-wrap):not(.filter-bar):not(.pager-bar):not(.empty-state):not(.card-body){padding-top:18px}.card>:last-child:not(.card-head):not(.table-wrap):not(.filter-bar):not(.pager-bar):not(.empty-state):not(.card-body){padding-bottom:18px}.card>.table-wrap+div{margin-top:0!important;padding:12px 20px;border-top:1px solid var(--border);background:var(--surface-subtle)}.card>.empty-state{padding:40px 20px}.kpi-grid,.grid-4{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:14px;margin-bottom:16px}.grid-3{display:grid;grid-template-columns:repeat(auto-fill,minmax(280px,1fr));gap:14px;margin-bottom:16px}.grid-2{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px;margin-bottom:16px}.grid-2>.card{margin-bottom:0}.kpi-card{background:var(--surface);border:1px solid var(--border);border-radius:var(--radius);padding:16px 18px;box-shadow:var(--shadow-sm);cursor:pointer;transition:border-color .15s,transform .15s,box-shadow .15s}.kpi-card:hover{border-color:var(--primary-border);transform:translateY(-1px);box-shadow:var(--shadow-md)}.kpi-label{font-size:12px;color:var(--text-2);font-weight:500;display:flex;align-items:center;justify-content:space-between}.kpi-val{font-size:28px;font-weight:700;margin-top:6px;line-height:1.15;font-variant-numeric:tabular-nums}.kpi-sub{font-size:12px;color:var(--text-3);margin-top:6px}.mode-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px}.mode-opt,.mode-card{border:1.5px solid var(--border);border-radius:10px;padding:14px 16px;background:var(--surface);cursor:pointer;transition:all .15s;text-align:left;font-family:var(--sans);display:flex;flex-direction:column;gap:6px}.mode-opt:hover,.mode-card:hover{border-color:var(--border-strong);background:var(--surface-subtle)}.mode-opt-head{display:flex;align-items:center;justify-content:space-between;margin-bottom:6px}.mode-opt-title,.mode-card-title{font-size:14px;font-weight:700;color:var(--text);line-height:1.3}.mode-opt-desc,.mode-card-desc{font-size:12px;color:var(--text-2);margin:0;line-height:1.5;font-weight:400}.mode-card.active{border-color:var(--primary);background:var(--primary-bg);box-shadow:0 0 0 3px #2563eb1a}.mode-card.active .mode-card-title{color:var(--primary)}.mode-opt.selected-enforce{border-color:var(--ok);background:var(--ok-bg)}.mode-opt.selected-audit{border-color:var(--primary);background:var(--primary-bg)}.mode-opt.selected-bypass{border-color:var(--text-2);background:#f1f5f9}.mod-card{background:var(--surface);border:1px solid var(--border);border-radius:var(--radius);padding:16px 18px;box-shadow:var(--shadow-sm);display:flex;flex-direction:column;justify-content:space-between;gap:14px;transition:border-color .15s}.mod-card:hover{border-color:var(--border-strong)}.mod-card.mod-off{opacity:.68;background:var(--surface-subtle)}.mod-head{display:flex;align-items:center;justify-content:space-between;gap:10px}.mod-title{font-size:14px;font-weight:700;display:flex;align-items:center;gap:8px}.mod-icon{width:30px;height:30px;border-radius:8px;background:var(--primary-bg);color:var(--primary);display:inline-flex;align-items:center;justify-content:center}.mod-stats{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}.mod-stat{background:var(--surface-subtle);border:1px solid #eef2f6;border-radius:8px;padding:8px 10px}.mod-stat-k{font-size:11px;color:var(--text-3)}.mod-stat-v{font-size:13px;font-weight:700;color:var(--text);margin-top:2px;font-variant-numeric:tabular-nums}.mod-foot{display:flex;align-items:center;justify-content:space-between;padding-top:10px;border-top:1px solid #f1f5f9}.btn{display:inline-flex;align-items:center;justify-content:center;gap:6px;height:32px;padding:0 12px;border-radius:8px;border:1px solid var(--border);background:var(--surface);color:var(--text);font-family:var(--sans);font-size:12px;font-weight:600;cursor:pointer;transition:all .15s;white-space:nowrap}.btn:hover:not(:disabled){background:var(--surface-subtle);border-color:var(--border-strong)}.btn:disabled{opacity:.5;cursor:not-allowed}.btn-primary{background:var(--primary);border-color:var(--primary);color:#fff}.btn-primary:hover:not(:disabled){background:var(--primary-hover);border-color:var(--primary-hover)}.btn-danger{background:var(--danger);border-color:var(--danger);color:#fff}.btn-danger:hover:not(:disabled){background:var(--danger-hover);border-color:var(--danger-hover)}.btn-danger-ghost{background:var(--surface);border-color:var(--danger-border);color:var(--danger)}.btn-danger-ghost:hover:not(:disabled){background:var(--danger-bg)}.btn-ghost{border-color:transparent;background:transparent;color:var(--text-2)}.btn-ghost:hover:not(:disabled){background:#f1f5f9;color:var(--text)}.btn-sm{height:28px;padding:0 10px;font-size:12px}.btn-lg{height:38px;padding:0 16px;font-size:13px}.btn-icon{width:32px;padding:0}.switch{position:relative;display:inline-flex;align-items:center;cursor:pointer;gap:8px;font-size:12px;font-weight:500;color:var(--text-2)}.switch input{position:absolute;opacity:0;width:0;height:0}.switch-track{width:36px;height:20px;border-radius:999px;background:#cbd5e1;position:relative;transition:background .18s;flex:0 0 36px}.switch-track:after{content:"";position:absolute;top:2px;left:2px;width:16px;height:16px;border-radius:50%;background:#fff;box-shadow:0 1px 2px #0003;transition:transform .18s}.switch input:checked+.switch-track{background:var(--primary)}.switch input:checked+.switch-track:after{transform:translate(16px)}.seg-bar{display:inline-flex;background:#eef2f6;padding:3px;border-radius:9px;gap:2px}.seg-btn{border:0;background:transparent;color:var(--text-2);font-family:var(--sans);font-size:12px;font-weight:600;padding:6px 12px;border-radius:7px;cursor:pointer;display:inline-flex;align-items:center;gap:6px;transition:all .15s}.seg-btn.active{background:var(--surface);color:var(--text);box-shadow:0 1px 3px #0f172a14}.badge{display:inline-flex;align-items:center;gap:4px;padding:2px 8px;border-radius:999px;font-size:11px;font-weight:600;white-space:nowrap}.b-ok,.badge-ok{background:var(--ok-bg);color:var(--ok)}.b-warn,.badge-warn{background:var(--warn-bg);color:var(--warn)}.b-danger,.badge-danger{background:var(--danger-bg);color:var(--danger)}.b-primary{background:var(--primary-bg);color:var(--primary)}.b-info,.badge-info{background:var(--info-bg);color:var(--info)}.b-muted,.badge-neutral{background:#f1f5f9;color:var(--text-2)}.tag-row{display:flex;flex-wrap:wrap;gap:4px}.mini-tag{display:inline-flex;align-items:center;padding:1px 7px;border-radius:5px;font-size:11px;font-weight:500;background:#f1f5f9;color:var(--text-2);border:1px solid #e2e8f0;white-space:nowrap}.mini-tag.t-override{background:var(--primary-bg);color:var(--primary);border-color:var(--primary-border)}.mini-tag.t-risk{background:var(--danger-bg);color:var(--danger);border-color:var(--danger-border)}.table-wrap{overflow-x:auto}table{width:100%;border-collapse:collapse;font-size:13px}th{text-align:left;font-size:12px;font-weight:600;color:var(--text-2);background:var(--surface-subtle);padding:10px 14px;border-bottom:1px solid var(--border);white-space:nowrap}td{padding:11px 14px;border-bottom:1px solid #f1f5f9;vertical-align:middle}tbody tr:last-child td{border-bottom:0}tbody tr.clickable{cursor:pointer;transition:background .12s}tbody tr.clickable:hover{background:#f8fafc}.empty,.empty-state{padding:40px 20px;text-align:center;color:var(--text-3);font-size:13px;line-height:1.6}.kv-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}.kv-item{display:flex;flex-direction:column;gap:4px;padding:10px 12px;border-radius:8px;background:var(--surface-subtle);border:1px solid #eef2f6}.kv-item>span{font-size:11.5px;color:var(--text-3);font-weight:500}.kv-item>strong{font-size:13.5px;color:var(--text);font-weight:600;word-break:break-all}.bar-list{display:flex;flex-direction:column;gap:12px}.bar-row{display:grid;grid-template-columns:110px 1fr 78px;align-items:center;gap:10px}.bar-name{font-weight:600;font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.bar-track{height:8px;border-radius:999px;background:#eef2f6;overflow:hidden}.bar-fill{height:100%;border-radius:999px;background:linear-gradient(90deg,#3b82f6,#2563eb);transition:width .25s}.bar-val{text-align:right;font-size:12px;color:var(--text-2);font-variant-numeric:tabular-nums}.score-inline{display:flex;align-items:center;gap:8px}.score-bar{width:64px;height:7px;border-radius:999px;background:#eef2f6;overflow:hidden;flex:0 0 64px}.score-fill{height:100%;border-radius:999px}.sf-normal{background:var(--ok)}.sf-warn{background:var(--warn)}.sf-degrade{background:#ea580c}.sf-block{background:var(--danger)}.form-grid,.form-row-2{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px 16px}.form-row-3{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:14px 16px}.form-stack{display:flex;flex-direction:column;gap:14px}.field{display:flex;flex-direction:column;gap:6px;min-width:0}.field.full{grid-column:1 / -1}.hint{font-size:11.5px;color:var(--text-3);line-height:1.45}.field label{font-size:12px;font-weight:600;color:var(--text);display:inline-flex;align-items:center;gap:6px}input[type=text],input[type=password],input[type=number],input[type=url],select,textarea{box-sizing:border-box;width:100%;height:36px;padding:0 11px;border:1px solid var(--border);border-radius:8px;background:var(--surface);color:var(--text);font-family:var(--sans);font-size:13px;outline:none;transition:border-color .15s,box-shadow .15s}input[type=checkbox]{width:15px;height:15px;accent-color:var(--primary);cursor:pointer}@media(max-width:960px){.kpi-grid,.form-row-3{grid-template-columns:repeat(2,minmax(0,1fr))}}@media(max-width:680px){.form-row-2,.form-row-3,.kv-grid{grid-template-columns:1fr}}textarea{height:auto;padding:9px 11px;resize:vertical;font-family:var(--mono);font-size:12px;line-height:1.5}input:focus,select:focus,textarea:focus{border-color:var(--primary);box-shadow:0 0 0 3px #2563eb1f}.input-group{display:flex;gap:8px;align-items:center}.chip-group{display:flex;flex-wrap:wrap;gap:6px}.chip-opt{display:inline-flex;align-items:center;gap:5px;padding:5px 10px;border-radius:8px;border:1px solid var(--border);background:var(--surface);font-size:12px;font-weight:500;color:var(--text-2);cursor:pointer;-webkit-user-select:none;user-select:none;transition:all .15s}.chip-opt input{display:none}.chip-opt.on{background:var(--primary-bg);border-color:var(--primary);color:var(--primary);font-weight:600}.tag-editor{display:flex;flex-wrap:wrap;align-items:center;gap:6px;padding:6px 8px;min-height:38px;border:1px solid var(--border);border-radius:8px;background:var(--surface)}.tag-editor:focus-within{border-color:var(--primary);box-shadow:0 0 0 3px #2563eb1f}.tag-pill{display:inline-flex;align-items:center;gap:5px;padding:2px 8px;border-radius:6px;background:#f1f5f9;color:var(--text);font-size:12px;font-family:var(--mono)}.tag-pill button{border:0;background:transparent;color:var(--text-3);cursor:pointer;padding:0;font-size:14px;line-height:1}.tag-pill button:hover{color:var(--danger)}.tag-editor input{border:0!important;box-shadow:none!important;height:24px;padding:0 4px;min-width:120px;flex:1}.tip{position:relative;display:inline-flex;align-items:center;justify-content:center;width:15px;height:15px;border-radius:50%;background:#e2e8f0;color:#475569;font-size:10px;font-weight:700;cursor:help}.tip:after{content:attr(data-tip);position:absolute;left:50%;bottom:calc(100% + 7px);transform:translate(-50%);width:max-content;max-width:240px;padding:6px 9px;border-radius:7px;background:#0f172a;color:#fff;font-size:11px;font-weight:400;line-height:1.4;white-space:normal;opacity:0;pointer-events:none;transition:opacity .15s;z-index:90;box-shadow:var(--shadow-md)}.tip:hover:after{opacity:1}.toolbar{display:flex;align-items:center;gap:8px;flex-wrap:wrap}.filter-bar{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:12px 16px;border-bottom:1px solid var(--border);background:var(--surface-subtle)}.filter-bar input,.filter-bar select{height:32px;width:auto;min-width:130px;font-size:12px}.sim-steps{display:flex;flex-direction:column;gap:10px}.sim-step{border:1px solid var(--border);border-radius:10px;padding:12px 14px;background:var(--surface-subtle)}.sim-step-head{display:flex;align-items:center;justify-content:space-between;margin-bottom:6px;font-weight:700;font-size:13px}.sim-kv{display:grid;grid-template-columns:92px 1fr;gap:6px 10px;margin:0;font-size:12px}.sim-kv dt{color:var(--text-3);font-weight:500}.sim-kv dd{margin:0;color:var(--text);word-break:break-all}pre.code-box{margin:10px 0 0;padding:12px;border-radius:8px;background:#0f172a;color:#e2e8f0;font-family:var(--mono);font-size:11.5px;overflow:auto;max-height:280px}.info-strip{padding:11px 14px;border-radius:10px;background:var(--primary-bg);border:1px solid var(--primary-border);color:#1e3a8a;font-size:12.5px;line-height:1.6;margin-bottom:14px}.guide-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(260px,1fr));gap:12px}.guide-item{padding:12px 14px;border-radius:10px;background:var(--surface-subtle);border:1px solid #eef2f6}.guide-item-title{font-size:13px;font-weight:700;color:var(--text);margin-bottom:4px}.guide-item-desc{font-size:12px;color:var(--text-2);line-height:1.55;margin:0}details.adv-details{border:1px solid var(--border);border-radius:10px;background:var(--surface-subtle);padding:10px 12px}details.adv-details>summary{cursor:pointer;font-size:12px;font-weight:600;color:var(--text-2);-webkit-user-select:none;user-select:none}details.adv-details[open]>summary{margin-bottom:12px;color:var(--text)}.pager-bar{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:10px 16px;border-top:1px solid var(--border);background:var(--surface-subtle);font-size:12px;color:var(--text-2)}.backdrop{position:fixed;top:0;right:0;bottom:0;left:0;background:#0f172a6b;z-index:60;opacity:0;pointer-events:none;transition:opacity .2s}.backdrop.open{opacity:1;pointer-events:auto}.drawer{position:fixed;top:0;right:0;bottom:0;width:min(520px,96vw);background:var(--surface);box-shadow:var(--shadow-lg);z-index:65;display:flex;flex-direction:column;transform:translate(100%);transition:transform .22s cubic-bezier(.2,.8,.2,1)}.drawer.open{transform:translate(0)}.drawer-head{padding:16px 20px;border-bottom:1px solid var(--border);display:flex;align-items:center;justify-content:space-between;gap:12px}.drawer-title{margin:0;font-size:16px;font-weight:700}.drawer-body{flex:1;overflow-y:auto;padding:20px}.drawer-foot{padding:14px 20px;border-top:1px solid var(--border);background:var(--surface-subtle);display:flex;align-items:center;justify-content:flex-end;gap:10px}.modal-wrap{position:fixed;top:0;right:0;bottom:0;left:0;z-index:75;display:flex;align-items:center;justify-content:center;padding:20px;background:#0f172a75}.modal{width:100%;max-width:420px;background:var(--surface);border-radius:14px;box-shadow:var(--shadow-lg);overflow:hidden;animation:popIn .16s ease}@keyframes popIn{0%{opacity:0;transform:scale(.96)}to{opacity:1;transform:scale(1)}}.modal-body{padding:22px 22px 16px}.modal-title{margin:0 0 8px;font-size:16px;font-weight:700;display:flex;align-items:center;gap:8px}.modal-msg{margin:0;font-size:13px;color:var(--text-2);line-height:1.6}.modal-foot{padding:14px 22px;background:var(--surface-subtle);border-top:1px solid var(--border);display:flex;justify-content:flex-end;gap:10px}.save-bar{position:fixed;left:calc(var(--sidebar-w) + (100vw - var(--sidebar-w)) / 2);bottom:20px;transform:translate(-50%,90px);z-index:45;background:#0f172a;color:#fff;padding:10px 14px 10px 18px;border-radius:12px;box-shadow:var(--shadow-lg);display:flex;align-items:center;gap:14px;transition:transform .22s cubic-bezier(.2,.8,.2,1),left .2s ease}.shell.collapsed .save-bar{left:calc(64px + (100vw - 64px)/2)}.save-bar.show{transform:translate(-50%)}.save-dot{width:8px;height:8px;border-radius:50%;background:#f59e0b}.save-bar-text{font-size:13px;font-weight:600;white-space:nowrap}.toast-stack{position:fixed;top:68px;right:20px;z-index:95;display:flex;flex-direction:column;gap:8px;pointer-events:none}.toast-item{pointer-events:auto;min-width:220px;max-width:380px;padding:10px 14px;border-radius:10px;background:var(--surface);border:1px solid var(--border);box-shadow:var(--shadow-md);display:flex;align-items:center;gap:9px;font-size:13px;font-weight:500;animation:toastIn .18s ease}@keyframes toastIn{0%{opacity:0;transform:translateY(-8px)}to{opacity:1;transform:translateY(0)}}.toast-ok{border-left:3px solid var(--ok)}.toast-warn{border-left:3px solid var(--warn)}.toast-err{border-left:3px solid var(--danger)}.detail-metrics{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;margin-bottom:16px}.dm-item{background:var(--surface-subtle);border:1px solid var(--border);border-radius:8px;padding:10px}.dm-k{font-size:11px;color:var(--text-3)}.dm-v{font-size:15px;font-weight:700;margin-top:2px;font-variant-numeric:tabular-nums}.section-label{font-size:12px;font-weight:700;color:var(--text-2);margin:16px 0 8px;display:flex;align-items:center;justify-content:space-between}.breakdown-item{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:8px 10px;border-radius:8px;background:var(--danger-bg);border:1px solid var(--danger-border);margin-bottom:6px;font-size:12px}.drawer-intro{padding:10px 12px;border-radius:8px;background:var(--surface-subtle);border:1px solid var(--border);color:var(--text-2);font-size:12px;line-height:1.6;margin-bottom:16px}</style>
 </head>
 <body>

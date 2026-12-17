@@ -12,6 +12,7 @@ import { clearDirty, discardDraft, registerDirtyListener, setPolicyLoaded, state
 import type {
   AuditEventPage,
   CallerProfileView,
+  OAuthAuthHealthView,
   OverviewPayload,
   PageId,
   PolicyResponse,
@@ -196,7 +197,7 @@ function restartAutoRefreshTimer(): void {
 }
 
 async function refreshAll(silent = false): Promise<void> {
-  if (refreshInFlight) return;
+  if (silent && refreshInFlight) return;
   refreshInFlight = true;
   try {
     const cq = new URLSearchParams({ limit: '150' });
@@ -209,12 +210,14 @@ async function refreshAll(silent = false): Promise<void> {
       Promise<PolicyResponse>,
       Promise<{ callers: CallerProfileView[] }>,
       Promise<{ incidents: UpstreamIncident[] }>,
+      Promise<{ auth_health: OAuthAuthHealthView[] }>,
       Promise<AuditEventPage | null>,
     ] = [
       apiRequest<OverviewPayload>('/api/v1/admin/overview'),
       apiRequest<PolicyResponse>('/api/v1/admin/policy'),
       apiRequest<{ callers: CallerProfileView[] }>('/api/v1/admin/callers?' + cq.toString()),
       apiRequest<{ incidents: UpstreamIncident[] }>('/api/v1/admin/incidents?limit=100'),
+      apiRequest<{ auth_health: OAuthAuthHealthView[] }>('/api/v1/admin/auth-health'),
       refreshLogs
         ? (() => {
             const q = new URLSearchParams();
@@ -228,7 +231,7 @@ async function refreshAll(silent = false): Promise<void> {
         : Promise.resolve(null),
     ];
 
-    const [ov, polResp, callersResp, incResp, evPage] = await Promise.all(tasks);
+    const [ov, polResp, callersResp, incResp, healthResp, evPage] = await Promise.all(tasks);
 
     // If user started editing or opened a drawer while silent refresh was in flight, avoid clobbering UI state.
     if (silent && (state.dirty || isDrawerOpen() || isModalOpen() || isEditingInsidePages())) {
@@ -244,6 +247,7 @@ async function refreshAll(silent = false): Promise<void> {
     }
     state.callers = callersResp.callers || [];
     state.incidents = incResp.incidents || [];
+    state.authHealth = healthResp.auth_health || [];
     if (evPage) {
       state.eventsPage = evPage;
     }

@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -504,5 +505,122 @@ func TestUpstreamProxyAnd5xxAlertsTriggeredWithCooldown(t *testing.T) {
 	lastPayload, _ := payloadVal.Load().(string)
 	if !strings.Contains(lastPayload, "上游代理/链路故障告警") || !strings.Contains(lastPayload, "cpa-g") {
 		t.Fatalf("expected Feishu proxy outage card for cpa-g, got: %s", lastPayload)
+	}
+}
+
+func TestAuthHealthContentFilterAndNodeOfflineRecovery(t *testing.T) {
+	svc := newTestService(t, "")
+	var sentPayloads []string
+	var mu sync.Mutex
+	svc.alerts.SendOverride = func(_ context.Context, _ string, payload []byte) (int, error) {
+		mu.Lock()
+		sentPayloads = append(sentPayloads, string(payload))
+		mu.Unlock()
+		return http.StatusOK, nil
+	}
+
+	pol, _, _, _ := svc.GetPolicy()
+	pol.Alerting.Enabled = true
+	pol.Alerting.WebhookURL = "https://open.feishu.cn/open-apis/bot/v2/hook/test-hook"
+	pol.Alerting.MinLevel = config.RiskLevelBlock
+	pol.UpstreamMonitor.Enabled = true
+	pol.UpstreamMonitor.AlertOnPoison = true
+	pol.ModelRateLimits = []protocol.ModelRateLimitRule{
+		{
+			Name: "fable限流", ModelPattern: "claude-fable-5*",
+			Scope: protocol.LimitScopePerOAuthAuth, Enabled: true,
+			MaxConcurrency: 2, MaxRPM: 10, MaxRPH: 120, FallbackOnExceed: true,
+		},
+	}
+	if _, err := svc.UpdatePolicy(context.Background(), pol, "tester"); err != nil {
+		t.Fatalf("UpdatePolicy failed: %v", err)
+	}
+	snap := svc.RuntimeSnapshot()
+	if len(snap.ModelRateLimits) != 1 || snap.ModelRateLimits[0].ModelPattern != "claude-fable-5*" {
+		t.Fatalf("expected model_rate_limits in snapshot, got %+v", snap.ModelRateLimits)
+	}
+
+	// 1. Ingest 3 callers hitting the same OAuth credential + 1 content filtering rejection.
+	now := time.Now()
+	svc.IngestEvents(context.Background(), []protocol.TelemetryEvent{
+		{
+			Kind: protocol.EventKindRequest, NodeID: "cpa-d", Timestamp: now,
+			RequestID: "req-1", CallerID: "user:8", CallerDisplay: "hejie_dxm",
+			DetectedClient: config.ClientClaudeCode, TargetProvider: "claude",
+			TargetAuthID: "claude-test.json", TargetAuthType: "oauth", EffectiveAction: config.ActionAllow,
+		},
+		{
+			Kind: protocol.EventKindRequest, NodeID: "cpa-d", Timestamp: now.Add(time.Second),
+			RequestID: "req-2", CallerID: "user:12", CallerDisplay: "xuzhihong_dxm",
+			DetectedClient: config.ClientClaudeCode, TargetProvider: "claude",
+			TargetAuthID: "claude-test.json", TargetAuthType: "oauth", EffectiveAction: config.ActionAllow,
+		},
+		{
+			Kind: protocol.EventKindRequest, NodeID: "cpa-d", Timestamp: now.Add(2 * time.Second),
+			RequestID: "req-3", CallerID: "user:26", CallerDisplay: "dongdong_internal",
+			DetectedClient: config.ClientClaudeCode, TargetProvider: "claude",
+			TargetAuthID: "claude-test.json", TargetAuthType: "oauth", EffectiveAction: config.ActionAllow,
+		},
+		{
+			Kind: protocol.EventKindCompletion, NodeID: "cpa-d", Timestamp: now.Add(3 * time.Second),
+			RequestID: "req-3", CallerID: "user:26", CallerDisplay: "dongdong_internal",
+			StatusCode: 502, Outcome: "failed", TargetProvider: "claude",
+			TargetAuthID: "claude-test.json", TargetAuthType: "oauth",
+			ErrorSummary: `{"type":"error","error":{"type":"invalid_request_error","message":"Output blocked by content filtering policy"}}`,
+		},
+	})
+
+	health := svc.ListAuthHealth()
+	if len(health) != 1 {
+		t.Fatalf("expected 1 oauth auth health entry, got %d", len(health))
+	}
+	if health[0].ActiveCallers24h != 3 || health[0].ContentFilter24h != 1 || health[0].HealthStatus != AuthHealthOverloaded {
+		t.Fatalf("unexpected auth health: %+v", health[0])
+	}
+
+	callers := svc.ListCallers("", "dongdong", 5)
+	if len(callers) != 1 || callers[0].RiskScore < 25 {
+		t.Fatalf("expected content safety risk score >=25 for dongdong, got %+v", callers)
+	}
+
+	// 2. Test node offline (>60s) and recovery Feishu alerts via controllable clock.
+	base := time.Now()
+	svc.nowFunc = func() time.Time { return base }
+	svc.RecordHeartbeat(protocol.NodeHeartbeat{NodeID: "cpa-i", AgentVersion: "3.1.0", GlobalMode: "enforce"})
+	svc.nowFunc = func() time.Time { return base.Add(75 * time.Second) }
+	svc.checkNodeLiveness()
+	svc.nowFunc = func() time.Time { return base.Add(90 * time.Second) }
+	svc.RecordHeartbeat(protocol.NodeHeartbeat{NodeID: "cpa-i", AgentVersion: "3.1.0", GlobalMode: "enforce"})
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		n := len(sentPayloads)
+		mu.Unlock()
+		if n >= 3 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	mu.Lock()
+	joined := strings.Join(sentPayloads, "\n")
+	count := len(sentPayloads)
+	mu.Unlock()
+	if count < 3 {
+		t.Fatalf("expected >=3 alerts (content_filter, node_offline, node_recovered), got %d", count)
+	}
+	for _, want := range []string{"上游内容安全 / Usage Policy 审查告警", "CPA 节点失联离线告警", "CPA 节点恢复在线通知"} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("missing expected Feishu card %q in payloads", want)
+		}
+	}
+
+	// 3. Verify audit event pagination (limit/offset returned) and case-insensitive search.
+	page1, err := svc.QueryEvents(context.Background(), AuditEventFilter{Query: "CONTENT FILTERING", Limit: 1, Offset: 0})
+	if err != nil {
+		t.Fatalf("QueryEvents failed: %v", err)
+	}
+	if page1.Total != 1 || page1.Limit != 1 || page1.Offset != 0 || len(page1.Events) != 1 {
+		t.Fatalf("expected case-insensitive match with limit=1 offset=0, got %+v", page1)
 	}
 }

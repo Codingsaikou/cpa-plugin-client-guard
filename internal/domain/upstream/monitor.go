@@ -11,11 +11,12 @@ import (
 )
 
 const (
-	CategoryPoison    = "poison"
-	CategoryClient400 = "client_400"
-	CategoryRateLimit = "rate_limit"
-	CategoryServer5xx = "server_5xx"
-	CategoryOther     = "other"
+	CategoryPoison        = "poison"
+	CategoryContentFilter = "content_filter"
+	CategoryClient400     = "client_400"
+	CategoryRateLimit     = "rate_limit"
+	CategoryServer5xx     = "server_5xx"
+	CategoryOther         = "other"
 
 	maxIncidents           = 200
 	maxErrorSummaryRunes   = 360
@@ -119,6 +120,9 @@ func ClassifyFailure(cfg *config.CompiledConfig, statusCode int, authType, errMs
 	if strings.EqualFold(strings.TrimSpace(authType), "oauth") && (statusCode == 401 || statusCode == 403) {
 		return CategoryPoison
 	}
+	if errLower != "" && isContentFilterError(errLower) {
+		return CategoryContentFilter
+	}
 	if statusCode == 429 {
 		return CategoryRateLimit
 	}
@@ -129,6 +133,24 @@ func ClassifyFailure(cfg *config.CompiledConfig, statusCode int, authType, errMs
 		return CategoryServer5xx
 	}
 	return CategoryOther
+}
+
+func isContentFilterError(errLower string) bool {
+	for _, kw := range []string{
+		"content filtering policy",
+		"output blocked by content",
+		"content_policy_violation",
+		"violates our usage policy",
+		"usage policy",
+		"safety filter",
+		"blocked by safety",
+		"harmful content",
+	} {
+		if strings.Contains(errLower, kw) {
+			return true
+		}
+	}
+	return false
 }
 
 func truncateErrorSummary(raw string, statusCode int, outcome string) string {

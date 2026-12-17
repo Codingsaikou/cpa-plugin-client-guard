@@ -104,6 +104,40 @@ export interface UpstreamGuardRule {
   action: 'reject' | 'fallback' | 'audit' | 'allow';
 }
 
+export type LimitScope = 'per_oauth_auth' | 'per_caller' | 'per_node';
+
+export interface ModelRateLimitRule {
+  id?: string;
+  name?: string;
+  model_pattern: string;
+  scope: LimitScope;
+  enabled: boolean;
+  max_concurrency: number;
+  max_rpm: number;
+  max_rph: number;
+  fallback_on_exceed: boolean;
+}
+
+export interface OAuthAuthHealthView {
+  node_id: string;
+  provider: string;
+  auth_id: string;
+  health_status: 'healthy' | 'crowded' | 'overloaded' | 'poisoned';
+  reqs_1m: number;
+  reqs_1h: number;
+  reqs_24h: number;
+  active_callers_24h: number;
+  caller_names?: string[];
+  cap_hits_24h: number;
+  rate_limit_429_24h: number;
+  error_5xx_24h: number;
+  content_filter_24h: number;
+  poison_count_24h: number;
+  last_error?: string;
+  last_error_at?: string;
+  last_seen: string;
+}
+
 export interface CustomClientRule {
   client_type: string;
   user_agent_pattern?: string;
@@ -127,6 +161,7 @@ export interface PolicyConfig {
   oauth_auth_max_concurrency: number;
   oauth_lease_ttl_seconds: number;
   oauth_concurrency_fallback: boolean;
+  model_rate_limits?: ModelRateLimitRule[];
   caller_id_headers?: string[];
   trusted_ip_headers?: string[];
   whitelist_callers?: string[];
@@ -240,4 +275,5 @@ export interface AuditEventPage {
   total: number;
   limit: number;
   offset: number;
+  nodes?: string[];
 }

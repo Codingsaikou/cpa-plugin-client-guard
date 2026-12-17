@@ -30,11 +30,28 @@ func BuildPayload(evt alert.Event) ([]byte, error) {
 			titlePrefix = "Webhook 连通性测试"
 		}
 		var md string
-		if evt.Action == "upstream_poison" || evt.Action == "upstream_poison_isolated" || evt.Action == "upstream_proxy_error" || evt.Action == "upstream_error" {
+		if evt.Action == "node_offline" || evt.Action == "node_recovered" {
+			if evt.Action == "node_offline" {
+				templateColor = "red"
+				titlePrefix = "CPA 节点失联离线告警"
+			} else {
+				templateColor = "green"
+				titlePrefix = "CPA 节点恢复在线通知"
+			}
+			md = fmt.Sprintf(
+				"**节点名称**: `%s`\n**详情**: %s\n**时间 (UTC)**: `%s`",
+				config.FallbackText(evt.NodeID, "-"),
+				config.FallbackText(evt.Reason, "-"),
+				evt.Timestamp.Format(time.RFC3339),
+			)
+		} else if evt.Action == "upstream_poison" || evt.Action == "upstream_poison_isolated" || evt.Action == "upstream_proxy_error" || evt.Action == "upstream_error" || evt.Action == "upstream_content_filter" {
 			switch evt.Action {
 			case "upstream_proxy_error":
 				templateColor = "red"
 				titlePrefix = "上游代理/链路故障告警"
+			case "upstream_content_filter":
+				templateColor = "red"
+				titlePrefix = "上游内容安全 / Usage Policy 审查告警"
 			case "upstream_error":
 				templateColor = "orange"
 				titlePrefix = "上游渠道异常告警"
