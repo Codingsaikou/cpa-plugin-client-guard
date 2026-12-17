@@ -4,27 +4,7 @@ import { toast } from '../components/toast';
 import { state } from '../store/state';
 import type { NavActions, TelemetryEvent } from '../types/guard';
 import { copyToClipboard, esc, fmtDateTime, formatCallerDisplay } from '../utils/dom';
-
-function actionBadge(action: string): string {
-  switch (action) {
-    case 'reject':
-      return '<span class="badge badge-danger">拒绝拦截</span>';
-    case 'rate_limit':
-      return '<span class="badge badge-danger">429 限流</span>';
-    case 'upstream_poison':
-      return '<span class="badge badge-danger">上游投毒</span>';
-    case 'upstream_content_filter':
-      return '<span class="badge badge-danger">内容安全</span>';
-    case 'upstream_error':
-      return '<span class="badge badge-warn">上游异常</span>';
-    case 'fallback':
-      return '<span class="badge badge-warn">平滑回退</span>';
-    case 'audit':
-      return '<span class="badge badge-info">仅记录</span>';
-    default:
-      return `<span class="badge badge-neutral">${esc(action)}</span>`;
-  }
-}
+import { auditActionBadge } from '../utils/labels';
 
 export function renderLogs(
   container: HTMLElement,
@@ -49,7 +29,7 @@ export function renderLogs(
       <div class="card-head">
         <div>
           <h3 class="card-title">全集群拦截与审计日志</h3>
-          <p class="card-desc">持久化存储于控制面数据库，支持跨所有 CPA 节点统一检索与导出（大小写不敏感）。点击任意记录展开完整原因与原始事件。</p>
+          <p class="card-desc">持久化存储于控制面数据库，支持跨所有 CPA 节点统一检索与导出（不区分大小写）。点击任意记录展开完整原因与原始事件。</p>
         </div>
         <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
           <button type="button" class="btn btn-sm" id="logExportCsv">导出 CSV</button>
@@ -62,24 +42,27 @@ export function renderLogs(
           <option value="">全部节点</option>
           ${nodes.map((nid) => `<option value="${esc(nid)}"${state.logFilterNode === nid ? ' selected' : ''}>${esc(nid)}</option>`).join('')}
         </select>
-        <select id="logActSel" style="min-width:130px;">
+        <select id="logActSel" style="min-width:140px;">
           <option value="">全部动作</option>
-          <option value="reject"${state.logFilterAction === 'reject' ? ' selected' : ''}>拒绝拦截</option>
-          <option value="rate_limit"${state.logFilterAction === 'rate_limit' ? ' selected' : ''}>429 限流</option>
-          <option value="fallback"${state.logFilterAction === 'fallback' ? ' selected' : ''}>平滑回退</option>
-          <option value="audit"${state.logFilterAction === 'audit' ? ' selected' : ''}>仅记录</option>
-          <option value="upstream_poison"${state.logFilterAction === 'upstream_poison' ? ' selected' : ''}>上游投毒</option>
-          <option value="upstream_content_filter"${state.logFilterAction === 'upstream_content_filter' ? ' selected' : ''}>内容安全</option>
-          <option value="upstream_error"${state.logFilterAction === 'upstream_error' ? ' selected' : ''}>上游异常</option>
+          <option value="reject"${state.logFilterAction === 'reject' ? ' selected' : ''}>已拦截</option>
+          <option value="rate_limit"${state.logFilterAction === 'rate_limit' ? ' selected' : ''}>已限流 (429)</option>
+          <option value="fallback"${state.logFilterAction === 'fallback' ? ' selected' : ''}>自动切备用号</option>
+          <option value="audit"${state.logFilterAction === 'audit' ? ' selected' : ''}>仅记录（观察）</option>
+          <option value="upstream_poison"${state.logFilterAction === 'upstream_poison' ? ' selected' : ''}>账号被封 / 失效</option>
+          <option value="upstream_content_filter"${state.logFilterAction === 'upstream_content_filter' ? ' selected' : ''}>内容安全审查</option>
+          <option value="upstream_error"${state.logFilterAction === 'upstream_error' ? ' selected' : ''}>上游 / 代理故障</option>
         </select>
         <input id="logQueryInp" type="text" placeholder="搜索用户名 / IP / 原因 / 凭证..." value="${esc(state.logFilterQuery)}" style="min-width:230px;" />
         <button type="button" class="btn btn-sm btn-primary" id="logSearchBtn">查询</button>
-        ${hasFilters ? '<button type="button" class="btn btn-sm" id="logResetBtn">重置</button>' : ''}
+        ${hasFilters ? '<button type="button" class="btn btn-sm" id="logResetBtn">重置筛选</button>' : ''}
       </div>
 
       ${
         page.events.length === 0
-          ? '<div class="empty-state">暂无符合条件的审计日志记录</div>'
+          ? `<div class="empty-state">
+              <div>暂无符合条件的审计日志记录</div>
+              ${hasFilters ? '<button type="button" class="btn btn-sm" id="logEmptyResetBtn" style="margin-top:10px;">清空筛选查看全部日志</button>' : ''}
+            </div>`
           : `<div class="table-wrap"><table>
               <thead>
                 <tr>
@@ -89,7 +72,7 @@ export function renderLogs(
                   <th>客户端</th>
                   <th>上游渠道</th>
                   <th>动作</th>
-                  <th style="min-width:260px;">完整原因摘要</th>
+                  <th style="min-width:260px;">原因摘要</th>
                   <th></th>
                 </tr>
               </thead>
@@ -107,7 +90,7 @@ export function renderLogs(
                       </td>
                       <td style="white-space:nowrap;">${esc(ev.detected_client || '—')}${ev.spoofed ? ' <span class="badge badge-danger">伪造</span>' : ''}</td>
                       <td class="mono">${esc(ev.provider || '—')}</td>
-                      <td style="white-space:nowrap;">${actionBadge(ev.action || ev.kind)}</td>
+                      <td style="white-space:nowrap;">${auditActionBadge(ev.action || ev.kind)}</td>
                       <td style="max-width:340px;"><div class="clamp-2">${esc(summary)}</div></td>
                       <td><button type="button" class="btn btn-sm btn-ghost" data-ev-idx="${idx}">详情</button></td>
                     </tr>`;
@@ -152,6 +135,18 @@ export function renderLogs(
       toast(err instanceof Error ? err.message : '查询日志失败', 'err');
     }
   };
+  const doReset = async (): Promise<void> => {
+    state.logFilterNode = '';
+    state.logFilterAction = '';
+    state.logFilterQuery = '';
+    state.logOffset = 0;
+    try {
+      await onQueryEvents();
+    } catch (err) {
+      toast(err instanceof Error ? err.message : '重置失败', 'err');
+    }
+  };
+
   (container.querySelector('#logNodeSel') as HTMLSelectElement).onchange = () => void doSearch();
   (container.querySelector('#logActSel') as HTMLSelectElement).onchange = () => void doSearch();
   (container.querySelector('#logSearchBtn') as HTMLButtonElement).onclick = () => void doSearch();
@@ -159,19 +154,9 @@ export function renderLogs(
     if (e.key === 'Enter') void doSearch();
   };
   const resetBtn = container.querySelector('#logResetBtn') as HTMLButtonElement | null;
-  if (resetBtn) {
-    resetBtn.onclick = async () => {
-      state.logFilterNode = '';
-      state.logFilterAction = '';
-      state.logFilterQuery = '';
-      state.logOffset = 0;
-      try {
-        await onQueryEvents();
-      } catch (err) {
-        toast(err instanceof Error ? err.message : '重置失败', 'err');
-      }
-    };
-  }
+  if (resetBtn) resetBtn.onclick = () => void doReset();
+  const emptyResetBtn = container.querySelector('#logEmptyResetBtn') as HTMLButtonElement | null;
+  if (emptyResetBtn) emptyResetBtn.onclick = () => void doReset();
 
   const prev = container.querySelector('#logPrevBtn') as HTMLButtonElement | null;
   if (prev) {
@@ -214,16 +199,20 @@ export function renderLogs(
 function openEventDrawer(ev: TelemetryEvent, nav: NavActions): void {
   const who = formatCallerDisplay(ev.caller_display, ev.caller_id);
   const fullReason = ev.reason || ev.error_summary || '';
-  const isDanger = ev.action === 'reject' || ev.action === 'rate_limit' || ev.action === 'upstream_poison' || ev.action === 'upstream_content_filter';
+  const isDanger =
+    ev.action === 'reject' ||
+    ev.action === 'rate_limit' ||
+    ev.action === 'upstream_poison' ||
+    ev.action === 'upstream_content_filter';
   const rawJSON = JSON.stringify(ev, null, 2);
   const jumpKey = ev.caller_display || ev.caller_id || '';
 
   const body = `
     <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:14px;flex-wrap:wrap;">
       <div style="display:flex;align-items:center;gap:8px;">
-        ${actionBadge(ev.action || ev.kind)}
+        ${auditActionBadge(ev.action || ev.kind)}
         ${ev.status_code ? `<strong class="mono" style="font-size:13px;">HTTP ${ev.status_code}</strong>` : ''}
-        ${ev.spoofed ? '<span class="badge badge-danger">伪造冲突</span>' : ''}
+        ${ev.spoofed ? '<span class="badge badge-danger">疑似伪造客户端</span>' : ''}
       </div>
       <span class="mono" style="font-size:12px;color:var(--text-3);">${esc(fmtDateTime(ev.ts))}</span>
     </div>

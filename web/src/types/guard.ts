@@ -11,6 +11,7 @@ export interface NavActions {
   goPage: (page: PageId) => void;
   goLogsForQuery: (q: string) => void;
   goRiskForSearch: (q: string) => void;
+  goUpstreamsForSearch: (q: string) => void;
 }
 
 export type GlobalMode = 'audit' | 'enforce' | 'bypass';

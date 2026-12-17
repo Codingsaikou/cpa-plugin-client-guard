@@ -13,11 +13,16 @@ function scopeLabel(scope: LimitScope | string): string {
     case 'per_node':
       return '单节点总量';
     default:
-      return '单 OAuth 凭证';
+      return '单 OAuth 账号';
   }
 }
 
-export function renderPolicyTraffic(container: HTMLElement, onRerender: () => void): void {
+export function renderPolicyTraffic(
+  container: HTMLElement,
+  onRerender: () => void,
+  onSave: () => Promise<void>,
+  onDiscard: () => void,
+): void {
   const pol = state.policyDraft;
   if (!pol) {
     container.innerHTML = '<div class="empty-state">策略加载中...</div>';
@@ -25,9 +30,9 @@ export function renderPolicyTraffic(container: HTMLElement, onRerender: () => vo
   }
 
   const modeCards: Array<{ val: GlobalMode; title: string; desc: string }> = [
-    { val: 'audit', title: '仅观察模式（首周推荐）', desc: '全集群照常采集、评分与告警，但不执行任何拦截或降级，零业务风险。' },
-    { val: 'enforce', title: '拦截生效模式', desc: '命中隔离、伪造客户端、上游不匹配或模型/OAuth 限流时立即生效处置。' },
-    { val: 'bypass', title: '全局紧急旁路', desc: '一键放行全部流量，仅保留心跳状态，用于极端故障演练或排查。' },
+    { val: 'audit', title: '仅观察模式（首周推荐）', desc: '全集群正常采集、打分与发告警，但不执行任何拦截或限流，零业务风险。' },
+    { val: 'enforce', title: '拦截生效模式', desc: '命中隔离、伪造客户端、上游不匹配或模型/并发限流时立即生效拦截。' },
+    { val: 'bypass', title: '全局紧急旁路', desc: '一键放行全部流量，仅保留心跳监控，用于极端故障应急演练或排查。' },
   ];
 
   const knownNodes = Array.from(
@@ -44,11 +49,22 @@ export function renderPolicyTraffic(container: HTMLElement, onRerender: () => vo
   const ruleEntries = Object.entries(rules).sort((a, b) => a[0].localeCompare(b[0]));
 
   container.innerHTML = `
+    <div class="policy-action-bar ${state.dirty ? 'dirty' : ''}">
+      <div>
+        <strong style="font-size:13.5px;color:var(--text);">${state.dirty ? '有未保存的策略改动（尚未生效）' : `当前配置已同步生效（策略 v${state.policyRev}）`}</strong>
+        <div style="font-size:12px;color:var(--text-2);margin-top:2px;">${state.dirty ? '修改完所有参数后，点击右侧「保存并全集群生效」即可在 3 秒内广播至全部 CPA 节点。' : '下方所有修改会先暂存为草稿，确认无误后统一保存广播，不会半途误改线上流量。'}</div>
+      </div>
+      <div style="display:flex;gap:8px;align-items:center;">
+        ${state.dirty ? '<button type="button" class="btn btn-sm" id="topDiscardBtn">放弃改动</button>' : ''}
+        <button type="button" class="btn btn-sm ${state.dirty ? 'btn-primary' : ''}" id="topSaveBtn" ${state.dirty ? '' : 'disabled'}>${state.dirty ? '保存并全集群生效' : '当前已生效'}</button>
+      </div>
+    </div>
+
     <div class="card">
       <div class="card-head">
         <div>
           <h3 class="card-title">全集群总阀门与分节点灰度覆盖</h3>
-          <p class="card-desc">控制全集群 CPA 节点生效模式，支持按单节点独立覆盖（当前策略版本 v${state.policyRev}，保存后 3 秒内广播）。</p>
+          <p class="card-desc">选择全集群默认模式，也支持按单节点单独覆盖做灰度验证（保存后 3 秒内同步全部节点）。</p>
         </div>
         <button type="button" class="btn btn-sm" id="openWhitelistBtn">白名单与透传配置 (${(pol.whitelist_callers || []).length})</button>
       </div>
@@ -65,8 +81,8 @@ export function renderPolicyTraffic(container: HTMLElement, onRerender: () => vo
       <div style="margin-top:16px;padding:14px;border-radius:10px;border:1px solid var(--border);background:var(--surface-subtle);">
         <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:10px;flex-wrap:wrap;">
           <div>
-            <div style="font-size:13px;font-weight:600;color:var(--text);">分节点 / 分渠道独立模式覆盖（灰度拦截）${overrideCount > 0 ? ` <span class="badge badge-info">已覆盖 ${overrideCount} 个节点</span>` : ''}</div>
-            <div style="font-size:12px;color:var(--text-3);margin-top:2px;">未单独设置的节点自动跟随上方全局模式；全集群切「拦截生效」后建议点击右侧清空冗余覆写。</div>
+            <div style="font-size:13px;font-weight:600;color:var(--text);">分节点 / 分渠道独立模式覆盖（灰度拦截）${overrideCount > 0 ? ` <span class="badge badge-info">已单独设置 ${overrideCount} 台</span>` : ''}</div>
+            <div style="font-size:12px;color:var(--text-3);margin-top:2px;">未单独设置的节点自动跟随上方全局模式；全集群切「拦截生效」后建议点击右侧全部恢复跟随全局。</div>
           </div>
           ${overrideCount > 0 ? '<button type="button" class="btn btn-sm" id="clearNodeModesBtn">全部恢复跟随全局</button>' : ''}
         </div>
@@ -104,24 +120,24 @@ export function renderPolicyTraffic(container: HTMLElement, onRerender: () => vo
     <div class="card">
       <div class="card-head">
         <div>
-          <h3 class="card-title">按模型并发与速率闸门（model_rate_limits）</h3>
-          <p class="card-desc">支持通配符匹配（如 <code>claude-fable-5*</code>、<code>claude-opus-*</code>、<code>*</code>），同作用域按顺序命中首条启用规则；在撞上游 429 前主动削峰（需节点 v3.1.0+）。</p>
+          <h3 class="card-title">按模型并发与速率闸门</h3>
+          <p class="card-desc">支持通配符匹配（如 <code>claude-fable-5*</code>、<code>claude-opus-*</code>、<code>*</code>），在撞官方 429 前主动温和削峰，防止单个稀缺模型拖垮整张订阅号。</p>
         </div>
         <div style="display:flex;gap:8px;flex-wrap:wrap;">
           <button type="button" class="btn btn-sm" id="presetFableAuthBtn">+ 预设：Fable 单号防 429</button>
           <button type="button" class="btn btn-sm" id="presetFableCallerBtn">+ 预设：Fable 单人防独占</button>
           <button type="button" class="btn btn-sm" id="presetOpusAuthBtn">+ 预设：Opus 防洪兜底</button>
-          <button type="button" class="btn btn-sm btn-primary" id="addModelLimitBtn">+ 新增模型闸门</button>
+          <button type="button" class="btn btn-sm btn-primary" id="addModelLimitBtn">+ 新增规则</button>
         </div>
       </div>
       <div class="table-wrap"><table>
         <thead>
-          <tr><th>规则名称</th><th>模型通配符</th><th>作用域</th><th>并发 / RPM / RPH</th><th>超限动作</th><th>状态</th><th>操作</th></tr>
+          <tr><th>规则名称</th><th>匹配模型</th><th>生效维度</th><th>并发 / 每分钟 / 每小时</th><th>超限处理</th><th>状态</th><th>操作</th></tr>
         </thead>
         <tbody>
           ${
             modelLimits.length === 0
-              ? '<tr><td colspan="7" style="text-align:center;color:var(--text-3);padding:20px;">暂未配置按模型闸门（可点击右上角一键添加预设或自定义通配符规则）</td></tr>'
+              ? '<tr><td colspan="7" style="text-align:center;color:var(--text-3);padding:20px;">暂未配置按模型限流规则（可点击右上角一键添加推荐预设）</td></tr>'
               : modelLimits
                   .map(
                     (r, idx) => `<tr>
@@ -130,7 +146,7 @@ export function renderPolicyTraffic(container: HTMLElement, onRerender: () => vo
                       <td><span class="badge ${r.scope === 'per_oauth_auth' ? 'badge-info' : r.scope === 'per_caller' ? 'badge-warn' : 'badge-neutral'}">${scopeLabel(r.scope)}</span></td>
                       <td class="mono">${r.max_concurrency || '不限'} / ${r.max_rpm || '不限'} / ${r.max_rph || '不限'}</td>
                       <td>${r.scope === 'per_oauth_auth' && r.fallback_on_exceed ? '<span class="badge badge-info">优先切备用号</span>' : '<span class="badge badge-warn">返回 429 削峰</span>'}</td>
-                      <td><span class="badge ${r.enabled ? 'badge-ok' : 'badge-neutral'}">${r.enabled ? '启用' : '停用'}</span></td>
+                      <td><span class="badge ${r.enabled ? 'badge-ok' : 'badge-neutral'}">${r.enabled ? '已启用' : '已停用'}</span></td>
                       <td>
                         <button type="button" class="btn btn-sm" data-edit-mrl="${idx}">编辑</button>
                         <button type="button" class="btn btn-sm btn-ghost" data-del-mrl="${idx}">删除</button>
@@ -146,63 +162,47 @@ export function renderPolicyTraffic(container: HTMLElement, onRerender: () => vo
     <div class="card">
       <div class="card-head">
         <div>
-          <h3 class="card-title">单 OAuth 账号兜底并发槽位保护</h3>
-          <p class="card-desc">不区分模型的外层硬并发上限；多人共用单渠道建议设 6～8，避免正常并发工具调用撞 429。</p>
+          <h3 class="card-title">单账号总并发上限（全局保底）</h3>
+          <p class="card-desc">不区分模型的外层硬并发上限；多人共用单渠道建议设 6～8，避免正常并行工具调用撞 429。</p>
         </div>
       </div>
-      <div class="form-row-3">
+      <div class="form-row-2">
         <div class="field">
-          <label>单 OAuth 账号最大同时在途并发</label>
+          <label>单 OAuth 账号最大同时进行中请求数</label>
           <input id="upOAuthMax" type="number" min="0" max="50" value="${pol.oauth_auth_max_concurrency}" />
-          <div class="hint">单号多用户建议设 6～8；填 0 表示仅由上方模型闸门控制</div>
+          <div class="hint">越大越宽松；多人共享渠道推荐 6～8，填 0 表示仅由上方模型闸门控制</div>
         </div>
         <div class="field">
-          <label>在途租约兜底超时（秒）</label>
-          <input id="upOAuthTTL" type="number" min="30" max="1800" value="${pol.oauth_lease_ttl_seconds}" />
-          <div class="hint">防止异常断流导致槽位泄漏，默认 900 秒</div>
-        </div>
-        <div class="field">
-          <label>槽位满载时的动作</label>
+          <label>并发超限时的处理方式</label>
           <select id="upOAuthFallback">
-            <option value="true"${pol.oauth_concurrency_fallback ? ' selected' : ''}>平滑切到同池其他 OAuth 账号（多号池推荐）</option>
-            <option value="false"${!pol.oauth_concurrency_fallback ? ' selected' : ''}>直接返回 429 限流（单号容器推荐）</option>
+            <option value="true"${pol.oauth_concurrency_fallback ? ' selected' : ''}>优先自动切到同池其他 OAuth 账号（多号池推荐）</option>
+            <option value="false"${!pol.oauth_concurrency_fallback ? ' selected' : ''}>直接返回 429 请客户端稍后重试（单号容器推荐）</option>
           </select>
         </div>
       </div>
+      <details class="adv-details" style="margin-top:14px;">
+        <summary>高级连接参数（保持默认即可）</summary>
+        <div class="form-row-2">
+          <div class="field">
+            <label>卡死连接自动释放时间（秒）</label>
+            <input id="upOAuthTTL" type="number" min="30" max="1800" value="${pol.oauth_lease_ttl_seconds}" />
+            <div class="hint">防止异常断流导致并发计数永久不释放，默认 900 秒（15 分钟）</div>
+          </div>
+        </div>
+      </details>
     </div>
 
     <div class="card">
       <div class="card-head">
         <div>
           <h3 class="card-title">客户端指纹准入与上游渠道一致性规则</h3>
-          <p class="card-desc">在 CPA 选定具体上游凭证后校验真实客户端指纹（Header + Body 冲突扫描），阻止脚本和伪造客户端耗损订阅 OAuth 号。</p>
+          <p class="card-desc">在选中具体上游订阅号后校验真实客户端指纹，阻止非官方脚本或伪造请求耗损 OAuth 账号。</p>
         </div>
         <button type="button" class="btn btn-sm btn-primary" id="addUpstreamRuleBtn">+ 新增渠道规则</button>
       </div>
-      <div class="form-row-3" style="margin-bottom:14px;">
-        <div class="field">
-          <label>客户端伪造检测严格度</label>
-          <select id="polDetLevel">
-            <option value="strict"${pol.detection_level === 'strict' ? ' selected' : ''}>严格（校验 Header + Body 冲突，推荐）</option>
-            <option value="standard"${pol.detection_level === 'standard' ? ' selected' : ''}>标准（校验官方 Header + UserID 格式）</option>
-            <option value="loose"${pol.detection_level === 'loose' ? ' selected' : ''}>宽松（仅 UA 前缀）</option>
-          </select>
-        </div>
-        <div class="field">
-          <label>拦截返回详情</label>
-          <select id="polErrDetail">
-            <option value="detailed"${pol.error_detail_mode === 'detailed' ? ' selected' : ''}>详细原因（便于内部排查）</option>
-            <option value="generic"${pol.error_detail_mode === 'generic' ? ' selected' : ''}>通用脱敏文案（对外推荐）</option>
-          </select>
-        </div>
-        <div class="field">
-          <label>拦截 HTTP 状态码</label>
-          <input id="polRejectCode" type="number" min="400" max="499" value="${pol.reject_status_code}" />
-        </div>
-      </div>
       <div class="table-wrap"><table>
         <thead>
-          <tr><th>上游渠道</th><th>保护范围</th><th>允许的客户端</th><th>违例动作</th><th>操作</th></tr>
+          <tr><th>上游渠道</th><th>保护范围</th><th>允许的客户端</th><th>违例处理</th><th>操作</th></tr>
         </thead>
         <tbody>
           ${
@@ -214,7 +214,7 @@ export function renderPolicyTraffic(container: HTMLElement, onRerender: () => vo
                       <td><strong>${esc(prov)}</strong></td>
                       <td><span class="badge ${r.credential_scope === 'oauth_only' ? 'badge-info' : r.credential_scope === 'all' ? 'badge-warn' : 'badge-neutral'}">${r.credential_scope === 'oauth_only' ? '仅保护 OAuth 账号' : r.credential_scope === 'all' ? '全部凭证' : '已关闭'}</span></td>
                       <td>${(r.allowed_clients || []).map((c) => `<span class="badge badge-neutral" style="margin-right:4px;">${esc(c)}</span>`).join('') || '不限'}</td>
-                      <td><span class="badge ${r.action === 'reject' ? 'badge-danger' : r.action === 'fallback' ? 'badge-warn' : 'badge-info'}">${r.action === 'reject' ? '拒绝请求' : r.action === 'fallback' ? '切换其他凭证' : r.action === 'audit' ? '仅记录' : '放行'}</span></td>
+                      <td><span class="badge ${r.action === 'reject' ? 'badge-danger' : r.action === 'fallback' ? 'badge-warn' : 'badge-info'}">${r.action === 'reject' ? '直接拒绝 (403)' : r.action === 'fallback' ? '自动切备用号' : r.action === 'audit' ? '仅记录' : '放行'}</span></td>
                       <td>
                         <button type="button" class="btn btn-sm" data-edit-prov="${esc(prov)}">编辑</button>
                         <button type="button" class="btn btn-sm btn-ghost" data-del-prov="${esc(prov)}">删除</button>
@@ -225,8 +225,36 @@ export function renderPolicyTraffic(container: HTMLElement, onRerender: () => vo
           }
         </tbody>
       </table></div>
+      <details class="adv-details" style="margin-top:14px;">
+        <summary>高级准入与响应设置（检测严格度 / 报错文案 / 状态码）</summary>
+        <div class="form-row-3">
+          <div class="field">
+            <label>客户端伪造检测严格度</label>
+            <select id="polDetLevel">
+              <option value="strict"${pol.detection_level === 'strict' ? ' selected' : ''}>严格（校验请求头 + 请求体冲突，推荐）</option>
+              <option value="standard"${pol.detection_level === 'standard' ? ' selected' : ''}>标准（校验官方请求头 + UserID 格式）</option>
+              <option value="loose"${pol.detection_level === 'loose' ? ' selected' : ''}>宽松（仅校验 UA 前缀）</option>
+            </select>
+          </div>
+          <div class="field">
+            <label>拦截返回给客户端的详情</label>
+            <select id="polErrDetail">
+              <option value="detailed"${pol.error_detail_mode === 'detailed' ? ' selected' : ''}>详细原因（便于内部排查）</option>
+              <option value="generic"${pol.error_detail_mode === 'generic' ? ' selected' : ''}>通用脱敏文案（对外推荐）</option>
+            </select>
+          </div>
+          <div class="field">
+            <label>拦截 HTTP 状态码</label>
+            <input id="polRejectCode" type="number" min="400" max="499" value="${pol.reject_status_code}" />
+          </div>
+        </div>
+      </details>
     </div>
   `;
+
+  (container.querySelector('#topSaveBtn') as HTMLButtonElement).onclick = () => void onSave();
+  const topDiscard = container.querySelector('#topDiscardBtn') as HTMLButtonElement | null;
+  if (topDiscard) topDiscard.onclick = onDiscard;
 
   // Mode & node_modes bindings
   container.querySelectorAll<HTMLButtonElement>('[data-set-mode]').forEach((btn) => {
@@ -264,26 +292,32 @@ export function renderPolicyTraffic(container: HTMLElement, onRerender: () => vo
   (container.querySelector('#upOAuthMax') as HTMLInputElement).onchange = (e) => {
     pol.oauth_auth_max_concurrency = Math.max(0, Number((e.target as HTMLInputElement).value) || 0);
     markDirty();
+    onRerender();
   };
   (container.querySelector('#upOAuthTTL') as HTMLInputElement).onchange = (e) => {
     pol.oauth_lease_ttl_seconds = Math.max(30, Number((e.target as HTMLInputElement).value) || 300);
     markDirty();
+    onRerender();
   };
   (container.querySelector('#upOAuthFallback') as HTMLSelectElement).onchange = (e) => {
     pol.oauth_concurrency_fallback = (e.target as HTMLSelectElement).value === 'true';
     markDirty();
+    onRerender();
   };
   (container.querySelector('#polDetLevel') as HTMLSelectElement).onchange = (e) => {
     pol.detection_level = (e.target as HTMLSelectElement).value as typeof pol.detection_level;
     markDirty();
+    onRerender();
   };
   (container.querySelector('#polErrDetail') as HTMLSelectElement).onchange = (e) => {
     pol.error_detail_mode = (e.target as HTMLSelectElement).value as typeof pol.error_detail_mode;
     markDirty();
+    onRerender();
   };
   (container.querySelector('#polRejectCode') as HTMLInputElement).onchange = (e) => {
     pol.reject_status_code = Number((e.target as HTMLInputElement).value) || 403;
     markDirty();
+    onRerender();
   };
 
   // Model rate limits presets & CRUD
@@ -292,7 +326,7 @@ export function renderPolicyTraffic(container: HTMLElement, onRerender: () => vo
     pol.model_rate_limits.push(rule);
     markDirty();
     onRerender();
-    toast(`已加入「${rule.name}」草稿，点击底部保存即广播生效`, 'ok');
+    toast(`已暂存「${rule.name}」到草稿，点击「保存并全集群生效」后广播`, 'ok');
   };
   (container.querySelector('#presetFableAuthBtn') as HTMLButtonElement).onclick = () =>
     addPreset({
@@ -397,25 +431,25 @@ function openModelLimitDrawer(idx: number, rule: ModelRateLimitRule, onRerender:
       <input id="mrlName" type="text" value="${esc(rule.name || '')}" placeholder="例如：Fable 稀缺模型保护" />
     </div>
     <div class="field">
-      <label>模型匹配通配符（支持 * / ?，多个用英文逗号分隔）</label>
+      <label>匹配模型（支持 * / ? 通配符，多个用英文逗号分隔）</label>
       <input id="mrlPattern" type="text" value="${esc(rule.model_pattern)}" placeholder="claude-fable-5*" />
-      <div class="hint">同作用域下按列表顺序匹配第一条启用规则；填 <code>*</code> 可作为兜底规则</div>
+      <div class="hint">同维度下按列表顺序匹配第一条启用规则；填 <code>*</code> 可作为兜底规则</div>
     </div>
     <div class="field">
-      <label>限流作用域</label>
+      <label>限流维度</label>
       <select id="mrlScope">
-        <option value="per_oauth_auth"${rule.scope === 'per_oauth_auth' ? ' selected' : ''}>单 OAuth 凭证（保护单张账号防撞 429，推荐）</option>
+        <option value="per_oauth_auth"${rule.scope === 'per_oauth_auth' ? ' selected' : ''}>单 OAuth 账号（保护单张订阅号防撞 429，推荐）</option>
         <option value="per_caller"${rule.scope === 'per_caller' ? ' selected' : ''}>单用户防独占（白名单用户自动免检）</option>
         <option value="per_node"${rule.scope === 'per_node' ? ' selected' : ''}>单 CPA 节点总量</option>
       </select>
     </div>
     <div class="form-row-3">
       <div class="field"><label>并发上限（0=不限）</label><input id="mrlConc" type="number" min="0" value="${rule.max_concurrency}" /></div>
-      <div class="field"><label>每分钟 RPM（0=不限）</label><input id="mrlRpm" type="number" min="0" value="${rule.max_rpm}" /></div>
-      <div class="field"><label>每小时 RPH（0=不限）</label><input id="mrlRph" type="number" min="0" value="${rule.max_rph}" /></div>
+      <div class="field"><label>每分钟上限（0=不限）</label><input id="mrlRpm" type="number" min="0" value="${rule.max_rpm}" /></div>
+      <div class="field"><label>每小时上限（0=不限）</label><input id="mrlRph" type="number" min="0" value="${rule.max_rph}" /></div>
     </div>
     <div class="field">
-      <label><input id="mrlFb" type="checkbox" ${rule.fallback_on_exceed ? 'checked' : ''} /> 仅对「单 OAuth 凭证」生效：超限时优先切换同池其他凭证（无备用号则返回 429）</label>
+      <label><input id="mrlFb" type="checkbox" ${rule.fallback_on_exceed ? 'checked' : ''} /> 仅「单 OAuth 账号」生效：超限时优先切同池备用号（无备用号则返回 429）</label>
     </div>
     <div class="field">
       <label><input id="mrlEn" type="checkbox" ${rule.enabled ? 'checked' : ''} /> 启用此规则</label>
@@ -424,13 +458,13 @@ function openModelLimitDrawer(idx: number, rule: ModelRateLimitRule, onRerender:
   openDrawer(
     isNew ? '新增按模型并发/速率闸门' : `编辑模型闸门：${rule.name || rule.model_pattern}`,
     body,
-    '<button type="button" class="btn" id="mrlCancel">取消</button><button type="button" class="btn btn-primary" id="mrlOk">确定</button>',
+    '<button type="button" class="btn" id="mrlCancel">取消</button><button type="button" class="btn btn-primary" id="mrlOk">暂存到草稿</button>',
   );
   (document.getElementById('mrlCancel') as HTMLButtonElement).onclick = closeDrawer;
   (document.getElementById('mrlOk') as HTMLButtonElement).onclick = () => {
     const pattern = (document.getElementById('mrlPattern') as HTMLInputElement).value.trim();
     if (!pattern) {
-      toast('请填写模型匹配通配符', 'warn');
+      toast('请填写匹配模型通配符', 'warn');
       return;
     }
     const nextRule: ModelRateLimitRule = {
@@ -453,6 +487,7 @@ function openModelLimitDrawer(idx: number, rule: ModelRateLimitRule, onRerender:
     markDirty();
     closeDrawer();
     onRerender();
+    toast('已暂存到草稿，请点击「保存并全集群生效」完成广播', 'ok');
   };
 }
 
@@ -488,8 +523,8 @@ function openUpstreamRuleDrawer(prov: string, rule: UpstreamGuardRule, onRerende
       <label>检测到不匹配客户端时的动作</label>
       <select id="drAction">
         <option value="reject"${rule.action === 'reject' ? ' selected' : ''}>直接拒绝请求（403）</option>
-        <option value="fallback"${rule.action === 'fallback' ? ' selected' : ''}>跳过该 OAuth 凭证，切换其他可用凭证</option>
-        <option value="audit"${rule.action === 'audit' ? ' selected' : ''}>仅记录审计日志</option>
+        <option value="fallback"${rule.action === 'fallback' ? ' selected' : ''}>自动切换同池其他凭证</option>
+        <option value="audit"${rule.action === 'audit' ? ' selected' : ''}>仅记录日志</option>
         <option value="allow"${rule.action === 'allow' ? ' selected' : ''}>放行</option>
       </select>
     </div>
@@ -497,7 +532,7 @@ function openUpstreamRuleDrawer(prov: string, rule: UpstreamGuardRule, onRerende
   openDrawer(
     isNew ? '新增上游渠道保护规则' : `编辑上游规则：${prov}`,
     body,
-    '<button type="button" class="btn" id="drCancel">取消</button><button type="button" class="btn btn-primary" id="drOk">确定</button>',
+    '<button type="button" class="btn" id="drCancel">取消</button><button type="button" class="btn btn-primary" id="drOk">暂存到草稿</button>',
   );
   (document.getElementById('drCancel') as HTMLButtonElement).onclick = closeDrawer;
   (document.getElementById('drOk') as HTMLButtonElement).onclick = () => {
@@ -520,6 +555,7 @@ function openUpstreamRuleDrawer(prov: string, rule: UpstreamGuardRule, onRerende
     markDirty();
     closeDrawer();
     onRerender();
+    toast('已暂存到草稿，请点击「保存并全集群生效」完成广播', 'ok');
   };
 }
 
@@ -530,24 +566,28 @@ function openWhitelistDrawer(onRerender: () => void): void {
     <div class="field">
       <label>免检白名单调用方（每行一个，支持 <code>user:42</code> 或 <code>key:xxxx</code>）</label>
       <textarea id="wlCallers" rows="5" placeholder="user:1">${esc((pol.whitelist_callers || []).join('\n'))}</textarea>
+      <div class="hint">白名单用户跳过客户端检测、自动风控评分和单人限流</div>
     </div>
     <div class="field">
       <label>云机房 CIDR 列表（命中加 +20 反代风险分，每行一个 CIDR）</label>
       <textarea id="wlCIDRs" rows="4" placeholder="198.51.100.0/24">${esc((pol.anti_proxy.datacenter_cidrs || []).join('\n'))}</textarea>
     </div>
-    <div class="field">
-      <label>调用方身份透传 Header 优先级（每行一个）</label>
-      <textarea id="wlCallerHdrs" rows="3">${esc((pol.caller_id_headers || ['X-Guard-Caller-Id']).join('\n'))}</textarea>
-    </div>
-    <div class="field">
-      <label>客户端真实 IP Header 优先级（每行一个）</label>
-      <textarea id="wlIPHdrs" rows="3">${esc((pol.trusted_ip_headers || ['X-Guard-Real-IP', 'CF-Connecting-IP', 'X-Real-IP', 'X-Forwarded-For']).join('\n'))}</textarea>
-    </div>
+    <details class="adv-details" style="margin-top:12px;">
+      <summary>高级透传请求头设置（网关已配好一般无需修改）</summary>
+      <div class="field" style="margin-bottom:10px;">
+        <label>调用方身份透传 Header 优先级（每行一个）</label>
+        <textarea id="wlCallerHdrs" rows="3">${esc((pol.caller_id_headers || ['X-Guard-Caller-Id']).join('\n'))}</textarea>
+      </div>
+      <div class="field">
+        <label>客户端真实 IP Header 优先级（每行一个）</label>
+        <textarea id="wlIPHdrs" rows="3">${esc((pol.trusted_ip_headers || ['X-Guard-Real-IP', 'CF-Connecting-IP', 'X-Real-IP', 'X-Forwarded-For']).join('\n'))}</textarea>
+      </div>
+    </details>
   `;
   openDrawer(
     '白名单与接入透传配置',
     body,
-    '<button type="button" class="btn" id="wlCancel">取消</button><button type="button" class="btn btn-primary" id="wlSave">应用到草稿</button>',
+    '<button type="button" class="btn" id="wlCancel">取消</button><button type="button" class="btn btn-primary" id="wlSave">暂存到草稿</button>',
   );
   (document.getElementById('wlCancel') as HTMLButtonElement).onclick = closeDrawer;
   (document.getElementById('wlSave') as HTMLButtonElement).onclick = () => {
@@ -563,6 +603,6 @@ function openWhitelistDrawer(onRerender: () => void): void {
     markDirty();
     closeDrawer();
     onRerender();
-    toast('已更新白名单与透传配置，请保存生效', 'ok');
+    toast('已暂存白名单配置到草稿，请点击「保存并全集群生效」', 'ok');
   };
 }

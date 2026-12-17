@@ -5,15 +5,16 @@ import { toast } from '../components/toast';
 import { state } from '../store/state';
 import type { CallerProfileView, NavActions } from '../types/guard';
 import { esc } from '../utils/dom';
+import { riskTagLabel } from '../utils/labels';
 
 function levelBadge(c: CallerProfileView): string {
   if (c.decision?.active && c.decision.action === 'block') {
     return c.decision.newapi_banned
       ? '<span class="badge badge-danger">NewAPI 已封号</span>'
-      : '<span class="badge badge-danger">CPA 临时隔离</span>';
+      : '<span class="badge badge-danger">CPA 临时隔离中</span>';
   }
   if (c.decision?.active && c.decision.action === 'degrade') {
-    return '<span class="badge badge-warn">已降级避让 OAuth</span>';
+    return '<span class="badge badge-warn">已禁 OAuth 账号</span>';
   }
   switch (c.risk_level) {
     case 'block':
@@ -30,38 +31,45 @@ function levelBadge(c: CallerProfileView): string {
 export function renderRisk(container: HTMLElement, onRefresh: () => Promise<void>, nav: NavActions): void {
   const newapiReady = Boolean(state.overview?.newapi_configured);
   const rows = state.callers;
+  const hasFilters = Boolean(state.riskFilterLevel || state.riskFilterSearch);
 
   container.innerHTML = `
     <div class="card">
       <div class="card-head">
         <div>
           <h3 class="card-title">全集群风险用户与处置</h3>
-          <p class="card-desc">跨全部 CPA 节点自动按 NewAPI 用户归并评分。CPA 侧自动降级/临时隔离，NewAPI 源头永久封号需管理员人工二次确认。</p>
+          <p class="card-desc">跨全部 CPA 节点按 NewAPI 用户汇总风险评分。点击任意用户查看扣分依据；CPA 侧临时隔离 3 秒生效，NewAPI 永久封号需人工二次确认。</p>
         </div>
-        <div style="display:flex;gap:8px;align-items:center;">
-          <select id="riskLevelSel" style="width:130px;">
-            <option value="">全部等级</option>
-            <option value="banned"${state.riskFilterLevel === 'banned' ? ' selected' : ''}>隔离中</option>
-            <option value="block"${state.riskFilterLevel === 'block' ? ' selected' : ''}>极高风险</option>
-            <option value="degrade"${state.riskFilterLevel === 'degrade' ? ' selected' : ''}>高风险</option>
-            <option value="warn"${state.riskFilterLevel === 'warn' ? ' selected' : ''}>关注</option>
-          </select>
-          <input id="riskSearchInp" type="text" placeholder="搜索用户名 / IP / 特征..." value="${esc(state.riskFilterSearch)}" style="width:210px;" />
-          <button type="button" class="btn btn-sm" id="riskQueryBtn">筛选</button>
-        </div>
+        <span class="badge badge-neutral">当前展示 ${rows.length} 位活跃用户</span>
+      </div>
+
+      <div class="filter-bar">
+        <select id="riskLevelSel" style="min-width:130px;">
+          <option value="">全部等级</option>
+          <option value="banned"${state.riskFilterLevel === 'banned' ? ' selected' : ''}>隔离中</option>
+          <option value="block"${state.riskFilterLevel === 'block' ? ' selected' : ''}>极高风险</option>
+          <option value="degrade"${state.riskFilterLevel === 'degrade' ? ' selected' : ''}>高风险</option>
+          <option value="warn"${state.riskFilterLevel === 'warn' ? ' selected' : ''}>关注</option>
+        </select>
+        <input id="riskSearchInp" type="text" placeholder="搜索用户名 / IP / 特征..." value="${esc(state.riskFilterSearch)}" style="min-width:220px;" />
+        <button type="button" class="btn btn-sm btn-primary" id="riskQueryBtn">筛选</button>
+        ${hasFilters ? '<button type="button" class="btn btn-sm" id="riskResetBtn">重置筛选</button>' : ''}
       </div>
 
       ${
         rows.length === 0
-          ? '<div class="empty-state">当前筛选条件下暂无风险调用方记录</div>'
+          ? `<div class="empty-state">
+              <div>当前筛选条件下暂无活跃风险用户记录${state.riskFilterSearch ? `（关键词：${esc(state.riskFilterSearch)}）` : ''}</div>
+              ${hasFilters ? '<button type="button" class="btn btn-sm" id="riskEmptyResetBtn" style="margin-top:10px;">清空筛选查看全部用户</button>' : ''}
+            </div>`
           : `<div class="table-wrap"><table>
               <thead>
                 <tr>
                   <th>用户 / 调用方</th>
                   <th>状态</th>
                   <th>风险分</th>
-                  <th>网段并发 / 设备数</th>
-                  <th>缓存命中 / 单轮比</th>
+                  <th>同时在线网段 / 24h 设备</th>
+                  <th>缓存命中 / 单轮占比</th>
                   <th>活跃 CPA 节点</th>
                   <th>请求 / 拦截</th>
                   <th>操作</th>
@@ -76,7 +84,7 @@ export function renderRisk(container: HTMLElement, onRefresh: () => Promise<void
                         <div class="mono" style="font-size:11px;color:var(--text-3);">${esc(c.caller_id)}${c.user_id ? ` · uid=${c.user_id}` : ''}${c.last_ip ? ` · ${esc(c.last_ip)}` : ''}</div>
                       </td>
                       <td>${levelBadge(c)}</td>
-                      <td><strong style="color:${c.risk_score >= 80 ? 'var(--danger)' : c.risk_score >= 60 ? 'var(--warn)' : 'var(--text-1)'};">${c.risk_score}</strong></td>
+                      <td><strong style="color:${c.risk_score >= 80 ? 'var(--danger)' : c.risk_score >= 60 ? 'var(--warn)' : 'var(--text)'};">${c.risk_score}</strong></td>
                       <td class="mono">${c.overlap_subnets_10m} 网段 / ${c.device_ids_24h} 设备</td>
                       <td class="mono">${Math.round((c.cache_hit_ratio || 0) * 100)}% / ${Math.round((c.single_turn_ratio || 0) * 100)}%</td>
                       <td class="mono">${esc((c.active_nodes || []).join(', ') || '—')}</td>
@@ -96,12 +104,21 @@ export function renderRisk(container: HTMLElement, onRefresh: () => Promise<void
     state.riskFilterSearch = (container.querySelector('#riskSearchInp') as HTMLInputElement).value.trim();
     await onRefresh();
   };
+  const resetFilter = async (): Promise<void> => {
+    state.riskFilterLevel = '';
+    state.riskFilterSearch = '';
+    await onRefresh();
+  };
 
   (container.querySelector('#riskLevelSel') as HTMLSelectElement).onchange = applyFilter;
   (container.querySelector('#riskQueryBtn') as HTMLButtonElement).onclick = applyFilter;
   (container.querySelector('#riskSearchInp') as HTMLInputElement).onkeydown = (e) => {
     if (e.key === 'Enter') void applyFilter();
   };
+  const resetBtn = container.querySelector('#riskResetBtn') as HTMLButtonElement | null;
+  if (resetBtn) resetBtn.onclick = resetFilter;
+  const emptyResetBtn = container.querySelector('#riskEmptyResetBtn') as HTMLButtonElement | null;
+  if (emptyResetBtn) emptyResetBtn.onclick = resetFilter;
 
   container.querySelectorAll<HTMLElement>('[data-risk-row]').forEach((row) => {
     row.onclick = () => {
@@ -126,8 +143,8 @@ function openCallerDrawer(c: CallerProfileView, newapiReady: boolean, onRefresh:
     (c.breakdown || []).length > 0
       ? (c.breakdown || [])
           .map(
-            (b) => `<div style="display:flex;justify-content:space-between;padding:8px 10px;border:1px solid var(--border);border-radius:8px;margin-bottom:6px;background:#fafbfd;">
-              <div><strong>${esc(b.tag)}</strong><div style="font-size:12px;color:var(--text-3);">${esc(b.detail)}</div></div>
+            (b) => `<div style="display:flex;justify-content:space-between;align-items:flex-start;gap:10px;padding:9px 11px;border:1px solid var(--border);border-radius:8px;margin-bottom:6px;background:#fafbfd;">
+              <div><strong>${esc(riskTagLabel(b.tag))}</strong><div style="font-size:12px;color:var(--text-3);margin-top:2px;">${esc(b.detail)}</div></div>
               <span class="badge badge-danger">+${b.points} 分</span>
             </div>`,
           )
@@ -145,9 +162,9 @@ function openCallerDrawer(c: CallerProfileView, newapiReady: boolean, onRefresh:
 
     ${
       c.decision?.active
-        ? `<div style="padding:10px 12px;border-radius:8px;background:#fef2f2;border:1px solid #fecaca;margin-bottom:14px;font-size:13px;">
-            <strong>当前生效处置：</strong>${esc(c.decision.reason)}<br/>
-            <span style="color:var(--text-3);">来源：${esc(c.decision.source)} · 操作人：${esc(c.decision.created_by || 'auto')}${c.decision.expires_at ? ` · 截止：${esc(new Date(c.decision.expires_at).toLocaleString('zh-CN', { hour12: false }))}` : ' · 长期有效'}</span>
+        ? `<div class="advice-box danger">
+            <div class="advice-title">当前生效处置：${esc(c.decision.reason)}</div>
+            <div>来源：${esc(c.decision.source)} · 操作人：${esc(c.decision.created_by || '自动风控')}${c.decision.expires_at ? ` · 截止：${esc(new Date(c.decision.expires_at).toLocaleString('zh-CN', { hour12: false }))}` : ' · 长期有效'}</div>
           </div>`
         : ''
     }
@@ -155,22 +172,22 @@ function openCallerDrawer(c: CallerProfileView, newapiReady: boolean, onRefresh:
     <div class="kv-grid" style="margin-bottom:16px;">
       <div class="kv-item"><span>风险总分</span><strong>${c.risk_score} / 100</strong></div>
       <div class="kv-item"><span>活跃 CPA 节点</span><strong class="mono">${esc((c.active_nodes || []).join(', ') || '—')}</strong></div>
-      <div class="kv-item"><span>合并令牌名</span><strong>${esc((c.token_names || []).join(', ') || '—')}</strong></div>
+      <div class="kv-item"><span>关联密钥名</span><strong>${esc((c.token_names || []).join(', ') || '—')}</strong></div>
       <div class="kv-item"><span>最近 IP / 客户端</span><strong class="mono">${esc(c.last_ip || '—')} / ${esc(c.last_client_type || '—')}</strong></div>
-      <div class="kv-item"><span>并发网段 / 24h 设备</span><strong class="mono">${c.overlap_subnets_10m} / ${c.device_ids_24h}</strong></div>
-      <div class="kv-item"><span>Prompt 缓存 / 单轮占比</span><strong class="mono">${Math.round((c.cache_hit_ratio || 0) * 100)}% / ${Math.round((c.single_turn_ratio || 0) * 100)}%</strong></div>
-      <div class="kv-item"><span>工具占比 / 输出输入比</span><strong class="mono">${Math.round((c.tool_usage_ratio || 0) * 100)}% / ${(c.output_input_ratio || 0).toFixed(3)}</strong></div>
-      <div class="kv-item"><span>10m UA 变体 / 24h 活跃小时</span><strong class="mono">${c.ua_variants_10m} 种 / ${c.active_hours_24h} 小时</strong></div>
+      <div class="kv-item"><span>同时在线网段 / 24h 设备</span><strong class="mono">${c.overlap_subnets_10m} / ${c.device_ids_24h}</strong></div>
+      <div class="kv-item"><span>缓存命中 / 单轮占比</span><strong class="mono">${Math.round((c.cache_hit_ratio || 0) * 100)}% / ${Math.round((c.single_turn_ratio || 0) * 100)}%</strong></div>
+      <div class="kv-item"><span>代码工具占比 / 输出输入比</span><strong class="mono">${Math.round((c.tool_usage_ratio || 0) * 100)}% / ${(c.output_input_ratio || 0).toFixed(3)}</strong></div>
+      <div class="kv-item"><span>10m 客户端变化 / 24h 活跃</span><strong class="mono">${c.ua_variants_10m} 种 / ${c.active_hours_24h} 小时</strong></div>
     </div>
 
     <h4 style="margin:0 0 8px;font-size:13px;color:var(--text-2);">全集群风险扣分明细</h4>
     <div style="margin-bottom:18px;">${breakdownHTML}</div>
 
-    <h4 style="margin:0 0 8px;font-size:13px;color:var(--text-2);">CPA 侧快捷处置（3 秒内广播至全集群 CPA 节点）</h4>
+    <h4 style="margin:0 0 8px;font-size:13px;color:var(--text-2);">CPA 侧快捷处置（点击即生效，3 秒内同步全部节点）</h4>
     <div style="display:flex;flex-wrap:wrap;gap:8px;margin-bottom:18px;">
       <button type="button" class="btn btn-sm btn-danger" id="actBan60">CPA 临时隔离 1 小时</button>
-      <button type="button" class="btn btn-sm" id="actDegrade">CPA 降级避让 OAuth</button>
-      ${isBanned || isDegraded ? '<button type="button" class="btn btn-sm btn-primary" id="actUnban">解除 CPA 隔离/降级</button>' : ''}
+      <button type="button" class="btn btn-sm" id="actDegrade">禁止使用 OAuth 账号</button>
+      ${isBanned || isDegraded ? '<button type="button" class="btn btn-sm btn-primary" id="actUnban">解除 CPA 隔离/限制</button>' : ''}
       <button type="button" class="btn btn-sm" id="actReset">清零风险历史</button>
       <button type="button" class="btn btn-sm" id="actViewLogs">查看该用户审计日志 →</button>
     </div>
@@ -179,10 +196,10 @@ function openCallerDrawer(c: CallerProfileView, newapiReady: boolean, onRefresh:
       <div style="font-weight:600;color:#991b1b;font-size:13px;margin-bottom:6px;">NewAPI 源头永久封号（严格人工确认，绝不自动执行）</div>
       ${
         !c.user_id
-          ? '<div style="font-size:12px;color:var(--text-3);">该调用方尚未映射至 NewAPI 用户 ID（请确认 Nginx 透传与 app 只读库同步正常）。</div>'
+          ? '<div style="font-size:12px;color:var(--text-3);">该调用方尚未映射至 NewAPI 用户 ID（请确认透传与 app 只读库同步正常）。</div>'
           : !newapiReady
-            ? '<div style="font-size:12px;color:var(--text-3);">尚未配置控制面 NewAPI 管理员令牌（环境变量 CG_NEWAPI_ADMIN_TOKEN），当前仅可使用 CPA 侧隔离。</div>'
-            : `<div style="font-size:12px;color:#7f1d1d;margin-bottom:10px;">将直接调用 NewAPI <code>/api/user/manage</code> 禁用用户 <strong>${esc(c.username || '')}</strong> (UID #${c.user_id}) 并同步全集群 CPA 封禁。</div>
+            ? '<div style="font-size:12px;color:var(--text-3);">尚未配置控制面 NewAPI 管理员令牌，当前仅可使用 CPA 侧临时隔离。</div>'
+            : `<div style="font-size:12px;color:#7f1d1d;margin-bottom:10px;">将直接调用 NewAPI 禁用用户 <strong>${esc(c.username || '')}</strong> (UID #${c.user_id}) 并同步全集群 CPA 封禁。</div>
                <div style="display:flex;gap:8px;">
                  <button type="button" class="btn btn-sm btn-danger" id="actNewAPIDisable">人工确认：NewAPI 源头封号</button>
                  <button type="button" class="btn btn-sm" id="actNewAPIEnable">NewAPI 源头解封</button>
@@ -210,11 +227,11 @@ function openCallerDrawer(c: CallerProfileView, newapiReady: boolean, onRefresh:
   };
 
   const b60 = document.getElementById('actBan60');
-  if (b60) b60.onclick = () => runAction('ban', 60, '管理员手动 CPA 临时隔离 1 小时', '已广播 CPA 临时隔离（1 小时）');
+  if (b60) b60.onclick = () => runAction('ban', 60, '管理员手动 CPA 临时隔离 1 小时', '已生效：CPA 临时隔离 1 小时（3 秒内同步全部节点）');
   const deg = document.getElementById('actDegrade');
-  if (deg) deg.onclick = () => runAction('degrade', 120, '管理员手动降级避让 OAuth 凭证', '已广播 CPA 降级策略');
+  if (deg) deg.onclick = () => runAction('degrade', 120, '管理员手动禁止使用 OAuth 账号', '已生效：已禁止该用户使用 OAuth 账号（2 小时）');
   const unb = document.getElementById('actUnban');
-  if (unb) unb.onclick = () => runAction('unban', 0, '管理员手动解封', '已解除 CPA 侧隔离/降级');
+  if (unb) unb.onclick = () => runAction('unban', 0, '管理员手动解封', '已解除 CPA 侧隔离与限制');
   const rst = document.getElementById('actReset');
   if (rst) rst.onclick = () => runAction('reset', 0, '管理员清零历史', '已清零该用户风险历史');
   const viewLogs = document.getElementById('actViewLogs');

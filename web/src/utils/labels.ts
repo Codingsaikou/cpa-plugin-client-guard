@@ -1,0 +1,219 @@
+import type { OAuthAuthHealthView, UpstreamIncident } from '../types/guard';
+import { esc } from './dom';
+
+const RISK_TAG_LABELS: Record<string, string> = {
+  multi_ip_warn: '双网段同时在线',
+  multi_ip_abuse: '多地同时共用账号',
+  device_id_explosion: '24h 切换设备过多',
+  ua_drift: '短时间客户端频繁变化',
+  proxy_header_leak: '疑似二级中转代理',
+  datacenter_ip: '云机房 IP 访问',
+  high_single_turn: '大量单轮无上下文请求',
+  low_tool_usage: '几乎不调用代码工具',
+  sustained_24h: '疑似全天候机器跑量',
+  mechanical_cadence: '请求间隔过于机械规律',
+  spoofed_client: '疑似伪造官方客户端',
+  low_cache_hit: '上下文缓存命中率极低',
+  output_input_inversion: '输出远大于输入（疑似蒸馏）',
+  content_safety_violation: '触发官方内容安全审查',
+};
+
+export function riskTagLabel(tag: string): string {
+  const key = (tag || '').trim();
+  return RISK_TAG_LABELS[key] || key || '未知特征';
+}
+
+export function healthStatusBadge(status: OAuthAuthHealthView['health_status'] | string): string {
+  switch (status) {
+    case 'poisoned':
+      return '<span class="badge badge-danger">账号已失效/被封</span>';
+    case 'overloaded':
+      return '<span class="badge badge-danger">压力过高预警</span>';
+    case 'crowded':
+      return '<span class="badge badge-warn">共用偏拥挤</span>';
+    default:
+      return '<span class="badge badge-ok">运行正常</span>';
+  }
+}
+
+export function incidentCategoryBadge(cat: string): string {
+  switch (cat) {
+    case 'poison':
+      return '<span class="badge badge-danger">账号被封/失效</span>';
+    case 'content_filter':
+      return '<span class="badge badge-danger">内容安全审查</span>';
+    case 'rate_limit':
+      return '<span class="badge badge-warn">官方 429 限流</span>';
+    case 'client_400':
+      return '<span class="badge badge-warn">请求异常 400</span>';
+    case 'server_5xx':
+      return '<span class="badge badge-danger">上游/代理故障</span>';
+    default:
+      return `<span class="badge badge-neutral">${esc(cat || '其他异常')}</span>`;
+  }
+}
+
+export function auditActionBadge(action: string): string {
+  switch (action) {
+    case 'reject':
+      return '<span class="badge badge-danger">已拦截</span>';
+    case 'rate_limit':
+      return '<span class="badge badge-danger">已限流 (429)</span>';
+    case 'upstream_poison':
+      return '<span class="badge badge-danger">账号被封/失效</span>';
+    case 'upstream_content_filter':
+      return '<span class="badge badge-danger">内容安全审查</span>';
+    case 'upstream_error':
+      return '<span class="badge badge-warn">上游/代理故障</span>';
+    case 'fallback':
+      return '<span class="badge badge-warn">自动切备用号</span>';
+    case 'audit':
+      return '<span class="badge badge-info">仅记录（观察）</span>';
+    case 'degrade':
+      return '<span class="badge badge-warn">已禁 OAuth 号</span>';
+    default:
+      return `<span class="badge badge-neutral">${esc(action || '记录')}</span>`;
+  }
+}
+
+export function modeLabel(mode: string): string {
+  switch (mode) {
+    case 'enforce':
+      return '拦截生效';
+    case 'bypass':
+      return '全局旁路';
+    default:
+      return '仅观察';
+  }
+}
+
+export function renderHealthSignalPills(h: OAuthAuthHealthView): string {
+  const pills: string[] = [];
+  if (h.poison_count_24h > 0) {
+    pills.push(`<span class="badge badge-danger">账号失效 ×${h.poison_count_24h}</span>`);
+  }
+  if (h.content_filter_24h > 0) {
+    pills.push(`<span class="badge badge-danger">内容安全 ×${h.content_filter_24h}</span>`);
+  }
+  if (h.rate_limit_429_24h > 0) {
+    pills.push(`<span class="badge badge-warn">官方429 ×${h.rate_limit_429_24h}</span>`);
+  }
+  if (h.cap_hits_24h > 0) {
+    pills.push(`<span class="badge badge-warn">并发/限流 ×${h.cap_hits_24h}</span>`);
+  }
+  if (h.error_5xx_24h > 0) {
+    pills.push(`<span class="badge badge-danger">上游/代理故障 ×${h.error_5xx_24h}</span>`);
+  }
+  if (pills.length === 0) {
+    return '<span style="color:var(--text-3);font-size:12px;">无异常</span>';
+  }
+  return `<div class="tag-row">${pills.join('')}</div>`;
+}
+
+export interface DiagnosisAdvice {
+  tone: 'danger' | 'warn' | 'info';
+  title: string;
+  body: string;
+}
+
+export function isProxyTransportError(msg: string): boolean {
+  const s = (msg || '').toLowerCase();
+  return (
+    s.includes('socks') ||
+    s.includes('dial upstream') ||
+    s.includes('dial tcp') ||
+    s.includes('username/password authentication failed') ||
+    s.includes('proxyconnect') ||
+    s.includes('connection refused') ||
+    s.includes('i/o timeout') ||
+    s.includes('unexpected eof')
+  );
+}
+
+export function diagnoseIncident(inc: UpstreamIncident): DiagnosisAdvice {
+  const msg = inc.error_summary || '';
+  const lower = msg.toLowerCase();
+
+  if (isProxyTransportError(msg)) {
+    return {
+      tone: 'warn',
+      title: '排查建议：出口代理或网络链路异常（非账号被封）',
+      body: '请求尚未到达官方接口，是在连接 CPA 出口代理时失败。偶发 1～2 次多为代理瞬时抖动可忽略；若持续出现，请检查该 CPA 节点的代理线路状态、到期时间、密码认证或并发连接数上限。',
+    };
+  }
+  if (inc.category === 'poison' || inc.status_code === 401 || inc.status_code === 403 || lower.includes('on_hold') || lower.includes('revoked')) {
+    return {
+      tone: 'danger',
+      title: '处理建议：上游 OAuth 账号可能已失效或被官方封停',
+      body: '官方返回认证失效或权限拒绝，该凭证可能已无法继续服务。请尽快登录对应 CPA 节点检查账号状态，必要时下线该渠道并更换新的 OAuth 凭证文件。',
+    };
+  }
+  if (
+    inc.category === 'content_filter' ||
+    lower.includes('claude refusal') ||
+    lower.includes('safeguards') ||
+    lower.includes('usage policy') ||
+    lower.includes('content filtering')
+  ) {
+    return {
+      tone: 'danger',
+      title: '处理建议：用户触发官方内容安全 / 使用条款审查（保号高危信号）',
+      body: '单次偶发通常只拒绝本轮对话，但短时间反复触发（如网络安全/渗透或反蒸馏提取提示词）极易导致整张共享 OAuth 号被官方封停。建议立刻联系该用户停止违规提示词，或在「风险用户与处置」页对其进行临时隔离。',
+    };
+  }
+  if (inc.category === 'rate_limit' || inc.status_code === 429) {
+    return {
+      tone: 'warn',
+      title: '处理建议：上游账号请求过快触发官方 429 限流',
+      body: '说明当前共用该凭证的人数过多或单人突发请求过密。建议在 NewAPI 减少分配到该渠道的活跃用户，或在「风控策略 → 流量护栏与准入」收紧对应模型的单人/单号速率上限。',
+    };
+  }
+  return {
+    tone: 'info',
+    title: '排查建议：上游返回请求异常或响应解析错误',
+    body: '多为单次模型参数不兼容、上游偶发流式截断或临时服务波动。可点击上方「一键复制」保留报错原文，结合客户端版本与请求模型排查。',
+  };
+}
+
+export function diagnoseAuthHealth(h: OAuthAuthHealthView): DiagnosisAdvice {
+  if (h.health_status === 'poisoned' || h.poison_count_24h > 0) {
+    return {
+      tone: 'danger',
+      title: '处理建议：该凭证近期出现封停/吊销信号，请尽快核查换号',
+      body: '该 OAuth 凭证在近 24 小时内触发过认证吊销或封禁类错误，建议优先检查对应 CPA 节点凭证是否仍可用，避免影响同渠道其他用户。',
+    };
+  }
+  if (h.content_filter_24h > 0) {
+    return {
+      tone: 'danger',
+      title: '保号提醒：该凭证近期有用户触发官方内容安全审查',
+      body: '请查看下方关联异常与共用名单，及时提醒触发安全审查的用户，避免累计触发导致官方停用整张订阅账号。',
+    };
+  }
+  if (h.last_error && isProxyTransportError(h.last_error)) {
+    return {
+      tone: 'warn',
+      title: '排查建议：最近异常为出口代理线路波动，非账号本身故障',
+      body: '如果持续出现代理握手或认证报错，请检查该 CPA 节点配置的 SOCKS5 / HTTP 出口代理线路是否到期或限并发。',
+    };
+  }
+  if (h.health_status === 'overloaded' || h.rate_limit_429_24h > 0 || h.cap_hits_24h >= 5) {
+    return {
+      tone: 'warn',
+      title: '优化建议：该凭证负载偏高，建议分流拆人或微调限流',
+      body: '近 24 小时该凭证频繁触及限流或并发上限，建议在 NewAPI 将部分高频用户迁移到较空闲的渠道，降低单号风控压力。',
+    };
+  }
+  if (h.health_status === 'crowded' || h.active_callers_24h >= 3) {
+    return {
+      tone: 'info',
+      title: '观察建议：该凭证共用人数偏多（建议控制在 2～3 人内）',
+      body: '目前尚未出现严重报错，但多人共用同一订阅号会增加并发碰撞与连带封号风险，建议持续关注。',
+    };
+  }
+  return {
+    tone: 'info',
+    title: '状态良好：该 OAuth 凭证当前运行平稳',
+    body: '近 24 小时内无封停、无内容安全审查、无严重限流异常，保持当前配置即可。',
+  };
+}
