@@ -157,7 +157,7 @@ function renderCurrentPage(): void {
       renderDashboard(root, navActions);
       break;
     case 'upstreams_monitor':
-      renderUpstreamsMonitor(root, renderCurrentPage, navActions);
+      renderUpstreamsMonitor(root, refreshAll, navActions);
       break;
     case 'risk':
       renderRisk(root, refreshAll, navActions);

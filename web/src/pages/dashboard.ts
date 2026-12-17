@@ -101,7 +101,7 @@ export function renderDashboard(container: HTMLElement, nav: NavActions): void {
                   .map((n) => {
                     const synced = n.snapshot_revision >= ov.snapshot_revision;
                     return `<tr${state.focusNode && state.focusNode === n.node_id ? ' style="background:#eff6ff;"' : ''}>
-                      <td><strong>${esc(n.node_id)}</strong></td>
+                      <td class="mono" style="white-space:nowrap;"><strong>${esc(n.node_id)}</strong></td>
                       <td><span class="badge ${n.online ? 'badge-ok' : 'badge-danger'}">${n.online ? '在线' : '离线'}</span></td>
                       <td class="mono">v${esc(n.agent_version)}</td>
                       <td><span class="badge ${n.global_mode === 'enforce' ? 'badge-danger' : n.global_mode === 'bypass' ? 'badge-neutral' : 'badge-warn'}">${modeLabel(n.global_mode)}</span>${state.policy?.node_modes?.[n.node_id] ? ' <span class="badge badge-info">独立设置</span>' : ''}</td>
@@ -142,7 +142,7 @@ export function renderDashboard(container: HTMLElement, nav: NavActions): void {
                       (h) => `<tr class="clickable" data-dash-up="${esc(h.node_id)}">
                         <td class="mono" style="font-size:12px;"><strong>${esc(h.auth_id.replace(/^claude-[0-9a-f]{8}-/i, 'claude-…-').replace(/^codex-[0-9a-f]{8}-/i, 'codex-…-'))}</strong></td>
                         <td>${healthStatusBadge(h.health_status)}</td>
-                        <td class="mono">${esc(h.node_id)}</td>
+                        <td class="mono" style="white-space:nowrap;">${esc(h.node_id)}</td>
                         <td>${renderHealthSignalPills(h)}</td>
                       </tr>`,
                     )

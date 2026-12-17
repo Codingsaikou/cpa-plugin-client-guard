@@ -1,4 +1,6 @@
+import { apiRequest } from '../api/client';
 import { closeDrawer, openDrawer } from '../components/drawer';
+import { openConfirm } from '../components/modal';
 import { toast } from '../components/toast';
 import { state } from '../store/state';
 import type { NavActions, OAuthAuthHealthView, UpstreamIncident } from '../types/guard';
@@ -46,7 +48,7 @@ function getFilteredIncidents(): UpstreamIncident[] {
   });
 }
 
-export function renderUpstreamsMonitor(container: HTMLElement, _onRerender: () => void, nav: NavActions): void {
+export function renderUpstreamsMonitor(container: HTMLElement, onRefresh: () => Promise<void>, nav: NavActions): void {
   const allHealth = state.authHealth || [];
   const allIncidents = state.incidents || [];
   const alertHealthCount = allHealth.filter(
@@ -143,7 +145,7 @@ export function renderUpstreamsMonitor(container: HTMLElement, _onRerender: () =
             const callers = h.caller_names || [];
             const callerPreview = callers.slice(0, 2).join(', ') + (callers.length > 2 ? ` 等 ${callers.length} 人` : '');
             return `<tr class="clickable" data-health-row="${idx}">
-              <td class="mono"><strong>${esc(h.node_id)}</strong></td>
+              <td class="mono" style="white-space:nowrap;"><strong>${esc(h.node_id)}</strong></td>
               <td>
                 <div class="mono" style="font-size:12px;font-weight:600;color:var(--text);word-break:break-all;max-width:220px;">${esc(shortAuthName(h.auth_id))}</div>
                 ${h.provider ? `<div class="caller-sub">${esc(h.provider)}</div>` : ''}
@@ -165,7 +167,7 @@ export function renderUpstreamsMonitor(container: HTMLElement, _onRerender: () =
 
     const openHealth = (idx: number): void => {
       const h = filtered[idx];
-      if (h) openAuthHealthDrawer(h, allIncidents, nav);
+      if (h) openAuthHealthDrawer(h, allIncidents, nav, onRefresh);
     };
     healthBox.querySelectorAll<HTMLElement>('[data-health-row]').forEach((row) => {
       row.onclick = () => openHealth(Number(row.dataset.healthRow));
@@ -214,7 +216,7 @@ export function renderUpstreamsMonitor(container: HTMLElement, _onRerender: () =
             const who = formatCallerDisplay(inc.key_mask, inc.caller_id);
             return `<tr class="clickable" data-inc-row="${idx}">
               <td class="mono" style="white-space:nowrap;">${esc(fmtDateTime(inc.timestamp))}</td>
-              <td class="mono"><strong>${esc(inc.node_id)}</strong></td>
+              <td class="mono" style="white-space:nowrap;"><strong>${esc(inc.node_id)}</strong></td>
               <td style="white-space:nowrap;">
                 ${incidentCategoryBadge(inc.category)}
                 <span class="mono" style="font-size:12px;color:var(--text-2);margin-left:4px;">${inc.status_code || '—'}</span>
@@ -294,7 +296,12 @@ export function renderUpstreamsMonitor(container: HTMLElement, _onRerender: () =
   };
 }
 
-function openAuthHealthDrawer(h: OAuthAuthHealthView, allIncidents: UpstreamIncident[], nav: NavActions): void {
+function openAuthHealthDrawer(
+  h: OAuthAuthHealthView,
+  allIncidents: UpstreamIncident[],
+  nav: NavActions,
+  onRefresh: () => Promise<void>,
+): void {
   const callers = h.caller_names || [];
   const related = allIncidents
     .filter((inc) => inc.node_id === h.node_id && inc.target_auth_id === h.auth_id)
@@ -364,9 +371,32 @@ function openAuthHealthDrawer(h: OAuthAuthHealthView, allIncidents: UpstreamInci
     }
   `;
 
-  openDrawer('OAuth 账号健康详情', body, '<button type="button" class="btn" id="drawerCloseOk">关闭</button>');
+  openDrawer(
+    'OAuth 账号健康详情',
+    body,
+    '<button type="button" class="btn btn-danger-ghost" id="dismissHealthBtn" style="margin-right:auto;">移除已下线旧号</button><button type="button" class="btn" id="drawerCloseOk">关闭</button>',
+  );
   const closeBtn = document.getElementById('drawerCloseOk');
   if (closeBtn) closeBtn.onclick = closeDrawer;
+
+  const dismissBtn = document.getElementById('dismissHealthBtn');
+  if (dismissBtn) {
+    dismissBtn.onclick = () => {
+      openConfirm({
+        title: '确认从看板移除该 OAuth 账号记录？',
+        danger: true,
+        okText: '确认移除',
+        message: `适用于已重建渠道或已更换新凭证后清理旧号告警（${h.node_id} / ${h.auth_id}）。此操作仅清空 24h 健康看板与异常缓存，不影响历史审计日志；若该凭证之后仍有新流量，会自动重新出现在看板中。`,
+        onConfirm: async () => {
+          const q = new URLSearchParams({ node_id: h.node_id, auth_id: h.auth_id });
+          await apiRequest('/api/v1/admin/auth-health?' + q.toString(), { method: 'DELETE' });
+          toast(`已从看板移除旧号记录（${h.node_id}）`, 'ok');
+          closeDrawer();
+          await onRefresh();
+        },
+      });
+    };
+  }
 
   const copyErrBtn = document.getElementById('copyHealthErrBtn');
   if (copyErrBtn) {

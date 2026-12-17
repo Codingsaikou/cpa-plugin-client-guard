@@ -83,7 +83,7 @@ export function renderLogs(
                     const summary = ev.reason || ev.error_summary || '—';
                     return `<tr class="clickable" data-ev-row="${idx}">
                       <td class="mono" style="white-space:nowrap;">${esc(fmtDateTime(ev.ts))}</td>
-                      <td class="mono"><strong>${esc(ev.node_id)}</strong></td>
+                      <td class="mono" style="white-space:nowrap;"><strong>${esc(ev.node_id)}</strong></td>
                       <td>
                         <div class="caller-primary">${esc(who.primary)}</div>
                         ${who.secondary ? `<div class="caller-sub">${esc(who.secondary)}</div>` : ''}

@@ -268,7 +268,7 @@ func (a *Analyzer) ProcessEvent(ev protocol.TelemetryEvent, pol protocol.PolicyC
 		}
 
 	case protocol.EventKindCompletion:
-		if !ev.LocalRejected && ev.StatusCode >= 400 && pol.UpstreamMonitor.Enabled {
+		if !ev.LocalRejected && !isLocalPluginTermination(ev.ErrorSummary) && ev.StatusCode >= 400 && pol.UpstreamMonitor.Enabled {
 			compiledMock := &config.CompiledConfig{
 				Raw: config.PluginConfig{
 					GlobalMode:      pol.GlobalMode,

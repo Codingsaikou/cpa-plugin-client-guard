@@ -145,6 +145,10 @@ func (a *Analyzer) recordAuthHealthIncidentLocked(nodeID, provider, authID, auth
 	}
 }
 
+func isLocalPluginTermination(errSummary string) bool {
+	return strings.Contains(strings.ToLower(strings.TrimSpace(errSummary)), "request terminated by plugin")
+}
+
 // HydrateAuthHealthFromIncidents seeds OAuth credential error/poison/429 state from persisted
 // incidents so the health dashboard remains populated immediately across control-plane restarts.
 func (a *Analyzer) HydrateAuthHealthFromIncidents(incidents []upstream.Incident) {
@@ -153,7 +157,7 @@ func (a *Analyzer) HydrateAuthHealthFromIncidents(incidents []upstream.Incident)
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	for _, inc := range incidents {
-		if inc.Timestamp.Before(cutoff) {
+		if inc.Timestamp.Before(cutoff) || isLocalPluginTermination(inc.ErrorSummary) {
 			continue
 		}
 		a.recordAuthHealthIncidentLocked(
@@ -261,6 +265,16 @@ func (a *Analyzer) ListAuthHealthViews() []OAuthAuthHealthView {
 		return views[i].NodeID < views[j].NodeID
 	})
 	return views
+}
+
+// DismissAuthHealth removes a retired or replaced OAuth credential from the 24h health dashboard.
+func (a *Analyzer) DismissAuthHealth(nodeID, authID string) bool {
+	key := strings.TrimSpace(nodeID) + "|" + strings.TrimSpace(authID)
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	_, existed := a.authHealth[key]
+	delete(a.authHealth, key)
+	return existed
 }
 
 func authHealthSeverity(status string) int {

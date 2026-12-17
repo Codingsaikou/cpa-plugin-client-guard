@@ -237,11 +237,19 @@ func (s *Server) handleNodes(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleAuthHealth(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
+	switch r.Method {
+	case http.MethodGet:
+		writeJSON(w, http.StatusOK, map[string]any{"auth_health": s.svc.ListAuthHealth()})
+	case http.MethodDelete:
+		q := r.URL.Query()
+		if err := s.svc.DismissAuthHealth(r.Context(), q.Get("node_id"), q.Get("auth_id")); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	default:
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
-		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"auth_health": s.svc.ListAuthHealth()})
 }
 
 func (s *Server) handleCallers(w http.ResponseWriter, r *http.Request) {

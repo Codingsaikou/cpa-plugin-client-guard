@@ -551,11 +551,18 @@ func (s *Store) ListIncidents(ctx context.Context, category string, limit int) (
 			continue
 		}
 		var inc upstream.Incident
-		if json.Unmarshal([]byte(raw), &inc) == nil {
+		if json.Unmarshal([]byte(raw), &inc) == nil && !isLocalPluginTermination(inc.ErrorSummary) {
 			out = append(out, inc)
 		}
 	}
 	return out, nil
+}
+
+// DeleteIncidentsForAuth removes cached upstream incidents for a retired/replaced OAuth credential.
+func (s *Store) DeleteIncidentsForAuth(ctx context.Context, nodeID, authID string) error {
+	q := s.rebind(`DELETE FROM cg_upstream_incidents WHERE node_id = ? AND auth_id = ?`)
+	_, err := s.db.ExecContext(ctx, q, strings.TrimSpace(nodeID), strings.TrimSpace(authID))
+	return err
 }
 
 // SaveCallerProfileSnapshot upserts a caller profile snapshot for restart durability.

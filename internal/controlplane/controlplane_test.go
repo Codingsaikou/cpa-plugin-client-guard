@@ -637,4 +637,26 @@ func TestAuthHealthContentFilterAndNodeOfflineRecovery(t *testing.T) {
 	if page1.Total != 1 || page1.Limit != 1 || page1.Offset != 0 || len(page1.Events) != 1 {
 		t.Fatalf("expected case-insensitive match with limit=1 offset=0, got %+v", page1)
 	}
+
+	// 4. Verify plugin-local 429 ("request terminated by plugin") is never miscounted as upstream 429,
+	// and DismissAuthHealth cleanly removes a retired credential from the 24h health dashboard.
+	svc.IngestEvents(context.Background(), []protocol.TelemetryEvent{
+		{
+			Kind: protocol.EventKindCompletion, NodeID: "cpa-d", Timestamp: now.Add(6 * time.Second),
+			RequestID: "req-local-429", CallerID: "user:26", CallerDisplay: "dongdong_internal",
+			StatusCode: 429, Outcome: "failed", TargetProvider: "claude",
+			TargetAuthID: "claude-test.json", TargetAuthType: "oauth",
+			ErrorSummary: "request terminated by plugin",
+		},
+	})
+	healthAfterLocal := svc.ListAuthHealth()
+	if len(healthAfterLocal) != 1 || healthAfterLocal[0].RateLimit42924h != 0 {
+		t.Fatalf("expected plugin-local 429 not counted as upstream 429, got %+v", healthAfterLocal)
+	}
+	if err := svc.DismissAuthHealth(context.Background(), "cpa-d", "claude-test.json"); err != nil {
+		t.Fatalf("DismissAuthHealth failed: %v", err)
+	}
+	if got := svc.ListAuthHealth(); len(got) != 0 {
+		t.Fatalf("expected dismissed auth to be removed from auth-health, got %+v", got)
+	}
 }

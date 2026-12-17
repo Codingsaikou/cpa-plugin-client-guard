@@ -626,6 +626,17 @@ func (s *Service) ListAuthHealth() []OAuthAuthHealthView {
 	return s.analyzer.ListAuthHealthViews()
 }
 
+// DismissAuthHealth removes a retired/replaced OAuth credential from the 24h health view and clears its cached incidents.
+func (s *Service) DismissAuthHealth(ctx context.Context, nodeID, authID string) error {
+	nodeID = strings.TrimSpace(nodeID)
+	authID = strings.TrimSpace(authID)
+	if nodeID == "" || authID == "" {
+		return fmt.Errorf("node_id and auth_id are required")
+	}
+	s.analyzer.DismissAuthHealth(nodeID, authID)
+	return s.store.DeleteIncidentsForAuth(ctx, nodeID, authID)
+}
+
 // QueryEvents queries persisted audit events.
 func (s *Service) QueryEvents(ctx context.Context, f AuditEventFilter) (AuditEventPage, error) {
 	return s.store.QueryAuditEvents(ctx, f)
