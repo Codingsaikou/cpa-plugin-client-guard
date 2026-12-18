@@ -71,33 +71,34 @@ type tokSample struct {
 }
 
 type clusterProfile struct {
-	callerID          string
-	callerDisplay     string
-	userID            int64
-	username          string
-	userGroup         string
-	tokenNames        map[string]struct{}
-	activeNodes       map[string]time.Time
-	lastClient        string
-	lastIP            string
-	lastSeen          time.Time
-	totalRequests     int64
-	blockedCount      int64
-	reqTimestamps     []time.Time
-	subnetActivity    map[string]*subnetSpan
-	deviceActivity    map[string]time.Time
-	uaActivity        map[string]time.Time
-	activeHours       map[int64]struct{}
-	proxyHits         []time.Time
-	datacenterHits    []time.Time
-	contentFilterHits []time.Time
-	samples           []reqSample
-	usageSamples      []tokSample
-	lastScore         int
-	lastLevel         string
-	lastTags          []string
-	lastBreakdown     []behavior.RiskSignalScore
-	lastAnomalyAt     time.Time
+	callerID             string
+	callerDisplay        string
+	userID               int64
+	username             string
+	userGroup            string
+	tokenNames           map[string]struct{}
+	activeNodes          map[string]time.Time
+	lastClient           string
+	lastIP               string
+	lastSeen             time.Time
+	totalRequests        int64
+	blockedCount         int64
+	reqTimestamps        []time.Time
+	subnetActivity       map[string]*subnetSpan
+	deviceActivity       map[string]time.Time
+	uaActivity           map[string]time.Time
+	activeHours          map[int64]struct{}
+	proxyHits            []time.Time
+	datacenterHits       []time.Time
+	contentFilterHits    []time.Time
+	contentFilterBanHits []time.Time
+	samples              []reqSample
+	usageSamples         []tokSample
+	lastScore            int
+	lastLevel            string
+	lastTags             []string
+	lastBreakdown        []behavior.RiskSignalScore
+	lastAnomalyAt        time.Time
 }
 
 // Analyzer aggregates telemetry events across all CPA nodes into unified caller risk profiles
@@ -151,11 +152,12 @@ func (a *Analyzer) RefreshPolicy(pol protocol.PolicyConfig) {
 
 // IngestOutcome summarizes side effects triggered by processing one telemetry event.
 type IngestOutcome struct {
-	AuditEvent      *protocol.TelemetryEvent
-	NewDecision     *protocol.DecisionEntry
-	Incident        *upstream.Incident
-	AlertEvent      *alert.Event
-	ChangedCallerID string
+	AuditEvent              *protocol.TelemetryEvent
+	NewDecision             *protocol.DecisionEntry
+	AutoDisableNewAPIUserID int64
+	Incident                *upstream.Incident
+	AlertEvent              *alert.Event
+	ChangedCallerID         string
 }
 
 // ProcessEvent ingests one telemetry event from any CPA node and returns triggered decisions/alerts/incidents.
@@ -314,6 +316,67 @@ func (a *Analyzer) ProcessEvent(ev protocol.TelemetryEvent, pol protocol.PolicyC
 				}
 			}
 
+			contentFilterAutoBanned := false
+			matchedCFKeyword := ""
+			cfBanHitCount := 0
+			cfBanStatus := ""
+
+			// Content safety / Usage Policy rejections are strong signals for Safeguards account_on_hold:
+			// attribute directly to the caller's 24h risk score and enforce optional zero-tolerance auto-ban.
+			if inc.Category == upstream.CategoryContentFilter && canonicalID != "anonymous" && !isWhitelisted {
+				p := a.getOrCreateProfileLocked(canonicalID, ev, meta, enriched, now)
+				p.contentFilterHits = append(p.contentFilterHits, now)
+				p.contentFilterHits = pruneWindow(p.contentFilterHits, now, 24*time.Hour)
+
+				if pol.UpstreamMonitor.ContentFilterAutoBanEnabled && pol.EffectiveModeForNode(ev.NodeID) == config.GlobalModeEnforce {
+					if kw, matched := matchKeywordFold(inc.ErrorSummary, pol.UpstreamMonitor.ContentFilterAutoBanKeywords); matched {
+						matchedCFKeyword = kw
+						p.contentFilterBanHits = append(p.contentFilterBanHits, now)
+						p.contentFilterBanHits = pruneWindow(p.contentFilterBanHits, now, 24*time.Hour)
+						cfBanHitCount = len(p.contentFilterBanHits)
+						th := pol.UpstreamMonitor.ContentFilterAutoBanThreshold
+						if th <= 0 {
+							th = 1
+						}
+						if cfBanHitCount >= th {
+							contentFilterAutoBanned = true
+							shouldIsolate = true
+							a.upMonitor.MarkAutoIsolated(inc.ID)
+							inc.AutoIsolated = true
+							var exp *time.Time
+							if pol.UpstreamMonitor.ContentFilterAutoBanMinutes > 0 {
+								t := now.Add(time.Duration(pol.UpstreamMonitor.ContentFilterAutoBanMinutes) * time.Minute)
+								exp = &t
+								cfBanStatus = fmt.Sprintf("已在全集群 CPA 自动封禁 %d 分钟（3 秒内同步全部节点）", pol.UpstreamMonitor.ContentFilterAutoBanMinutes)
+							} else {
+								cfBanStatus = "已在全集群 CPA 永久封禁（需管理员手动解封，3 秒内同步全部节点）"
+							}
+							out.NewDecision = &protocol.DecisionEntry{
+								CallerID:  canonicalID,
+								UserID:    meta.UserID,
+								Username:  meta.Username,
+								Action:    protocol.DecisionBlock,
+								Source:    protocol.DecisionSourceAutoContentSafety,
+								Reason:    fmt.Sprintf("触发高危内容安全拒答 [%s]（24h 命中 %d 次）: %s", matchedCFKeyword, cfBanHitCount, trimReasonSummary(inc.ErrorSummary, 180)),
+								CreatedBy: "control-plane:content-safety",
+								CreatedAt: now,
+								ExpiresAt: exp,
+								Active:    true,
+							}
+							if pol.UpstreamMonitor.ContentFilterAutoDisableNewAPI && meta.UserID > 0 {
+								out.AutoDisableNewAPIUserID = meta.UserID
+							}
+						}
+					}
+				}
+
+				dec, _ := a.recomputeRiskLocked(p, pol, ev.NodeID, now)
+				if out.NewDecision == nil && dec != nil {
+					out.NewDecision = dec
+				}
+				out.ChangedCallerID = canonicalID
+			}
+
 			out.Incident = &inc
 			a.recordAuthHealthIncidentLocked(
 				ev.NodeID, inc.TargetProvider, inc.TargetAuthID, inc.TargetAuthType,
@@ -324,27 +387,41 @@ func (a *Analyzer) ProcessEvent(ev protocol.TelemetryEvent, pol protocol.PolicyC
 			case upstream.CategoryPoison:
 				evAudit.EffectiveAction = "upstream_poison"
 			case upstream.CategoryContentFilter:
-				evAudit.EffectiveAction = "upstream_content_filter"
+				if contentFilterAutoBanned {
+					evAudit.EffectiveAction = "upstream_content_filter_banned"
+				} else {
+					evAudit.EffectiveAction = "upstream_content_filter"
+				}
 			default:
 				evAudit.EffectiveAction = "upstream_error"
 			}
 			evAudit.Reason = inc.ErrorSummary
 			out.AuditEvent = &evAudit
 
-			// Content safety / Usage Policy rejections are strong signals for Safeguards account_on_hold:
-			// attribute directly to the caller's 24h risk score so operators spot repeat triggers early.
-			if inc.Category == upstream.CategoryContentFilter && canonicalID != "anonymous" && !isWhitelisted {
-				p := a.getOrCreateProfileLocked(canonicalID, ev, meta, enriched, now)
-				p.contentFilterHits = append(p.contentFilterHits, now)
-				p.contentFilterHits = pruneWindow(p.contentFilterHits, now, 24*time.Hour)
-				dec, _ := a.recomputeRiskLocked(p, pol, ev.NodeID, now)
-				if out.NewDecision == nil && dec != nil {
-					out.NewDecision = dec
+			if contentFilterAutoBanned && (pol.UpstreamMonitor.AlertOnPoison || pol.Alerting.Enabled) {
+				out.AlertEvent = &alert.Event{
+					Timestamp:      inc.Timestamp,
+					PluginID:       config.PluginDisplayName,
+					NodeID:         ev.NodeID,
+					CallerID:       canonicalID,
+					CallerDisplay:  nonEmpty(meta.Username, ev.CallerDisplay, canonicalID),
+					ClientIP:       ev.ClientIP,
+					DetectedClient: string(ev.DetectedClient),
+					RiskScore:      100,
+					RiskLevel:      config.RiskLevelBlock,
+					RiskTags:       []string{"content_safety_violation", matchedCFKeyword},
+					Action:         "upstream_content_filter_banned",
+					TargetProvider: inc.TargetProvider,
+					TargetAuthID:   inc.TargetAuthID,
+					TargetAuthType: inc.TargetAuthType,
+					TraceID:        ev.TraceID,
+					StatusCode:     inc.StatusCode,
+					UpstreamModel:  inc.UpstreamModel,
+					AutoIsolated:   true,
+					AutoBanStatus:  cfBanStatus,
+					Reason:         fmt.Sprintf("用户触发高危内容安全拒答 [%s]（24h 命中 %d 次，%s/%s HTTP %d）: %s", matchedCFKeyword, cfBanHitCount, inc.TargetProvider, inc.TargetAuthID, inc.StatusCode, inc.ErrorSummary),
 				}
-				out.ChangedCallerID = canonicalID
-			}
-
-			if pol.UpstreamMonitor.AlertOnPoison {
+			} else if pol.UpstreamMonitor.AlertOnPoison {
 				if inc.Category == upstream.CategoryPoison {
 					actionName := "upstream_poison"
 					if shouldIsolate {
@@ -737,8 +814,10 @@ func (a *Analyzer) ListCallerViews(decisions map[string]protocol.DecisionEntry, 
 	defer a.mu.RUnlock()
 
 	now := a.nowFunc()
-	out := make([]CallerProfileView, 0, len(a.profiles))
+	out := make([]CallerProfileView, 0, len(a.profiles)+len(decisions))
+	seen := make(map[string]struct{}, len(a.profiles))
 	for _, p := range a.profiles {
+		seen[p.callerID] = struct{}{}
 		var decCopy *protocol.DecisionEntry
 		if d, ok := decisions[p.callerID]; ok && d.Active && (d.ExpiresAt == nil || d.ExpiresAt.After(now)) {
 			c := d
@@ -815,6 +894,46 @@ func (a *Analyzer) ListCallerViews(decisions map[string]protocol.DecisionEntry, 
 			BlockedCount:      p.blockedCount,
 			Decision:          decCopy,
 			LastSeen:          p.lastSeen,
+		})
+	}
+
+	// Ensure active persisted decisions (e.g. permanent bans after a control-plane restart)
+	// remain visible and manageable even before the caller sends another request.
+	for cid, d := range decisions {
+		if !d.Active || (d.ExpiresAt != nil && !d.ExpiresAt.After(now)) {
+			continue
+		}
+		if _, exists := seen[cid]; exists {
+			continue
+		}
+		effLevel := "degrade"
+		riskScore := 70
+		riskLevel := config.RiskLevelDegrade
+		if d.Action == protocol.DecisionBlock {
+			effLevel = "banned"
+			riskScore = 100
+			riskLevel = config.RiskLevelBlock
+		}
+		if levelFilter != "" && effLevel != levelFilter {
+			continue
+		}
+		display := nonEmpty(d.Username, cid)
+		if searchLower != "" {
+			hay := strings.ToLower(cid + " " + display + " " + d.Reason + " " + d.Source)
+			if !strings.Contains(hay, searchLower) {
+				continue
+			}
+		}
+		decCopy := d
+		out = append(out, CallerProfileView{
+			CallerID:      cid,
+			CallerDisplay: display,
+			UserID:        d.UserID,
+			Username:      d.Username,
+			RiskScore:     riskScore,
+			RiskLevel:     riskLevel,
+			Decision:      &decCopy,
+			LastSeen:      d.CreatedAt,
 		})
 	}
 
@@ -1035,4 +1154,27 @@ func nonEmpty(vals ...string) string {
 		}
 	}
 	return ""
+}
+
+func matchKeywordFold(text string, keywords []string) (string, bool) {
+	lower := strings.ToLower(strings.TrimSpace(text))
+	if lower == "" || len(keywords) == 0 {
+		return "", false
+	}
+	for _, raw := range keywords {
+		kw := strings.TrimSpace(raw)
+		if kw != "" && strings.Contains(lower, strings.ToLower(kw)) {
+			return kw, true
+		}
+	}
+	return "", false
+}
+
+func trimReasonSummary(s string, maxRunes int) string {
+	s = strings.TrimSpace(strings.ReplaceAll(strings.ReplaceAll(s, "\r", " "), "\n", " "))
+	runes := []rune(s)
+	if len(runes) <= maxRunes {
+		return s
+	}
+	return string(runes[:maxRunes]) + "..."
 }

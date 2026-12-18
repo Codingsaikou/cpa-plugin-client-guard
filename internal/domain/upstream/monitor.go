@@ -120,6 +120,13 @@ func ClassifyFailure(cfg *config.CompiledConfig, statusCode int, authType, errMs
 	if strings.EqualFold(strings.TrimSpace(authType), "oauth") && (statusCode == 401 || statusCode == 403) {
 		return CategoryPoison
 	}
+	if cfg != nil && errLower != "" {
+		for _, kw := range cfg.Raw.UpstreamMonitor.ContentFilterAutoBanKeywords {
+			if kw = strings.TrimSpace(kw); kw != "" && strings.Contains(errLower, strings.ToLower(kw)) {
+				return CategoryContentFilter
+			}
+		}
+	}
 	if errLower != "" && isContentFilterError(errLower) {
 		return CategoryContentFilter
 	}

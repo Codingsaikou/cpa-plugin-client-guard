@@ -660,3 +660,199 @@ func TestAuthHealthContentFilterAndNodeOfflineRecovery(t *testing.T) {
 		t.Fatalf("expected dismissed auth to be removed from auth-health, got %+v", got)
 	}
 }
+
+func TestContentFilterAutoBanCyberReasoningAndNewAPISync(t *testing.T) {
+	var newapiCalls atomic.Int32
+	mockNewAPI := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/user/manage" && r.Method == http.MethodPost {
+			newapiCalls.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"success":true,"message":""}`))
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer mockNewAPI.Close()
+
+	dbPath := filepath.Join(t.TempDir(), "cf-autoban.db")
+	svc, err := NewService(ServerConfig{
+		ListenAddr:       ":0",
+		SQLitePath:       dbPath,
+		AgentToken:       "agent-tok",
+		AdminToken:       "admin-tok",
+		NewAPIBaseURL:    mockNewAPI.URL,
+		NewAPIAdminToken: "newapi-tok",
+		NewAPIAdminUser:  "1",
+	})
+	if err != nil {
+		t.Fatalf("NewService failed: %v", err)
+	}
+	t.Cleanup(svc.Close)
+
+	var alertPayloads []string
+	var mu sync.Mutex
+	svc.alerts.SendOverride = func(_ context.Context, _ string, payload []byte) (int, error) {
+		mu.Lock()
+		alertPayloads = append(alertPayloads, string(payload))
+		mu.Unlock()
+		return http.StatusOK, nil
+	}
+
+	fpCyber := TokenFingerprint("sk-cyber-user-key")
+	fpReason := TokenFingerprint("sk-reason-user-key")
+	fpWhite := TokenFingerprint("sk-white-user-key")
+	svc.enricher.SeedForTest([]UserMeta{
+		{TokenFP: fpCyber, TokenID: 1, TokenName: "cyber-k", UserID: 32, Username: "cyber_tester"},
+		{TokenFP: fpReason, TokenID: 2, TokenName: "reason-k", UserID: 17, Username: "reason_tester"},
+		{TokenFP: fpWhite, TokenID: 3, TokenName: "white-k", UserID: 99, Username: "boss_whitelist"},
+	})
+
+	pol, _, _, _ := svc.GetPolicy()
+	pol.GlobalMode = config.GlobalModeEnforce
+	pol.WhitelistCallers = []string{"user:99"}
+	pol.Alerting.Enabled = true
+	pol.Alerting.WebhookURL = "https://open.feishu.cn/open-apis/bot/v2/hook/test-hook"
+	pol.Alerting.MinLevel = config.RiskLevelBlock
+	pol.UpstreamMonitor.Enabled = true
+	pol.UpstreamMonitor.AlertOnPoison = true
+	pol.UpstreamMonitor.ContentFilterAutoBanEnabled = true
+	pol.UpstreamMonitor.ContentFilterAutoBanKeywords = []string{
+		"claude refusal (cyber)",
+		"claude refusal (reasoning_extraction)",
+		"custom policy sentinel",
+	}
+	pol.UpstreamMonitor.ContentFilterAutoBanThreshold = 1
+	pol.UpstreamMonitor.ContentFilterAutoBanMinutes = 0 // permanent until manual unban
+	pol.UpstreamMonitor.ContentFilterAutoDisableNewAPI = false
+	if _, err := svc.UpdatePolicy(context.Background(), pol, "tester"); err != nil {
+		t.Fatalf("UpdatePolicy failed: %v", err)
+	}
+
+	now := time.Now()
+	// 1. Cyber refusal -> 1-hit permanent CPA block, OAuth account stays overloaded (NOT poisoned), NewAPI not called when flag=false.
+	svc.IngestEvents(context.Background(), []protocol.TelemetryEvent{
+		{
+			Kind: protocol.EventKindCompletion, NodeID: "cpa-l", Timestamp: now,
+			RequestID: "cf-cyber-1", TraceID: "tr-cyber-1", CallerID: "hdr:" + fpCyber,
+			ClientIP: "198.51.100.2", DetectedClient: config.ClientClaudeCode,
+			TargetProvider: "claude", TargetAuthID: "claude-healthy-acct.json", TargetAuthType: "oauth",
+			UpstreamModel: "claude-opus-5-5", StatusCode: 400, Outcome: "failed",
+			ErrorSummary: "claude refusal (cyber): Cyber safeguards flagged this message.",
+		},
+		// Whitelisted caller must NOT be banned even on cyber refusal.
+		{
+			Kind: protocol.EventKindCompletion, NodeID: "cpa-l", Timestamp: now.Add(time.Second),
+			RequestID: "cf-white-1", CallerID: "hdr:" + fpWhite,
+			ClientIP: "198.51.100.3", DetectedClient: config.ClientClaudeCode,
+			TargetProvider: "claude", TargetAuthID: "claude-healthy-acct.json", TargetAuthType: "oauth",
+			UpstreamModel: "claude-opus-5-5", StatusCode: 400, Outcome: "failed",
+			ErrorSummary: "claude refusal (cyber): Cyber safeguards flagged this message.",
+		},
+	})
+
+	snap := svc.RuntimeSnapshot()
+	decCyber, ok := snap.BannedCallers["user:32"]
+	if !ok || !decCyber.Active || decCyber.Action != protocol.DecisionBlock || decCyber.ExpiresAt != nil || decCyber.Source != protocol.DecisionSourceAutoContentSafety {
+		t.Fatalf("expected permanent auto_content_safety block for user:32, got ok=%v dec=%+v", ok, decCyber)
+	}
+	if _, expandedOK := snap.BannedCallers["hdr:"+fpCyber]; !expandedOK {
+		t.Fatalf("expected expanded token fingerprint in BannedCallers")
+	}
+	if _, whiteBanned := snap.BannedCallers["user:99"]; whiteBanned {
+		t.Fatalf("expected whitelisted user:99 NOT to be auto-banned")
+	}
+	if newapiCalls.Load() != 0 {
+		t.Fatalf("expected 0 NewAPI calls when content_filter_auto_disable_newapi=false, got %d", newapiCalls.Load())
+	}
+
+	// Healthy OAuth account must NOT be marked poisoned.
+	health := svc.ListAuthHealth()
+	if len(health) != 1 || health[0].PoisonCount24h != 0 || health[0].HealthStatus == AuthHealthPoisoned {
+		t.Fatalf("expected content_filter not to mislabel OAuth credential as poisoned, got %+v", health)
+	}
+
+	// 2. Enable NewAPI auto-disable + test reasoning_extraction -> CPA block + NewAPI disable (idempotent on 2nd hit).
+	pol.UpstreamMonitor.ContentFilterAutoDisableNewAPI = true
+	if _, err := svc.UpdatePolicy(context.Background(), pol, "tester"); err != nil {
+		t.Fatalf("UpdatePolicy failed: %v", err)
+	}
+	for i := 0; i < 2; i++ {
+		svc.IngestEvents(context.Background(), []protocol.TelemetryEvent{
+			{
+				Kind: protocol.EventKindCompletion, NodeID: "cpa-c", Timestamp: now.Add(time.Duration(5+i) * time.Second),
+				RequestID: fmt.Sprintf("cf-reason-%d", i), CallerID: "hdr:" + fpReason,
+				ClientIP: "198.51.100.4", DetectedClient: config.ClientClaudeCode,
+				TargetProvider: "claude", TargetAuthID: "claude-healthy-acct.json", TargetAuthType: "oauth",
+				UpstreamModel: "claude-opus-5-5", StatusCode: 400, Outcome: "failed",
+				ErrorSummary: "claude refusal (reasoning_extraction): This request was blocked.",
+			},
+		})
+	}
+	decReason, okReason := svc.RuntimeSnapshot().BannedCallers["user:17"]
+	if !okReason || !decReason.NewAPIBanned || decReason.ExpiresAt != nil {
+		t.Fatalf("expected permanent block with NewAPIBanned=true for user:17, got ok=%v dec=%+v", okReason, decReason)
+	}
+	if newapiCalls.Load() != 1 {
+		t.Fatalf("expected idempotent 1 NewAPI disable call across 2 hits, got %d", newapiCalls.Load())
+	}
+
+	// 3. Threshold=2 + custom non-hardcoded keyword: 1st hit must NOT ban, 2nd hit must ban.
+	pol.UpstreamMonitor.ContentFilterAutoBanThreshold = 2
+	pol.UpstreamMonitor.ContentFilterAutoDisableNewAPI = false
+	if _, err := svc.UpdatePolicy(context.Background(), pol, "tester"); err != nil {
+		t.Fatalf("UpdatePolicy failed: %v", err)
+	}
+	svc.IngestEvents(context.Background(), []protocol.TelemetryEvent{
+		{
+			Kind: protocol.EventKindCompletion, NodeID: "cpa-a", Timestamp: now.Add(10 * time.Second),
+			RequestID: "cf-custom-1", CallerID: "user:55", CallerDisplay: "custom_user",
+			TargetProvider: "claude", TargetAuthID: "claude-healthy-acct.json", TargetAuthType: "oauth",
+			StatusCode: 400, Outcome: "failed", ErrorSummary: "upstream custom policy sentinel triggered",
+		},
+	})
+	if _, banned := svc.RuntimeSnapshot().BannedCallers["user:55"]; banned {
+		t.Fatalf("expected user:55 not banned after 1 hit when threshold=2")
+	}
+	svc.IngestEvents(context.Background(), []protocol.TelemetryEvent{
+		{
+			Kind: protocol.EventKindCompletion, NodeID: "cpa-a", Timestamp: now.Add(12 * time.Second),
+			RequestID: "cf-custom-2", CallerID: "user:55", CallerDisplay: "custom_user",
+			TargetProvider: "claude", TargetAuthID: "claude-healthy-acct.json", TargetAuthType: "oauth",
+			StatusCode: 400, Outcome: "failed", ErrorSummary: "upstream custom policy sentinel triggered",
+		},
+	})
+	if _, banned := svc.RuntimeSnapshot().BannedCallers["user:55"]; !banned {
+		t.Fatalf("expected user:55 banned after 2nd hit when threshold=2")
+	}
+
+	// 4. Verify Feishu cards were sent for auto-bans.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		n := len(alertPayloads)
+		mu.Unlock()
+		if n >= 2 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	mu.Lock()
+	joined := strings.Join(alertPayloads, "\n")
+	mu.Unlock()
+	for _, want := range []string{"高危内容安全拒答 · 已自动封禁账号", "已在全集群 CPA 永久封禁", "已同步禁用 NewAPI 源头账号"} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("missing expected Feishu content %q in payloads: %s", want, joined)
+		}
+	}
+
+	// 5. Simulate control-plane restart: permanently banned callers must remain visible in ListCallers for manual unban.
+	svc2, err := NewService(ServerConfig{ListenAddr: ":0", SQLitePath: dbPath})
+	if err != nil {
+		t.Fatalf("restart NewService failed: %v", err)
+	}
+	defer svc2.Close()
+	bannedViews := svc2.ListCallers("banned", "", 20)
+	if len(bannedViews) < 3 {
+		t.Fatalf("expected persisted banned callers visible after restart, got %d (%+v)", len(bannedViews), bannedViews)
+	}
+}

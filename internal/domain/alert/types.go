@@ -34,6 +34,7 @@ type Event struct {
 	DetectedClient string
 	UpstreamModel  string
 	AutoIsolated   bool
+	AutoBanStatus  string
 }
 
 // Notifier defines the outbound domain port for delivering alerts.

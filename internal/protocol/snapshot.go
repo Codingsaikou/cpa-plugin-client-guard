@@ -11,9 +11,10 @@ const (
 	DecisionBlock   = "block"
 	DecisionDegrade = "degrade"
 
-	DecisionSourceAutoRisk   = "auto_risk"
-	DecisionSourceAutoPoison = "auto_poison"
-	DecisionSourceManual     = "manual"
+	DecisionSourceAutoRisk          = "auto_risk"
+	DecisionSourceAutoPoison        = "auto_poison"
+	DecisionSourceAutoContentSafety = "auto_content_safety"
+	DecisionSourceManual            = "manual"
 
 	LimitScopePerOAuthAuth = "per_oauth_auth"
 	LimitScopePerCaller    = "per_caller"
@@ -219,6 +220,14 @@ func DefaultPolicyConfig() PolicyConfig {
 				"unauthorized_client",
 				"banned",
 			},
+			ContentFilterAutoBanEnabled: false,
+			ContentFilterAutoBanKeywords: []string{
+				"claude refusal (cyber)",
+				"claude refusal (reasoning_extraction)",
+			},
+			ContentFilterAutoBanThreshold:  1,
+			ContentFilterAutoBanMinutes:    0,
+			ContentFilterAutoDisableNewAPI: false,
 		},
 		CallerIDHeaders:  []string{"X-Guard-Caller-Id"},
 		TrustedIPHeaders: []string{"X-Guard-Real-IP", "CF-Connecting-IP", "X-Real-IP", "X-Forwarded-For"},

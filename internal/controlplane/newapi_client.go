@@ -12,8 +12,8 @@ import (
 	"github.com/MoeForge/moego/json"
 )
 
-// NewAPIClient performs administrator-confirmed user disable/enable calls against NewAPI.
-// It is NEVER invoked automatically by risk rules.
+// NewAPIClient performs user disable/enable calls against NewAPI.
+// Invoked on explicit administrator confirmation or when the opt-in content-safety auto-ban rule enables NewAPI sync.
 type NewAPIClient struct {
 	baseURL    string
 	adminToken string

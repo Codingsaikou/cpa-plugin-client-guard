@@ -221,6 +221,11 @@ export interface PolicyConfig {
     isolate_window_minutes: number;
     isolate_duration_minutes: number;
     poison_keywords?: string[];
+    content_filter_auto_ban_enabled?: boolean;
+    content_filter_auto_ban_keywords?: string[];
+    content_filter_auto_ban_threshold?: number;
+    content_filter_auto_ban_minutes?: number;
+    content_filter_auto_disable_newapi?: boolean;
   };
   alerting: {
     enabled: boolean;

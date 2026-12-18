@@ -44,11 +44,14 @@ func BuildPayload(evt alert.Event) ([]byte, error) {
 				config.FallbackText(evt.Reason, "-"),
 				evt.Timestamp.Format(time.RFC3339),
 			)
-		} else if evt.Action == "upstream_poison" || evt.Action == "upstream_poison_isolated" || evt.Action == "upstream_proxy_error" || evt.Action == "upstream_error" || evt.Action == "upstream_content_filter" {
+		} else if evt.Action == "upstream_poison" || evt.Action == "upstream_poison_isolated" || evt.Action == "upstream_proxy_error" || evt.Action == "upstream_error" || evt.Action == "upstream_content_filter" || evt.Action == "upstream_content_filter_banned" {
 			switch evt.Action {
 			case "upstream_proxy_error":
 				templateColor = "red"
 				titlePrefix = "上游代理/链路故障告警"
+			case "upstream_content_filter_banned":
+				templateColor = "red"
+				titlePrefix = "高危内容安全拒答 · 已自动封禁账号"
 			case "upstream_content_filter":
 				templateColor = "red"
 				titlePrefix = "上游内容安全 / Usage Policy 审查告警"
@@ -60,11 +63,13 @@ func BuildPayload(evt alert.Event) ([]byte, error) {
 				titlePrefix = "上游 OAuth 异常/投毒溯源告警"
 			}
 			isoText := "仅告警（未自动封禁）"
-			if evt.AutoIsolated {
+			if strings.TrimSpace(evt.AutoBanStatus) != "" {
+				isoText = strings.TrimSpace(evt.AutoBanStatus)
+			} else if evt.AutoIsolated {
 				isoText = "已触发自动临时隔离并全集群广播"
 			}
 			md = fmt.Sprintf(
-				"**节点**: `%s`\n**上游凭证**: `%s` (`%s` / `%s`)\n**触发用户**: `%s` (`%s`)\n**客户端与来源 IP**: `%s` · `%s`\n**模型 / HTTP 状态 / TraceID**: `%s` · `HTTP %d` · `%s`\n**自动隔离状态**: %s\n**上游报错摘要**: %s\n**时间 (UTC)**: `%s`",
+				"**节点**: `%s`\n**上游凭证**: `%s` (`%s` / `%s`)\n**触发用户**: `%s` (`%s`)\n**客户端与来源 IP**: `%s` · `%s`\n**模型 / HTTP 状态 / TraceID**: `%s` · `HTTP %d` · `%s`\n**自动处置结果**: %s\n**上游报错摘要**: %s\n**时间 (UTC)**: `%s`",
 				config.FallbackText(evt.NodeID, "-"),
 				config.FallbackText(evt.TargetAuthID, "-"),
 				config.FallbackText(evt.TargetProvider, "-"),
@@ -165,6 +170,9 @@ func BuildPayload(evt alert.Event) ([]byte, error) {
 	}
 	if evt.AutoIsolated {
 		generic["auto_isolated"] = true
+	}
+	if strings.TrimSpace(evt.AutoBanStatus) != "" {
+		generic["auto_ban_status"] = strings.TrimSpace(evt.AutoBanStatus)
 	}
 	return json.Marshal(generic)
 }

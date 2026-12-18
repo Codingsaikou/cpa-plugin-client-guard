@@ -15,6 +15,13 @@ export function renderPolicyRisk(
   }
 
   const m = pol.upstream_monitor;
+  const newapiReady = Boolean(state.overview?.newapi_configured);
+  const cfKeywords =
+    m.content_filter_auto_ban_keywords && m.content_filter_auto_ban_keywords.length > 0
+      ? m.content_filter_auto_ban_keywords
+      : ['claude refusal (cyber)', 'claude refusal (reasoning_extraction)'];
+  const cfThreshold = m.content_filter_auto_ban_threshold && m.content_filter_auto_ban_threshold > 0 ? m.content_filter_auto_ban_threshold : 1;
+  const cfBanMin = m.content_filter_auto_ban_minutes ?? 0;
 
   container.innerHTML = `
     <div class="policy-action-bar ${state.dirty ? 'dirty' : ''}">
@@ -149,6 +156,43 @@ export function renderPolicyRisk(
           </div>
         </div>
       </details>
+    </div>
+
+    <div class="card">
+      <div class="card-head">
+        <div>
+          <h3 class="card-title">高危内容安全拒答自动封禁（保号红线）</h3>
+          <p class="card-desc">命中官方高危安全拒答（如网络攻击 cyber、逆向提取 reasoning_extraction）时，立即全集群 CPA 封禁该用户并推飞书紧急告警，避免单人违规连累整张 OAuth 订阅号；不会将健康订阅号误标为“已失效”。</p>
+        </div>
+        <label style="font-size:13px;"><input id="cfAutoBanEn" type="checkbox" ${m.content_filter_auto_ban_enabled ? 'checked' : ''} /> 启用自动封禁</label>
+      </div>
+      <div class="form-row-2" style="margin-bottom:12px;">
+        <div class="field">
+          <label>触发封禁阈值（24h 内命中次数）</label>
+          <input id="cfThreshold" type="number" min="1" max="20" value="${cfThreshold}" />
+          <div class="hint">1 = 一触即封（严格保号）；2 = 24h 内撞 2 次再封</div>
+        </div>
+        <div class="field">
+          <label>CPA 自动封禁时长（分钟，0 = 长期封禁）</label>
+          <input id="cfBanMin" type="number" min="0" value="${cfBanMin}" />
+          <div class="hint">填 0 表示永久封禁直到管理员在「风险用户与处置」手动解封</div>
+        </div>
+      </div>
+      <div class="field" style="margin-bottom:12px;">
+        <label>
+          <input id="cfNewAPI" type="checkbox" ${m.content_filter_auto_disable_newapi ? 'checked' : ''} />
+          命中封禁时同步调用 NewAPI 禁用源头账号（白名单账号自动跳过）
+        </label>
+        <div class="hint">${
+          newapiReady
+            ? '控制面 NewAPI 管理员令牌已就绪：开启后除 3 秒内截停全部 CPA 外，将同步在 NewAPI 后台禁用该用户。'
+            : '当前控制面尚未配置新版 NewAPI 管理员令牌（CG_NEWAPI_ADMIN_TOKEN）：即使勾选也将安全降级为「全集群 CPA 封禁 + 飞书告警」。'
+        }</div>
+      </div>
+      <div class="field">
+        <label>高危内容安全拒答匹配关键词（每行一个，不区分大小写，新增即生效无需改代码）</label>
+        <textarea id="cfKw" rows="3">${esc(cfKeywords.join('\n'))}</textarea>
+      </div>
     </div>
 
     <div class="card">
@@ -290,6 +334,27 @@ export function renderPolicyRisk(
   bindNum('adCV', (v) => (pol.anti_distill.low_interval_cv = v));
   bindNum('adHrs', (v) => (pol.anti_distill.max_active_hours_24h = Math.max(6, v || 18)));
   bindNum('adOutIn', (v) => (pol.anti_distill.high_output_input_ratio = v || 1.2));
+
+  bindChk('cfAutoBanEn', (b) => {
+    m.content_filter_auto_ban_enabled = b;
+    if (b && (!m.content_filter_auto_ban_keywords || m.content_filter_auto_ban_keywords.length === 0)) {
+      m.content_filter_auto_ban_keywords = ['claude refusal (cyber)', 'claude refusal (reasoning_extraction)'];
+    }
+    if (!m.content_filter_auto_ban_threshold || m.content_filter_auto_ban_threshold < 1) {
+      m.content_filter_auto_ban_threshold = 1;
+    }
+  });
+  bindNum('cfThreshold', (v) => (m.content_filter_auto_ban_threshold = Math.max(1, v || 1)));
+  bindNum('cfBanMin', (v) => (m.content_filter_auto_ban_minutes = Math.max(0, Number.isFinite(v) ? v : 0)));
+  bindChk('cfNewAPI', (b) => (m.content_filter_auto_disable_newapi = b));
+  (container.querySelector('#cfKw') as HTMLTextAreaElement).onchange = (e) => {
+    m.content_filter_auto_ban_keywords = (e.target as HTMLTextAreaElement).value
+      .split('\n')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    markDirty();
+    onRerender();
+  };
 
   bindChk('umEn', (b) => (m.enabled = b));
   bindChk('umAlert', (b) => (m.alert_on_poison = b));

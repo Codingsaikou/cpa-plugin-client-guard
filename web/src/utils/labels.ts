@@ -63,6 +63,8 @@ export function auditActionBadge(action: string): string {
       return '<span class="badge badge-danger">账号被封/失效</span>';
     case 'upstream_content_filter':
       return '<span class="badge badge-danger">内容安全审查</span>';
+    case 'upstream_content_filter_banned':
+      return '<span class="badge badge-danger">内容安全·已自动封禁</span>';
     case 'upstream_error':
       return '<span class="badge badge-warn">上游/代理故障</span>';
     case 'fallback':
@@ -84,6 +86,21 @@ export function modeLabel(mode: string): string {
       return '全局旁路';
     default:
       return '仅观察';
+  }
+}
+
+export function decisionSourceLabel(source?: string): string {
+  switch (source) {
+    case 'auto_content_safety':
+      return '高危内容安全拒答自动封禁';
+    case 'auto_risk':
+      return '综合风险分自动处置';
+    case 'auto_poison':
+      return '上游异常自动隔离';
+    case 'manual':
+      return '管理员手动处置';
+    default:
+      return source || '自动风控';
   }
 }
 

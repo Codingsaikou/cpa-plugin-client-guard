@@ -5,13 +5,16 @@ import { toast } from '../components/toast';
 import { state } from '../store/state';
 import type { CallerProfileView, NavActions } from '../types/guard';
 import { esc } from '../utils/dom';
-import { riskTagLabel } from '../utils/labels';
+import { decisionSourceLabel, riskTagLabel } from '../utils/labels';
 
 function levelBadge(c: CallerProfileView): string {
   if (c.decision?.active && c.decision.action === 'block') {
-    return c.decision.newapi_banned
-      ? '<span class="badge badge-danger">NewAPI 已封号</span>'
-      : '<span class="badge badge-danger">CPA 临时隔离中</span>';
+    if (c.decision.newapi_banned) {
+      return '<span class="badge badge-danger">NewAPI 已封号</span>';
+    }
+    return c.decision.expires_at
+      ? '<span class="badge badge-danger">CPA 临时隔离中</span>'
+      : '<span class="badge badge-danger">CPA 已封禁</span>';
   }
   if (c.decision?.active && c.decision.action === 'degrade') {
     return '<span class="badge badge-warn">已禁 OAuth 账号</span>';
@@ -164,7 +167,7 @@ function openCallerDrawer(c: CallerProfileView, newapiReady: boolean, onRefresh:
       c.decision?.active
         ? `<div class="advice-box danger">
             <div class="advice-title">当前生效处置：${esc(c.decision.reason)}</div>
-            <div>来源：${esc(c.decision.source)} · 操作人：${esc(c.decision.created_by || '自动风控')}${c.decision.expires_at ? ` · 截止：${esc(new Date(c.decision.expires_at).toLocaleString('zh-CN', { hour12: false }))}` : ' · 长期有效'}</div>
+            <div>来源：${esc(decisionSourceLabel(c.decision.source))} · 操作人：${esc(c.decision.created_by || '自动风控')}${c.decision.expires_at ? ` · 截止：${esc(new Date(c.decision.expires_at).toLocaleString('zh-CN', { hour12: false }))}` : ' · 长期有效（需人工解封）'}</div>
           </div>`
         : ''
     }

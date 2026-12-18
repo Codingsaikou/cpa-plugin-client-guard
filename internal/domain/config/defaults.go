@@ -125,6 +125,14 @@ func DefaultUpstreamMonitorConfig() UpstreamMonitorConfig {
 			"unauthorized_client",
 			"banned",
 		},
+		ContentFilterAutoBanEnabled: false,
+		ContentFilterAutoBanKeywords: []string{
+			"claude refusal (cyber)",
+			"claude refusal (reasoning_extraction)",
+		},
+		ContentFilterAutoBanThreshold:  1,
+		ContentFilterAutoBanMinutes:    0,
+		ContentFilterAutoDisableNewAPI: false,
 	}
 }
 

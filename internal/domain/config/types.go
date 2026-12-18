@@ -56,6 +56,13 @@ type UpstreamMonitorConfig struct {
 	IsolateWindowMinutes   int      `yaml:"isolate_window_minutes" json:"isolate_window_minutes"`
 	IsolateDurationMinutes int      `yaml:"isolate_duration_minutes" json:"isolate_duration_minutes"`
 	PoisonKeywords         []string `yaml:"poison_keywords,omitempty" json:"poison_keywords,omitempty"`
+
+	// Generic high-risk content safety / policy refusal auto-ban rule (e.g. cyber / reasoning_extraction).
+	ContentFilterAutoBanEnabled    bool     `yaml:"content_filter_auto_ban_enabled,omitempty" json:"content_filter_auto_ban_enabled,omitempty"`
+	ContentFilterAutoBanKeywords   []string `yaml:"content_filter_auto_ban_keywords,omitempty" json:"content_filter_auto_ban_keywords,omitempty"`
+	ContentFilterAutoBanThreshold  int      `yaml:"content_filter_auto_ban_threshold,omitempty" json:"content_filter_auto_ban_threshold,omitempty"`
+	ContentFilterAutoBanMinutes    int      `yaml:"content_filter_auto_ban_minutes,omitempty" json:"content_filter_auto_ban_minutes,omitempty"`
+	ContentFilterAutoDisableNewAPI bool     `yaml:"content_filter_auto_disable_newapi,omitempty" json:"content_filter_auto_disable_newapi,omitempty"`
 }
 
 // StorageConfig configures audit event, ban, policy, and node-stats persistence.

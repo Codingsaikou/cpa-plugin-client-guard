@@ -3,6 +3,7 @@ package controlplane
 import (
 	"context"
 	"fmt"
+	"log"
 	"sort"
 	"strings"
 	"sync"
@@ -244,22 +245,58 @@ func (s *Service) IngestEvents(ctx context.Context, events []protocol.TelemetryE
 		if out.AuditEvent != nil {
 			auditBatch = append(auditBatch, *out.AuditEvent)
 		}
-		if out.Incident != nil {
-			_ = s.store.SaveIncident(ctx, *out.Incident)
-		}
-		if out.AlertEvent != nil {
-			s.alerts.Enqueue(pol.Alerting, *out.AlertEvent)
-		}
 		if out.NewDecision != nil {
+			alreadyNewAPIBanned := false
+			s.mu.RLock()
+			if existing, exists := s.decisions[out.NewDecision.CallerID]; exists && existing.Active && existing.NewAPIBanned {
+				alreadyNewAPIBanned = true
+			}
+			s.mu.RUnlock()
+
+			if out.AutoDisableNewAPIUserID > 0 && pol.UpstreamMonitor.ContentFilterAutoDisableNewAPI {
+				if alreadyNewAPIBanned {
+					out.NewDecision.NewAPIBanned = true
+					if out.AlertEvent != nil && out.AlertEvent.AutoBanStatus != "" {
+						out.AlertEvent.AutoBanStatus += " · NewAPI 账号此前已禁用"
+					}
+				} else if s.newapi.Configured() {
+					if errDis := s.newapi.ManageUser(ctx, out.AutoDisableNewAPIUserID, "disable"); errDis != nil {
+						log.Printf("WARN client-guard auto NewAPI disable failed user_id=%d caller=%s err=%v",
+							out.AutoDisableNewAPIUserID, out.NewDecision.CallerID, errDis)
+						if out.AlertEvent != nil {
+							out.AlertEvent.AutoBanStatus += fmt.Sprintf("（NewAPI 源头禁用失败: %v）", errDis)
+						}
+					} else {
+						out.NewDecision.NewAPIBanned = true
+						if out.AlertEvent != nil {
+							out.AlertEvent.AutoBanStatus += " + 已同步禁用 NewAPI 源头账号"
+						}
+					}
+				} else if out.AlertEvent != nil {
+					out.AlertEvent.AutoBanStatus += "（未配置 NewAPI 管理员令牌，仅在 CPA 侧封禁）"
+				}
+			}
+
 			s.mu.Lock()
 			existing, exists := s.decisions[out.NewDecision.CallerID]
-			// Do not downgrade an active manual block to an automatic degrade.
-			if !exists || !existing.Active || existing.Action != protocol.DecisionBlock || out.NewDecision.Action == protocol.DecisionBlock {
+			keepExistingPermanent := exists && existing.Active && existing.Action == protocol.DecisionBlock &&
+				existing.ExpiresAt == nil && out.NewDecision.ExpiresAt != nil
+			// Do not downgrade an active block to degrade, or a permanent block to a temporary block.
+			if !keepExistingPermanent && (!exists || !existing.Active || existing.Action != protocol.DecisionBlock || out.NewDecision.Action == protocol.DecisionBlock) {
+				if exists && existing.Active && existing.NewAPIBanned {
+					out.NewDecision.NewAPIBanned = true
+				}
 				s.decisions[out.NewDecision.CallerID] = *out.NewDecision
 				_ = s.store.UpsertDecision(ctx, *out.NewDecision)
 				decisionChanged = true
 			}
 			s.mu.Unlock()
+		}
+		if out.Incident != nil {
+			_ = s.store.SaveIncident(ctx, *out.Incident)
+		}
+		if out.AlertEvent != nil {
+			s.alerts.Enqueue(pol.Alerting, *out.AlertEvent)
 		}
 	}
 
@@ -431,6 +468,21 @@ func (s *Service) UpdatePolicy(ctx context.Context, next protocol.PolicyConfig, 
 		next.ModelRateLimits = cleanLimits
 	} else {
 		next.ModelRateLimits = nil
+	}
+	if len(next.UpstreamMonitor.ContentFilterAutoBanKeywords) > 0 {
+		cleanCF := make([]string, 0, len(next.UpstreamMonitor.ContentFilterAutoBanKeywords))
+		for _, kw := range next.UpstreamMonitor.ContentFilterAutoBanKeywords {
+			if kw = strings.TrimSpace(kw); kw != "" {
+				cleanCF = append(cleanCF, kw)
+			}
+		}
+		next.UpstreamMonitor.ContentFilterAutoBanKeywords = cleanCF
+	}
+	if next.UpstreamMonitor.ContentFilterAutoBanThreshold <= 0 {
+		next.UpstreamMonitor.ContentFilterAutoBanThreshold = 1
+	}
+	if next.UpstreamMonitor.ContentFilterAutoBanMinutes < 0 {
+		next.UpstreamMonitor.ContentFilterAutoBanMinutes = 0
 	}
 	rev, errSave := s.store.SavePolicy(ctx, next, updatedBy)
 	if errSave != nil {

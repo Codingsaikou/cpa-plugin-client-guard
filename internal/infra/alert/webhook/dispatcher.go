@@ -103,7 +103,7 @@ func (d *Dispatcher) Enqueue(cfg config.AlertingConfig, evt alert.Event) bool {
 		if len(evt.RiskTags) > 0 {
 			tag = evt.RiskTags[0]
 		}
-		if evt.Action == "upstream_poison" || evt.Action == "upstream_poison_isolated" || evt.Action == "upstream_content_filter" {
+		if evt.Action == "upstream_poison" || evt.Action == "upstream_poison_isolated" || evt.Action == "upstream_content_filter" || evt.Action == "upstream_content_filter_banned" {
 			dedupKey = evt.Action + "|" + evt.CallerID + "|" + evt.TargetAuthID
 		} else {
 			dedupKey = evt.Action + "|" + evt.NodeID + "|" + evt.TargetAuthID + "|" + tag
