@@ -856,3 +856,60 @@ func TestContentFilterAutoBanCyberReasoningAndNewAPISync(t *testing.T) {
 		t.Fatalf("expected persisted banned callers visible after restart, got %d (%+v)", len(bannedViews), bannedViews)
 	}
 }
+
+func TestAdminAPIAndConsoleGzipCompression(t *testing.T) {
+	svc := newTestService(t, "")
+	html := "<html><body>" + strings.Repeat("client-guard-console-payload ", 128) + "</body></html>"
+	srv := NewServer(svc, []byte(html))
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	// Disable automatic Go Transport decompression so we inspect the raw gzip response headers & body.
+	rawClient := &http.Client{Transport: &http.Transport{DisableCompression: true}}
+
+	// 1. Pre-compressed console SPA HTML.
+	reqHTML, _ := http.NewRequest(http.MethodGet, ts.URL+"/", nil)
+	reqHTML.Header.Set("Accept-Encoding", "gzip")
+	respHTML, err := rawClient.Do(reqHTML)
+	if err != nil {
+		t.Fatalf("GET / failed: %v", err)
+	}
+	defer func() { _ = respHTML.Body.Close() }()
+	if respHTML.Header.Get("Content-Encoding") != "gzip" {
+		t.Fatalf("expected gzip Content-Encoding on /, got %q", respHTML.Header.Get("Content-Encoding"))
+	}
+	gr, errGR := gzip.NewReader(respHTML.Body)
+	if errGR != nil {
+		t.Fatalf("gzip.NewReader on / failed: %v", errGR)
+	}
+	var decoded bytes.Buffer
+	_, _ = decoded.ReadFrom(gr)
+	_ = gr.Close()
+	if decoded.String() != html {
+		t.Fatalf("decoded HTML mismatch: len=%d want=%d", decoded.Len(), len(html))
+	}
+
+	// 2. Gzipped admin events JSON API.
+	reqEv, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/v1/admin/events?limit=50&offset=0", nil)
+	reqEv.Header.Set("Accept-Encoding", "gzip")
+	reqEv.Header.Set("X-Guard-Admin-Verified", "1")
+	respEv, err := rawClient.Do(reqEv)
+	if err != nil {
+		t.Fatalf("GET /api/v1/admin/events failed: %v", err)
+	}
+	defer func() { _ = respEv.Body.Close() }()
+	if respEv.StatusCode != http.StatusOK || respEv.Header.Get("Content-Encoding") != "gzip" {
+		t.Fatalf("expected 200 gzip on /api/v1/admin/events, got status=%d encoding=%q", respEv.StatusCode, respEv.Header.Get("Content-Encoding"))
+	}
+	gr2, errGR2 := gzip.NewReader(respEv.Body)
+	if errGR2 != nil {
+		t.Fatalf("gzip.NewReader on /events failed: %v", errGR2)
+	}
+	var evBuf bytes.Buffer
+	_, _ = evBuf.ReadFrom(gr2)
+	_ = gr2.Close()
+	var page AuditEventPage
+	if errDec := json.Unmarshal(evBuf.Bytes(), &page); errDec != nil {
+		t.Fatalf("invalid JSON after gunzip: %v", errDec)
+	}
+}

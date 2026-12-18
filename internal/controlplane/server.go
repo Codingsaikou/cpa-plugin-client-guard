@@ -2,6 +2,7 @@ package controlplane
 
 import (
 	"bufio"
+	"bytes"
 	"compress/gzip"
 	"crypto/subtle"
 	"fmt"
@@ -9,23 +10,44 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/Codingsaikou/cpa-plugin-client-guard/internal/protocol"
 	"github.com/MoeForge/moego/json"
 )
 
-// Server exposes the HTTP endpoints for thin CPA agents, Prometheus metrics, and the 5-page console.
+var gzipWriterPool = sync.Pool{
+	New: func() any {
+		w, _ := gzip.NewWriterLevel(io.Discard, gzip.BestSpeed)
+		return w
+	},
+}
+
+// Server exposes the HTTP endpoints for thin CPA agents, Prometheus metrics, and the console SPA.
 type Server struct {
-	svc         *Service
-	consoleHTML []byte
-	mux         *http.ServeMux
+	svc             *Service
+	consoleHTML     []byte
+	consoleHTMLGzip []byte
+	mux             *http.ServeMux
 }
 
 func NewServer(svc *Service, consoleHTML []byte) *Server {
+	var gzBuf bytes.Buffer
+	if len(consoleHTML) > 0 {
+		if gw, err := gzip.NewWriterLevel(&gzBuf, gzip.BestCompression); err == nil {
+			_, _ = gw.Write(consoleHTML)
+			if gw.Close() == nil {
+				// pre-compressed SPA ready
+			} else {
+				gzBuf.Reset()
+			}
+		}
+	}
 	s := &Server{
-		svc:         svc,
-		consoleHTML: consoleHTML,
-		mux:         http.NewServeMux(),
+		svc:             svc,
+		consoleHTML:     consoleHTML,
+		consoleHTMLGzip: gzBuf.Bytes(),
+		mux:             http.NewServeMux(),
 	}
 	s.registerRoutes()
 	return s
@@ -45,19 +67,19 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("/api/v1/runtime/snapshot", s.withAgentAuth(s.handleRuntimeSnapshot))
 	s.mux.HandleFunc("/api/v1/nodes/heartbeat", s.withAgentAuth(s.handleHeartbeat))
 
-	// Admin Console APIs (authenticated by Nginx auth_request /_ops_cpa/auth OR Bearer AdminToken)
-	s.mux.HandleFunc("/api/v1/admin/overview", s.withAdminAuth(s.handleOverview))
-	s.mux.HandleFunc("/api/v1/admin/nodes", s.withAdminAuth(s.handleNodes))
-	s.mux.HandleFunc("/api/v1/admin/callers", s.withAdminAuth(s.handleCallers))
-	s.mux.HandleFunc("/api/v1/admin/decisions", s.withAdminAuth(s.handleDecisions))
-	s.mux.HandleFunc("/api/v1/admin/decisions/action", s.withAdminAuth(s.handleDecisionAction))
-	s.mux.HandleFunc("/api/v1/admin/newapi/user-action", s.withAdminAuth(s.handleNewAPIUserAction))
-	s.mux.HandleFunc("/api/v1/admin/incidents", s.withAdminAuth(s.handleIncidents))
-	s.mux.HandleFunc("/api/v1/admin/auth-health", s.withAdminAuth(s.handleAuthHealth))
-	s.mux.HandleFunc("/api/v1/admin/policy", s.withAdminAuth(s.handlePolicy))
-	s.mux.HandleFunc("/api/v1/admin/events", s.withAdminAuth(s.handleEvents))
-	s.mux.HandleFunc("/api/v1/admin/events/export", s.withAdminAuth(s.handleEventsExport))
-	s.mux.HandleFunc("/api/v1/admin/alert/test", s.withAdminAuth(s.handleAlertTest))
+	// Admin Console APIs (authenticated by Nginx auth_request /_guard_auth OR Bearer AdminToken, gzipped)
+	s.mux.HandleFunc("/api/v1/admin/overview", s.withAdminAuth(withGzip(s.handleOverview)))
+	s.mux.HandleFunc("/api/v1/admin/nodes", s.withAdminAuth(withGzip(s.handleNodes)))
+	s.mux.HandleFunc("/api/v1/admin/callers", s.withAdminAuth(withGzip(s.handleCallers)))
+	s.mux.HandleFunc("/api/v1/admin/decisions", s.withAdminAuth(withGzip(s.handleDecisions)))
+	s.mux.HandleFunc("/api/v1/admin/decisions/action", s.withAdminAuth(withGzip(s.handleDecisionAction)))
+	s.mux.HandleFunc("/api/v1/admin/newapi/user-action", s.withAdminAuth(withGzip(s.handleNewAPIUserAction)))
+	s.mux.HandleFunc("/api/v1/admin/incidents", s.withAdminAuth(withGzip(s.handleIncidents)))
+	s.mux.HandleFunc("/api/v1/admin/auth-health", s.withAdminAuth(withGzip(s.handleAuthHealth)))
+	s.mux.HandleFunc("/api/v1/admin/policy", s.withAdminAuth(withGzip(s.handlePolicy)))
+	s.mux.HandleFunc("/api/v1/admin/events", s.withAdminAuth(withGzip(s.handleEvents)))
+	s.mux.HandleFunc("/api/v1/admin/events/export", s.withAdminAuth(withGzip(s.handleEventsExport)))
+	s.mux.HandleFunc("/api/v1/admin/alert/test", s.withAdminAuth(withGzip(s.handleAlertTest)))
 
 	// Embedded 5-page Web Console SPA (served at "/" or under "/guard/" when proxied by Nginx)
 	s.mux.HandleFunc("/", s.handleConsole)
@@ -131,6 +153,17 @@ func (s *Server) handleConsole(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Add("Vary", "Accept-Encoding")
+	if len(s.consoleHTMLGzip) > 0 && acceptsGzip(r) {
+		w.Header().Set("Content-Encoding", "gzip")
+		w.Header().Set("Content-Length", strconv.Itoa(len(s.consoleHTMLGzip)))
+		w.WriteHeader(http.StatusOK)
+		if r.Method == http.MethodGet {
+			_, _ = w.Write(s.consoleHTMLGzip)
+		}
+		return
+	}
+	w.Header().Set("Content-Length", strconv.Itoa(len(s.consoleHTML)))
 	w.WriteHeader(http.StatusOK)
 	if r.Method == http.MethodGet {
 		_, _ = w.Write(s.consoleHTML)
@@ -474,4 +507,70 @@ func extractBearer(authHeader string) string {
 		return strings.TrimSpace(s[7:])
 	}
 	return s
+}
+
+func acceptsGzip(r *http.Request) bool {
+	if r == nil {
+		return false
+	}
+	return strings.Contains(strings.ToLower(r.Header.Get("Accept-Encoding")), "gzip")
+}
+
+type gzipResponseWriter struct {
+	http.ResponseWriter
+	gz          *gzip.Writer
+	wroteHeader bool
+	skipGzip    bool
+}
+
+func (g *gzipResponseWriter) WriteHeader(code int) {
+	if g.wroteHeader {
+		return
+	}
+	g.wroteHeader = true
+	if code == http.StatusNoContent || code == http.StatusNotModified || (code >= 100 && code < 200) {
+		g.skipGzip = true
+		g.ResponseWriter.WriteHeader(code)
+		return
+	}
+	g.Header().Del("Content-Length")
+	g.Header().Set("Content-Encoding", "gzip")
+	g.ResponseWriter.WriteHeader(code)
+}
+
+func (g *gzipResponseWriter) Write(p []byte) (int, error) {
+	if !g.wroteHeader {
+		g.WriteHeader(http.StatusOK)
+	}
+	if g.skipGzip {
+		return g.ResponseWriter.Write(p)
+	}
+	if g.gz == nil {
+		gw := gzipWriterPool.Get().(*gzip.Writer)
+		gw.Reset(g.ResponseWriter)
+		g.gz = gw
+	}
+	return g.gz.Write(p)
+}
+
+func (g *gzipResponseWriter) close() {
+	if g.gz != nil {
+		_ = g.gz.Close()
+		g.gz.Reset(io.Discard)
+		gzipWriterPool.Put(g.gz)
+		g.gz = nil
+	}
+}
+
+func withGzip(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Add("Vary", "Accept-Encoding")
+		if r.Method == http.MethodHead || !acceptsGzip(r) {
+			next(w, r)
+			return
+		}
+		gw := &gzipResponseWriter{ResponseWriter: w}
+		defer gw.close()
+		next(gw, r)
+	}
 }

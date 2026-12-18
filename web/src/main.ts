@@ -131,7 +131,7 @@ const navActions: NavActions = {
     state.riskFilterLevel = '';
     state.riskFilterSearch = q.trim();
     navigateTo('risk');
-    void refreshAll();
+    void queryCallers();
   },
   goUpstreamsForSearch: (q) => {
     state.healthFilterStatus = '';
@@ -160,7 +160,7 @@ function renderCurrentPage(): void {
       renderUpstreamsMonitor(root, refreshAll, navActions);
       break;
     case 'risk':
-      renderRisk(root, refreshAll, navActions);
+      renderRisk(root, queryCallers, refreshAll, navActions);
       break;
     case 'logs':
       renderLogs(root, queryEvents, navActions);
@@ -185,21 +185,59 @@ function navigateTo(page: PageId, updateHash = true): void {
   window.scrollTo({ top: 0, behavior: 'auto' });
   renderCurrentPage();
   if (page === 'logs') {
-    void queryEvents().then(renderCurrentPage);
+    void queryEvents();
   }
 }
 
+let logsQuerySeq = 0;
+let callersQuerySeq = 0;
+
 async function queryEvents(): Promise<void> {
+  const seq = ++logsQuerySeq;
+  state.logsLoading = true;
+  if (state.currentPage === 'logs') {
+    renderCurrentPage();
+  }
   const q = new URLSearchParams();
-  q.set('limit', '50');
+  q.set('limit', String(state.logLimit || 50));
   q.set('offset', String(state.logOffset));
   if (state.logFilterNode) q.set('node_id', state.logFilterNode);
   if (state.logFilterAction) q.set('action', state.logFilterAction);
   if (state.logFilterQuery) q.set('q', state.logFilterQuery);
-  const page = await apiRequest<AuditEventPage>('/api/v1/admin/events?' + q.toString());
-  state.eventsPage = page;
-  if (state.currentPage === 'logs') {
+  try {
+    const page = await apiRequest<AuditEventPage>('/api/v1/admin/events?' + q.toString());
+    if (seq !== logsQuerySeq) return;
+    state.eventsPage = page;
+  } finally {
+    if (seq === logsQuerySeq) {
+      state.logsLoading = false;
+      if (state.currentPage === 'logs') {
+        renderCurrentPage();
+      }
+    }
+  }
+}
+
+async function queryCallers(): Promise<void> {
+  const seq = ++callersQuerySeq;
+  state.riskLoading = true;
+  if (state.currentPage === 'risk') {
     renderCurrentPage();
+  }
+  const cq = new URLSearchParams({ limit: '150' });
+  if (state.riskFilterLevel) cq.set('level', state.riskFilterLevel);
+  if (state.riskFilterSearch) cq.set('search', state.riskFilterSearch);
+  try {
+    const resp = await apiRequest<{ callers: CallerProfileView[] }>('/api/v1/admin/callers?' + cq.toString());
+    if (seq !== callersQuerySeq) return;
+    state.callers = resp.callers || [];
+  } finally {
+    if (seq === callersQuerySeq) {
+      state.riskLoading = false;
+      if (state.currentPage === 'risk') {
+        renderCurrentPage();
+      }
+    }
   }
 }
 
@@ -294,31 +332,39 @@ function restartAutoRefreshTimer(): void {
 }
 
 async function refreshAll(silent = false): Promise<void> {
-  if (silent && refreshInFlight) return;
+  if (silent && (refreshInFlight || state.logsLoading || state.riskLoading)) return;
   refreshInFlight = true;
   try {
     const cq = new URLSearchParams({ limit: '150' });
     if (state.riskFilterLevel) cq.set('level', state.riskFilterLevel);
     if (state.riskFilterSearch) cq.set('search', state.riskFilterSearch);
 
-    const refreshLogs = state.currentPage === 'logs' && state.logOffset === 0;
+    // During silent background auto-refresh, only fetch endpoints needed by the active page
+    // (+ lightweight /overview for top-bar badges) to cut cross-region auth & bandwidth overhead.
+    const page = state.currentPage;
+    const needPolicy = !silent || isConfigPage(page);
+    const needCallers = !silent || page === 'dashboard' || page === 'risk';
+    const needIncidents = !silent || page === 'upstreams_monitor';
+    const needAuthHealth = !silent || page === 'dashboard' || page === 'upstreams_monitor';
+    const needLogs = page === 'logs' && state.logOffset === 0;
+
     const tasks: [
       Promise<OverviewPayload>,
-      Promise<PolicyResponse>,
-      Promise<{ callers: CallerProfileView[] }>,
-      Promise<{ incidents: UpstreamIncident[] }>,
-      Promise<{ auth_health: OAuthAuthHealthView[] }>,
+      Promise<PolicyResponse | null>,
+      Promise<{ callers: CallerProfileView[] } | null>,
+      Promise<{ incidents: UpstreamIncident[] } | null>,
+      Promise<{ auth_health: OAuthAuthHealthView[] } | null>,
       Promise<AuditEventPage | null>,
     ] = [
       apiRequest<OverviewPayload>('/api/v1/admin/overview'),
-      apiRequest<PolicyResponse>('/api/v1/admin/policy'),
-      apiRequest<{ callers: CallerProfileView[] }>('/api/v1/admin/callers?' + cq.toString()),
-      apiRequest<{ incidents: UpstreamIncident[] }>('/api/v1/admin/incidents?limit=100'),
-      apiRequest<{ auth_health: OAuthAuthHealthView[] }>('/api/v1/admin/auth-health'),
-      refreshLogs
+      needPolicy ? apiRequest<PolicyResponse>('/api/v1/admin/policy') : Promise.resolve(null),
+      needCallers ? apiRequest<{ callers: CallerProfileView[] }>('/api/v1/admin/callers?' + cq.toString()) : Promise.resolve(null),
+      needIncidents ? apiRequest<{ incidents: UpstreamIncident[] }>('/api/v1/admin/incidents?limit=100') : Promise.resolve(null),
+      needAuthHealth ? apiRequest<{ auth_health: OAuthAuthHealthView[] }>('/api/v1/admin/auth-health') : Promise.resolve(null),
+      needLogs
         ? (() => {
             const q = new URLSearchParams();
-            q.set('limit', '50');
+            q.set('limit', String(state.logLimit || 50));
             q.set('offset', '0');
             if (state.logFilterNode) q.set('node_id', state.logFilterNode);
             if (state.logFilterAction) q.set('action', state.logFilterAction);
@@ -335,7 +381,7 @@ async function refreshAll(silent = false): Promise<void> {
       const pauseReason = getAutoRefreshPauseReason();
       if (pauseReason) {
         state.overview = ov;
-        state.authHealth = healthResp.auth_health || [];
+        if (healthResp) state.authHealth = healthResp.auth_health || [];
         updateChrome();
         updateRefreshIndicator(true, pauseReason);
         return;
@@ -343,12 +389,12 @@ async function refreshAll(silent = false): Promise<void> {
     }
 
     state.overview = ov;
-    if (!state.dirty) {
+    if (polResp && !state.dirty) {
       setPolicyLoaded(polResp.policy, polResp.revision, polResp.updated_by, polResp.updated_at);
     }
-    state.callers = callersResp.callers || [];
-    state.incidents = incResp.incidents || [];
-    state.authHealth = healthResp.auth_health || [];
+    if (callersResp) state.callers = callersResp.callers || [];
+    if (incResp) state.incidents = incResp.incidents || [];
+    if (healthResp) state.authHealth = healthResp.auth_health || [];
     if (evPage) {
       state.eventsPage = evPage;
     }

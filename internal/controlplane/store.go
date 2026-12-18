@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Codingsaikou/cpa-plugin-client-guard/internal/domain/upstream"
@@ -21,8 +22,11 @@ import (
 
 // Store manages the 5 v3 control-plane tables in PostgreSQL (production) or SQLite (dev/test).
 type Store struct {
-	driver string
-	db     *sql.DB
+	driver        string
+	db            *sql.DB
+	nodesMu       sync.RWMutex
+	cachedNodes   []string
+	cachedNodesAt time.Time
 }
 
 // AuditEventFilter filters paginated queries against cg_audit_events.
@@ -195,6 +199,8 @@ func (s *Store) initSchema(ctx context.Context) error {
 				raw_json TEXT NOT NULL
 			)`,
 			`CREATE INDEX IF NOT EXISTS idx_cg_v3_ev_ts ON cg_v3_audit_events (ts DESC)`,
+			`CREATE INDEX IF NOT EXISTS idx_cg_v3_ev_ts_id ON cg_v3_audit_events (ts DESC, id DESC)`,
+			`CREATE INDEX IF NOT EXISTS idx_cg_v3_ev_node_ts ON cg_v3_audit_events (node_id, ts DESC, id DESC)`,
 			`CREATE INDEX IF NOT EXISTS idx_cg_v3_ev_action ON cg_v3_audit_events (action, ts DESC)`,
 			`CREATE INDEX IF NOT EXISTS idx_cg_v3_ev_caller ON cg_v3_audit_events (caller_id, ts DESC)`,
 		}
@@ -266,6 +272,12 @@ func (s *Store) initSchema(ctx context.Context) error {
 		if _, errExec := s.db.ExecContext(ctx, stmt); errExec != nil {
 			return fmt.Errorf("exec ddl: %w", errExec)
 		}
+	}
+	if s.driver == "postgres" {
+		// Best-effort pg_trgm GIN index for fast substring search on cg_v3_audit_events.
+		// Non-fatal if the database role lacks CREATE EXTENSION privileges.
+		_, _ = s.db.ExecContext(ctx, `CREATE EXTENSION IF NOT EXISTS pg_trgm`)
+		_, _ = s.db.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS idx_cg_v3_ev_raw_trgm ON cg_v3_audit_events USING gin (LOWER(raw_json) gin_trgm_ops)`)
 	}
 	return nil
 }
@@ -418,7 +430,67 @@ func (s *Store) SaveAuditEvents(ctx context.Context, events []protocol.Telemetry
 			return errExec
 		}
 	}
-	return tx.Commit()
+	if errCommit := tx.Commit(); errCommit != nil {
+		return errCommit
+	}
+	s.invalidateDistinctNodesIfNew(events)
+	return nil
+}
+
+func (s *Store) invalidateDistinctNodesIfNew(events []protocol.TelemetryEvent) {
+	if s == nil || len(events) == 0 {
+		return
+	}
+	s.nodesMu.RLock()
+	if s.cachedNodesAt.IsZero() {
+		s.nodesMu.RUnlock()
+		return
+	}
+	known := make(map[string]struct{}, len(s.cachedNodes))
+	for _, n := range s.cachedNodes {
+		known[n] = struct{}{}
+	}
+	s.nodesMu.RUnlock()
+
+	for _, ev := range events {
+		if nid := strings.TrimSpace(ev.NodeID); nid != "" {
+			if _, ok := known[nid]; !ok {
+				s.nodesMu.Lock()
+				s.cachedNodesAt = time.Time{}
+				s.nodesMu.Unlock()
+				return
+			}
+		}
+	}
+}
+
+func (s *Store) listDistinctEventNodes(ctx context.Context) []string {
+	const cacheTTL = 60 * time.Second
+	now := time.Now()
+	s.nodesMu.RLock()
+	if !s.cachedNodesAt.IsZero() && now.Sub(s.cachedNodesAt) < cacheTTL {
+		out := append([]string(nil), s.cachedNodes...)
+		s.nodesMu.RUnlock()
+		return out
+	}
+	s.nodesMu.RUnlock()
+
+	nodes := make([]string, 0, 16)
+	nRows, errNodes := s.db.QueryContext(ctx, `SELECT DISTINCT node_id FROM cg_v3_audit_events WHERE node_id != '' ORDER BY node_id`)
+	if errNodes == nil {
+		defer func() { _ = nRows.Close() }()
+		for nRows.Next() {
+			var nid string
+			if nRows.Scan(&nid) == nil && nid != "" {
+				nodes = append(nodes, nid)
+			}
+		}
+		s.nodesMu.Lock()
+		s.cachedNodes = append([]string(nil), nodes...)
+		s.cachedNodesAt = now
+		s.nodesMu.Unlock()
+	}
+	return nodes
 }
 
 // QueryAuditEvents returns filtered, paginated audit events from cg_v3_audit_events.
@@ -453,8 +525,10 @@ func (s *Store) QueryAuditEvents(ctx context.Context, f AuditEventFilter) (Audit
 	}
 	if f.Query != "" {
 		like := "%" + strings.ToLower(f.Query) + "%"
-		conds = append(conds, "(LOWER(caller_id) LIKE ? OR LOWER(client_ip) LIKE ? OR LOWER(rule) LIKE ? OR LOWER(raw_json) LIKE ?)")
-		args = append(args, like, like, like, like)
+		// raw_json contains all serialized fields (caller_id, caller_display, client_ip, rule, reason, auth_id, model),
+		// allowing PostgreSQL to satisfy substring queries with a single GIN trigram index on LOWER(raw_json).
+		conds = append(conds, "LOWER(raw_json) LIKE ?")
+		args = append(args, like)
 	}
 	where := ""
 	if len(conds) > 0 {
@@ -485,17 +559,7 @@ func (s *Store) QueryAuditEvents(ctx context.Context, f AuditEventFilter) (Audit
 		}
 	}
 
-	nodes := make([]string, 0, 8)
-	nRows, errNodes := s.db.QueryContext(ctx, `SELECT DISTINCT node_id FROM cg_v3_audit_events WHERE node_id != '' ORDER BY node_id`)
-	if errNodes == nil {
-		defer func() { _ = nRows.Close() }()
-		for nRows.Next() {
-			var nid string
-			if nRows.Scan(&nid) == nil && nid != "" {
-				nodes = append(nodes, nid)
-			}
-		}
-	}
+	nodes := s.listDistinctEventNodes(ctx)
 	return AuditEventPage{Events: events, Total: total, Limit: f.Limit, Offset: f.Offset, Nodes: nodes}, nil
 }
 

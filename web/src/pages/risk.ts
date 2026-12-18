@@ -31,10 +31,16 @@ function levelBadge(c: CallerProfileView): string {
   }
 }
 
-export function renderRisk(container: HTMLElement, onRefresh: () => Promise<void>, nav: NavActions): void {
+export function renderRisk(
+  container: HTMLElement,
+  onQueryCallers: () => Promise<void>,
+  onRefreshAll: () => Promise<void>,
+  nav: NavActions,
+): void {
   const newapiReady = Boolean(state.overview?.newapi_configured);
   const rows = state.callers;
   const hasFilters = Boolean(state.riskFilterLevel || state.riskFilterSearch);
+  const busy = state.riskLoading;
 
   container.innerHTML = `
     <div class="card">
@@ -55,17 +61,18 @@ export function renderRisk(container: HTMLElement, onRefresh: () => Promise<void
           <option value="warn"${state.riskFilterLevel === 'warn' ? ' selected' : ''}>关注</option>
         </select>
         <input id="riskSearchInp" type="text" placeholder="搜索用户名 / IP / 特征..." value="${esc(state.riskFilterSearch)}" style="min-width:220px;" />
-        <button type="button" class="btn btn-sm btn-primary" id="riskQueryBtn">筛选</button>
-        ${hasFilters ? '<button type="button" class="btn btn-sm" id="riskResetBtn">重置筛选</button>' : ''}
+        <button type="button" class="btn btn-sm btn-primary" id="riskQueryBtn" ${busy ? 'disabled' : ''}>${busy ? '筛选中...' : '筛选'}</button>
+        ${hasFilters ? `<button type="button" class="btn btn-sm" id="riskResetBtn" ${busy ? 'disabled' : ''}>重置筛选</button>` : ''}
+        ${busy ? '<span class="loading-hint">正在刷新列表...</span>' : ''}
       </div>
 
       ${
         rows.length === 0
-          ? `<div class="empty-state">
+          ? `<div class="empty-state ${busy ? 'table-loading' : ''}">
               <div>当前筛选条件下暂无活跃风险用户记录${state.riskFilterSearch ? `（关键词：${esc(state.riskFilterSearch)}）` : ''}</div>
-              ${hasFilters ? '<button type="button" class="btn btn-sm" id="riskEmptyResetBtn" style="margin-top:10px;">清空筛选查看全部用户</button>' : ''}
+              ${hasFilters && !busy ? '<button type="button" class="btn btn-sm" id="riskEmptyResetBtn" style="margin-top:10px;">清空筛选查看全部用户</button>' : ''}
             </div>`
-          : `<div class="table-wrap"><table>
+          : `<div class="table-wrap ${busy ? 'table-loading' : ''}"><table>
               <thead>
                 <tr>
                   <th>用户 / 调用方</th>
@@ -105,35 +112,43 @@ export function renderRisk(container: HTMLElement, onRefresh: () => Promise<void
   const applyFilter = async (): Promise<void> => {
     state.riskFilterLevel = (container.querySelector('#riskLevelSel') as HTMLSelectElement).value;
     state.riskFilterSearch = (container.querySelector('#riskSearchInp') as HTMLInputElement).value.trim();
-    await onRefresh();
+    try {
+      await onQueryCallers();
+    } catch (err) {
+      toast(err instanceof Error ? err.message : '筛选失败', 'err');
+    }
   };
   const resetFilter = async (): Promise<void> => {
     state.riskFilterLevel = '';
     state.riskFilterSearch = '';
-    await onRefresh();
+    try {
+      await onQueryCallers();
+    } catch (err) {
+      toast(err instanceof Error ? err.message : '重置失败', 'err');
+    }
   };
 
-  (container.querySelector('#riskLevelSel') as HTMLSelectElement).onchange = applyFilter;
-  (container.querySelector('#riskQueryBtn') as HTMLButtonElement).onclick = applyFilter;
+  (container.querySelector('#riskLevelSel') as HTMLSelectElement).onchange = () => void applyFilter();
+  (container.querySelector('#riskQueryBtn') as HTMLButtonElement).onclick = () => void applyFilter();
   (container.querySelector('#riskSearchInp') as HTMLInputElement).onkeydown = (e) => {
     if (e.key === 'Enter') void applyFilter();
   };
   const resetBtn = container.querySelector('#riskResetBtn') as HTMLButtonElement | null;
-  if (resetBtn) resetBtn.onclick = resetFilter;
+  if (resetBtn) resetBtn.onclick = () => void resetFilter();
   const emptyResetBtn = container.querySelector('#riskEmptyResetBtn') as HTMLButtonElement | null;
-  if (emptyResetBtn) emptyResetBtn.onclick = resetFilter;
+  if (emptyResetBtn) emptyResetBtn.onclick = () => void resetFilter();
 
   container.querySelectorAll<HTMLElement>('[data-risk-row]').forEach((row) => {
     row.onclick = () => {
       const c = rows[Number(row.dataset.riskRow)];
-      if (c) openCallerDrawer(c, newapiReady, onRefresh, nav);
+      if (c) openCallerDrawer(c, newapiReady, onRefreshAll, nav);
     };
   });
   container.querySelectorAll<HTMLButtonElement>('[data-risk-idx]').forEach((btn) => {
     btn.onclick = (e) => {
       e.stopPropagation();
       const c = rows[Number(btn.dataset.riskIdx)];
-      if (c) openCallerDrawer(c, newapiReady, onRefresh, nav);
+      if (c) openCallerDrawer(c, newapiReady, onRefreshAll, nav);
     };
   });
 }

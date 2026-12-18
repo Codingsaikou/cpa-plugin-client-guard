@@ -12,11 +12,12 @@ export function renderLogs(
   nav: NavActions,
 ): void {
   const page = state.eventsPage;
-  const pageLimit = page.limit > 0 ? page.limit : 50;
+  const pageLimit = state.logLimit > 0 ? state.logLimit : page.limit > 0 ? page.limit : 50;
   const pageOffset = typeof page.offset === 'number' && Number.isFinite(page.offset) ? page.offset : state.logOffset;
   const totalPages = Math.max(1, Math.ceil((page.total || 0) / pageLimit));
   const currentPageNum = Math.min(totalPages, Math.floor(pageOffset / pageLimit) + 1);
   const hasFilters = Boolean(state.logFilterNode || state.logFilterAction || state.logFilterQuery);
+  const busy = state.logsLoading;
   const nodes = Array.from(
     new Set([
       ...(state.overview?.nodes || []).map((n) => n.node_id),
@@ -50,20 +51,22 @@ export function renderLogs(
           <option value="audit"${state.logFilterAction === 'audit' ? ' selected' : ''}>仅记录（观察）</option>
           <option value="upstream_poison"${state.logFilterAction === 'upstream_poison' ? ' selected' : ''}>账号被封 / 失效</option>
           <option value="upstream_content_filter"${state.logFilterAction === 'upstream_content_filter' ? ' selected' : ''}>内容安全审查</option>
+          <option value="upstream_content_filter_banned"${state.logFilterAction === 'upstream_content_filter_banned' ? ' selected' : ''}>内容安全·已自动封禁</option>
           <option value="upstream_error"${state.logFilterAction === 'upstream_error' ? ' selected' : ''}>上游 / 代理故障</option>
         </select>
         <input id="logQueryInp" type="text" placeholder="搜索用户名 / IP / 原因 / 凭证..." value="${esc(state.logFilterQuery)}" style="min-width:230px;" />
-        <button type="button" class="btn btn-sm btn-primary" id="logSearchBtn">查询</button>
-        ${hasFilters ? '<button type="button" class="btn btn-sm" id="logResetBtn">重置筛选</button>' : ''}
+        <button type="button" class="btn btn-sm btn-primary" id="logSearchBtn" ${busy ? 'disabled' : ''}>${busy ? '查询中...' : '查询'}</button>
+        ${hasFilters ? `<button type="button" class="btn btn-sm" id="logResetBtn" ${busy ? 'disabled' : ''}>重置筛选</button>` : ''}
+        ${busy ? '<span class="loading-hint">正在加载数据...</span>' : ''}
       </div>
 
       ${
         page.events.length === 0
-          ? `<div class="empty-state">
-              <div>暂无符合条件的审计日志记录</div>
-              ${hasFilters ? '<button type="button" class="btn btn-sm" id="logEmptyResetBtn" style="margin-top:10px;">清空筛选查看全部日志</button>' : ''}
+          ? `<div class="empty-state ${busy ? 'table-loading' : ''}">
+              <div>${busy ? '正在查询审计日志...' : '暂无符合条件的审计日志记录'}</div>
+              ${hasFilters && !busy ? '<button type="button" class="btn btn-sm" id="logEmptyResetBtn" style="margin-top:10px;">清空筛选查看全部日志</button>' : ''}
             </div>`
-          : `<div class="table-wrap"><table>
+          : `<div class="table-wrap ${busy ? 'table-loading' : ''}"><table>
               <thead>
                 <tr>
                   <th>时间</th>
@@ -100,9 +103,16 @@ export function renderLogs(
             </table></div>
             <div class="pager-bar">
               <span>共 ${page.total} 条记录 · 第 ${currentPageNum} / ${totalPages} 页（第 ${pageOffset + 1} ~ ${Math.min(pageOffset + page.events.length, page.total)} 条）</span>
-              <div style="display:flex;gap:8px;">
-                <button type="button" class="btn btn-sm" id="logPrevBtn" ${pageOffset <= 0 ? 'disabled' : ''}>上一页</button>
-                <button type="button" class="btn btn-sm" id="logNextBtn" ${pageOffset + pageLimit >= page.total ? 'disabled' : ''}>下一页</button>
+              <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+                <select id="logLimitSel" style="width:auto;height:30px;padding:0 8px;font-size:12px;" ${busy ? 'disabled' : ''}>
+                  <option value="50"${pageLimit === 50 ? ' selected' : ''}>50 条/页</option>
+                  <option value="100"${pageLimit === 100 ? ' selected' : ''}>100 条/页</option>
+                  <option value="200"${pageLimit === 200 ? ' selected' : ''}>200 条/页</option>
+                </select>
+                <button type="button" class="btn btn-sm" id="logFirstBtn" ${busy || pageOffset <= 0 ? 'disabled' : ''}>首页</button>
+                <button type="button" class="btn btn-sm" id="logPrevBtn" ${busy || pageOffset <= 0 ? 'disabled' : ''}>上一页</button>
+                <button type="button" class="btn btn-sm" id="logNextBtn" ${busy || pageOffset + pageLimit >= page.total ? 'disabled' : ''}>下一页</button>
+                <button type="button" class="btn btn-sm" id="logLastBtn" ${busy || pageOffset + pageLimit >= page.total ? 'disabled' : ''}>末页</button>
               </div>
             </div>`
       }
@@ -158,28 +168,30 @@ export function renderLogs(
   const emptyResetBtn = container.querySelector('#logEmptyResetBtn') as HTMLButtonElement | null;
   if (emptyResetBtn) emptyResetBtn.onclick = () => void doReset();
 
+  const goOffset = async (nextOffset: number): Promise<void> => {
+    state.logOffset = Math.max(0, nextOffset);
+    try {
+      await onQueryEvents();
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    } catch (err) {
+      toast(err instanceof Error ? err.message : '翻页失败', 'err');
+    }
+  };
+  const limitSel = container.querySelector('#logLimitSel') as HTMLSelectElement | null;
+  if (limitSel) {
+    limitSel.onchange = () => {
+      state.logLimit = Number(limitSel.value) || 50;
+      void goOffset(0);
+    };
+  }
+  const first = container.querySelector('#logFirstBtn') as HTMLButtonElement | null;
+  if (first) first.onclick = () => void goOffset(0);
   const prev = container.querySelector('#logPrevBtn') as HTMLButtonElement | null;
-  if (prev) {
-    prev.onclick = async () => {
-      state.logOffset = Math.max(0, pageOffset - pageLimit);
-      try {
-        await onQueryEvents();
-      } catch (err) {
-        toast(err instanceof Error ? err.message : '翻页失败', 'err');
-      }
-    };
-  }
+  if (prev) prev.onclick = () => void goOffset(Math.max(0, pageOffset - pageLimit));
   const next = container.querySelector('#logNextBtn') as HTMLButtonElement | null;
-  if (next) {
-    next.onclick = async () => {
-      state.logOffset = pageOffset + pageLimit;
-      try {
-        await onQueryEvents();
-      } catch (err) {
-        toast(err instanceof Error ? err.message : '翻页失败', 'err');
-      }
-    };
-  }
+  if (next) next.onclick = () => void goOffset(pageOffset + pageLimit);
+  const last = container.querySelector('#logLastBtn') as HTMLButtonElement | null;
+  if (last) last.onclick = () => void goOffset(Math.max(0, (totalPages - 1) * pageLimit));
 
   const openEv = (idx: number): void => {
     const ev = page.events[idx];

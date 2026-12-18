@@ -33,6 +33,9 @@ export interface AppState {
   logFilterAction: string;
   logFilterQuery: string;
   logOffset: number;
+  logLimit: number;
+  logsLoading: boolean;
+  riskLoading: boolean;
   dirty: boolean;
 }
 
@@ -60,6 +63,9 @@ export const state: AppState = {
   logFilterAction: '',
   logFilterQuery: '',
   logOffset: 0,
+  logLimit: 50,
+  logsLoading: false,
+  riskLoading: false,
   dirty: false,
 };
 
