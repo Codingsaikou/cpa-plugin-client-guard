@@ -2,6 +2,8 @@ import type { OAuthAuthHealthView, UpstreamIncident } from '../types/guard';
 import { esc } from './dom';
 
 const RISK_TAG_LABELS: Record<string, string> = {
+  multi_ip_sharing: '多地同时拼车',
+  low_cache_bulk: '疑似批量蒸馏（高耗低缓存）',
   multi_ip_warn: '双网段同时在线',
   multi_ip_abuse: '多地同时共用账号',
   device_id_explosion: '24h 切换设备过多',
@@ -94,7 +96,7 @@ export function decisionSourceLabel(source?: string): string {
     case 'auto_content_safety':
       return '高危内容安全拒答自动封禁';
     case 'auto_risk':
-      return '综合风险分自动处置';
+      return '历史风险策略自动处置';
     case 'auto_poison':
       return '上游异常自动隔离';
     case 'manual':
@@ -175,7 +177,7 @@ export function diagnoseIncident(inc: UpstreamIncident): DiagnosisAdvice {
     return {
       tone: 'danger',
       title: '处理建议：用户触发官方内容安全 / 使用条款审查（保号高危信号）',
-      body: '单次偶发通常只拒绝本轮对话，但短时间反复触发（如网络安全/渗透或反蒸馏提取提示词）极易导致整张共享 OAuth 号被官方封停。建议立刻联系该用户停止违规提示词，或在「风险用户与处置」页对其进行临时隔离。',
+      body: '单次偶发通常只拒绝本轮对话，但短时间反复触发（如网络安全/渗透或反蒸馏提取提示词）极易导致整张共享 OAuth 号被官方封停。建议立刻联系该用户停止违规提示词，或在「用户监控与处置」页对其进行封禁或隔离。',
     };
   }
   if (inc.category === 'rate_limit' || inc.status_code === 429) {

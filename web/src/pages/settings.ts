@@ -73,23 +73,13 @@ export function renderSettings(
       <div class="card-head">
         <div>
           <h3 class="card-title">飞书 / Webhook 告警通知</h3>
-          <p class="card-desc">全集群风险升级、CPA 节点离线/恢复、或上游账号被封/内容安全/代理故障时自动推送飞书卡片（内置冷却去重）</p>
+          <p class="card-desc">高危内容安全自动封禁、CPA 节点离线/恢复、上游账号异常、或极简巡检提醒触发时自动推送飞书卡片（内置冷却去重）</p>
         </div>
         <label style="font-size:13px;"><input id="alEn" type="checkbox" ${pol.alerting.enabled ? 'checked' : ''} /> 启用告警</label>
       </div>
-      <div class="form-row-3">
-        <div class="field" style="grid-column:span 2;">
-          <label>Webhook 地址（飞书机器人 / 通用 JSON Webhook）</label>
-          <input id="alUrl" type="url" placeholder="https://open.feishu.cn/open-apis/bot/v2/hook/..." value="${esc(pol.alerting.webhook_url || '')}" />
-        </div>
-        <div class="field">
-          <label>用户风险告警最低级别</label>
-          <select id="alLevel">
-            <option value="warn"${pol.alerting.min_level === 'warn' ? ' selected' : ''}>关注及以上</option>
-            <option value="degrade"${pol.alerting.min_level === 'degrade' ? ' selected' : ''}>高风险/限制及以上（推荐）</option>
-            <option value="block"${pol.alerting.min_level === 'block' ? ' selected' : ''}>仅极高风险与上游紧急异常</option>
-          </select>
-        </div>
+      <div class="field">
+        <label>Webhook 地址（飞书机器人 / 通用 JSON Webhook）</label>
+        <input id="alUrl" type="url" placeholder="https://open.feishu.cn/open-apis/bot/v2/hook/..." value="${esc(pol.alerting.webhook_url || '')}" />
       </div>
       <div style="display:flex;gap:12px;align-items:flex-end;margin-top:10px;flex-wrap:wrap;">
         <div class="field" style="margin:0;width:200px;">
@@ -132,11 +122,6 @@ export function renderSettings(
   (container.querySelector('#alUrl') as HTMLInputElement).oninput = (e) => {
     pol.alerting.webhook_url = (e.target as HTMLInputElement).value.trim();
     markDirty();
-  };
-  (container.querySelector('#alLevel') as HTMLSelectElement).onchange = (e) => {
-    pol.alerting.min_level = (e.target as HTMLSelectElement).value;
-    markDirty();
-    onRerender();
   };
   (container.querySelector('#alCool') as HTMLInputElement).onchange = (e) => {
     pol.alerting.cooldown_seconds = Math.max(30, Number((e.target as HTMLInputElement).value) || 300);

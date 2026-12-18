@@ -62,12 +62,24 @@ func TestMultiNodeAggregationEnricherAndSnapshotExpansion(t *testing.T) {
 		{TokenFP: fp2, TokenID: 102, TokenName: "server-key", UserID: 42, Username: "alice_reseller", UserGroup: "vip"},
 	})
 
-	// Switch policy to enforce so high risk auto-triggers block/degrade snapshot entries.
+	var alertPayloads []string
+	var alertMu sync.Mutex
+	svc.alerts.SendOverride = func(_ context.Context, _ string, payload []byte) (int, error) {
+		alertMu.Lock()
+		alertPayloads = append(alertPayloads, string(payload))
+		alertMu.Unlock()
+		return http.StatusOK, nil
+	}
+
+	// Switch policy to enforce and enable Feishu inspection alerts.
+	// In v3.3.0, multi-IP sharing emits an alert-only inspection warning and NEVER auto-bans.
 	pol, _, _, _ := svc.GetPolicy()
 	pol.GlobalMode = config.GlobalModeEnforce
-	pol.AntiProxy.MaxDeviceIDs24h = 2
-	pol.AntiProxy.DetectProxyHeaders = true
+	pol.MultiIP.Enabled = true
+	pol.MultiIP.OverlapSeconds = 60
 	pol.MultiIP.AbuseConcurrentSubnets = 3
+	pol.Alerting.Enabled = true
+	pol.Alerting.WebhookURL = "https://open.feishu.cn/open-apis/bot/v2/hook/test-hook"
 	if _, err := svc.UpdatePolicy(context.Background(), pol, "tester"); err != nil {
 		t.Fatalf("UpdatePolicy failed: %v", err)
 	}
@@ -114,18 +126,49 @@ func TestMultiNodeAggregationEnricherAndSnapshotExpansion(t *testing.T) {
 	if len(c.TokenNames) != 2 {
 		t.Fatalf("expected 2 merged token names, got %v", c.TokenNames)
 	}
-	// Multi-IP abuse (40) + device explosion (35) + proxy header (30) -> capped at 100 -> block.
-	if c.RiskScore < 80 || c.RiskLevel != config.RiskLevelBlock {
-		t.Fatalf("expected high risk block, got score=%d level=%s tags=%v", c.RiskScore, c.RiskLevel, c.RiskTags)
+	if c.RiskScore != 0 || c.RiskLevel != config.RiskLevelWarn || !containsTag(c.RiskTags, "multi_ip_sharing") {
+		t.Fatalf("expected alert-only multi_ip_sharing warning, got score=%d level=%s tags=%v", c.RiskScore, c.RiskLevel, c.RiskTags)
+	}
+	if _, autoBanned := svc.RuntimeSnapshot().BannedCallers["user:42"]; autoBanned {
+		t.Fatalf("expected multi_ip_sharing inspection NEVER to auto-ban")
 	}
 
-	// Verify RuntimeSnapshot expands user:42 to BOTH token fingerprints (raw and hdr: prefixed).
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		alertMu.Lock()
+		n := len(alertPayloads)
+		alertMu.Unlock()
+		if n > 0 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	alertMu.Lock()
+	joinedAlerts := strings.Join(alertPayloads, "\n")
+	alertMu.Unlock()
+	if !strings.Contains(joinedAlerts, "用户异常巡检提醒") || !strings.Contains(joinedAlerts, "multi_ip_sharing") {
+		t.Fatalf("expected Feishu inspection alert for multi_ip_sharing, got: %s", joinedAlerts)
+	}
+
+	// Admin manual ban must expand user:42 to BOTH token fingerprints (raw and hdr: prefixed) in RuntimeSnapshot.
+	if err := svc.ApplyDecisionAction(context.Background(), "user:42", "ban", "admin confirmed sharing", "admin", 60); err != nil {
+		t.Fatalf("manual ban failed: %v", err)
+	}
 	snap := svc.RuntimeSnapshot()
 	for _, k := range []string{"user:42", fp1, "hdr:" + fp1, fp2, "hdr:" + fp2} {
 		if _, ok := snap.BannedCallers[k]; !ok {
 			t.Fatalf("expected key %q in BannedCallers snapshot, keys=%v", k, snap.BannedCallers)
 		}
 	}
+}
+
+func containsTag(tags []string, want string) bool {
+	for _, t := range tags {
+		if t == want {
+			return true
+		}
+	}
+	return false
 }
 
 func TestUpstreamPoisonAttributionAndPassiveDistill(t *testing.T) {
@@ -161,8 +204,11 @@ func TestUpstreamPoisonAttributionAndPassiveDistill(t *testing.T) {
 	if len(callers) != 1 {
 		t.Fatalf("expected distiller profile, got %d", len(callers))
 	}
-	if callers[0].UsageSampleCount != 4 || callers[0].RiskScore < 50 {
-		t.Fatalf("expected passive distill score >= 50 with 4 usage samples, got score=%d usage=%d tags=%v", callers[0].RiskScore, callers[0].UsageSampleCount, callers[0].RiskTags)
+	if callers[0].UsageSampleCount != 4 || callers[0].RiskScore != 0 || callers[0].RiskLevel != config.RiskLevelWarn || !containsTag(callers[0].RiskTags, "low_cache_bulk") {
+		t.Fatalf("expected alert-only low_cache_bulk warning with 4 usage samples, got score=%d level=%s usage=%d tags=%v", callers[0].RiskScore, callers[0].RiskLevel, callers[0].UsageSampleCount, callers[0].RiskTags)
+	}
+	if _, banned := svc.RuntimeSnapshot().BannedCallers["hdr:tk_distiller000001"]; banned {
+		t.Fatalf("expected low_cache_bulk inspection NOT to auto-ban")
 	}
 
 	// 2) Upstream OAuth poison attribution -> incident recorded & caller isolated.
@@ -361,8 +407,8 @@ func TestCachedClaudeCodeOutputInputRatioNoFalsePositive(t *testing.T) {
 		t.Fatalf("expected 1 Claude Code caller, got %d", len(ccList))
 	}
 	cc := ccList[0]
-	if cc.RiskScore != 0 {
-		t.Fatalf("expected 0 risk score for genuine cached Claude Code user, got score=%d tags=%v ratio=%.4f", cc.RiskScore, cc.RiskTags, cc.OutputInputRatio)
+	if cc.RiskScore != 0 || cc.RiskLevel != config.RiskLevelNormal || len(cc.RiskTags) != 0 {
+		t.Fatalf("expected clean normal profile for genuine cached Claude Code user, got score=%d level=%s tags=%v ratio=%.4f", cc.RiskScore, cc.RiskLevel, cc.RiskTags, cc.OutputInputRatio)
 	}
 	if cc.CacheHitRatio < 0.95 || cc.CacheHitRatio > 0.99 {
 		t.Fatalf("expected realistic cache hit ratio ~0.979 including cache_creation, got %.4f", cc.CacheHitRatio)
@@ -379,14 +425,8 @@ func TestCachedClaudeCodeOutputInputRatioNoFalsePositive(t *testing.T) {
 	if dist.OutputInputRatio < 3.9 {
 		t.Fatalf("expected distiller output/input ratio ~4.0, got %.4f", dist.OutputInputRatio)
 	}
-	hasInv := false
-	for _, tag := range dist.RiskTags {
-		if tag == "output_input_inversion" {
-			hasInv = true
-		}
-	}
-	if !hasInv {
-		t.Fatalf("expected distiller to trigger output_input_inversion, got tags=%v", dist.RiskTags)
+	if !containsTag(dist.RiskTags, "low_cache_bulk") {
+		t.Fatalf("expected distiller to trigger low_cache_bulk, got tags=%v", dist.RiskTags)
 	}
 }
 
@@ -593,8 +633,8 @@ func TestAuthHealthContentFilterAndNodeOfflineRecovery(t *testing.T) {
 	}
 
 	callers := svc.ListCallers("", "dongdong", 5)
-	if len(callers) != 1 || callers[0].RiskScore < 75 {
-		t.Fatalf("expected content safety risk score >=75 for 3 refusal hits, got %+v", callers)
+	if len(callers) != 1 || callers[0].RiskLevel != config.RiskLevelWarn || !containsTag(callers[0].RiskTags, "content_safety_violation") {
+		t.Fatalf("expected content_safety_violation warning tag for 3 refusal hits, got %+v", callers)
 	}
 
 	// 2. Test node offline (>60s) and recovery Feishu alerts via controllable clock.
@@ -911,5 +951,95 @@ func TestAdminAPIAndConsoleGzipCompression(t *testing.T) {
 	var page AuditEventPage
 	if errDec := json.Unmarshal(evBuf.Bytes(), &page); errDec != nil {
 		t.Fatalf("invalid JSON after gunzip: %v", errDec)
+	}
+}
+
+func TestCallerProfilePersistenceAndPerCallerFallbackSanitization(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "persist-v330.db")
+	svc, err := NewService(ServerConfig{
+		ListenAddr: ":0",
+		SQLitePath: dbPath,
+	})
+	if err != nil {
+		t.Fatalf("NewService failed: %v", err)
+	}
+
+	// 1. UpdatePolicy must force FallbackOnExceed=false for per_caller and per_node scopes,
+	// while keeping FallbackOnExceed=true for per_oauth_auth.
+	pol, _, _, _ := svc.GetPolicy()
+	pol.ModelRateLimits = []protocol.ModelRateLimitRule{
+		{ID: "r-oauth", Name: "oauth-rule", ModelPattern: "claude-opus-*", Scope: protocol.LimitScopePerOAuthAuth, Enabled: true, MaxRPH: 300, FallbackOnExceed: true},
+		{ID: "r-caller", Name: "caller-rule", ModelPattern: "claude-opus-*", Scope: protocol.LimitScopePerCaller, Enabled: true, MaxRPH: 150, FallbackOnExceed: true},
+		{ID: "r-node", Name: "node-rule", ModelPattern: "*", Scope: protocol.LimitScopePerNode, Enabled: true, MaxRPH: 600, FallbackOnExceed: true},
+	}
+	if _, err := svc.UpdatePolicy(context.Background(), pol, "tester"); err != nil {
+		t.Fatalf("UpdatePolicy failed: %v", err)
+	}
+	savedPol, _, _, _ := svc.GetPolicy()
+	if !savedPol.ModelRateLimits[0].FallbackOnExceed {
+		t.Fatalf("expected per_oauth_auth to preserve fallback_on_exceed=true")
+	}
+	if savedPol.ModelRateLimits[1].FallbackOnExceed {
+		t.Fatalf("expected per_caller fallback_on_exceed to be sanitized to false")
+	}
+	if savedPol.ModelRateLimits[2].FallbackOnExceed {
+		t.Fatalf("expected per_node fallback_on_exceed to be sanitized to false")
+	}
+
+	// 2. Ingest activity spanning 3 distinct hours + 1 content filter hit, then shut down cleanly.
+	now := time.Now().Truncate(time.Minute)
+	fp := TokenFingerprint("sk-persist-user40")
+	svc.enricher.SeedForTest([]UserMeta{
+		{TokenFP: fp, TokenID: 40, TokenName: "work-key", UserID: 40, Username: "leopodwang_internal", UserGroup: "internal"},
+	})
+	svc.IngestEvents(context.Background(), []protocol.TelemetryEvent{
+		{
+			Kind: protocol.EventKindRequest, NodeID: "cpa-h", Timestamp: now.Add(-4 * time.Hour),
+			RequestID: "p-1", CallerID: "hdr:" + fp, ClientIP: "104.30.170.240", Subnet: "104.30.170.0/24",
+			DetectedClient: config.ClientClaudeCode, DeviceIDHash: "dev-h1", EffectiveAction: config.ActionAllow,
+		},
+		{
+			Kind: protocol.EventKindRequest, NodeID: "cpa-h", Timestamp: now.Add(-2 * time.Hour),
+			RequestID: "p-2", CallerID: "hdr:" + fp, ClientIP: "104.30.170.240", Subnet: "104.30.170.0/24",
+			DetectedClient: config.ClientClaudeCode, DeviceIDHash: "dev-h1", EffectiveAction: config.ActionAllow,
+		},
+		{
+			Kind: protocol.EventKindRequest, NodeID: "cpa-h", Timestamp: now,
+			RequestID: "p-3", CallerID: "hdr:" + fp, ClientIP: "104.30.170.240", Subnet: "104.30.170.0/24",
+			DetectedClient: config.ClientClaudeCode, DeviceIDHash: "dev-h1", EffectiveAction: config.ActionAllow,
+		},
+		{
+			Kind: protocol.EventKindCompletion, NodeID: "cpa-h", Timestamp: now.Add(time.Second),
+			RequestID: "p-4", CallerID: "hdr:" + fp, ClientIP: "104.30.170.240",
+			DetectedClient: config.ClientClaudeCode, TargetProvider: "claude", TargetAuthID: "claude-alden.json",
+			TargetAuthType: "oauth", StatusCode: 400, Outcome: "failed",
+			ErrorSummary: "Output blocked by content filtering policy",
+		},
+	})
+	svc.Close() // Triggers graceful flush to cg_caller_profiles.
+
+	// 3. Restart service on same DB and confirm active hours, request count, device count, and content-safety tag survived.
+	svc2, err := NewService(ServerConfig{
+		ListenAddr: ":0",
+		SQLitePath: dbPath,
+	})
+	if err != nil {
+		t.Fatalf("restart NewService failed: %v", err)
+	}
+	defer svc2.Close()
+
+	got := svc2.ListCallers("", "leopodwang", 10)
+	if len(got) != 1 {
+		t.Fatalf("expected 1 hydrated caller after restart, got %d", len(got))
+	}
+	u := got[0]
+	if u.CallerID != "user:40" || u.Username != "leopodwang_internal" {
+		t.Fatalf("unexpected identity after restart: %+v", u)
+	}
+	if u.ActiveHours24h != 3 || u.TotalRequests != 3 || u.DeviceIDs24h != 1 {
+		t.Fatalf("expected persisted active_hours=3 total_requests=3 devices=1, got hours=%d reqs=%d devs=%d", u.ActiveHours24h, u.TotalRequests, u.DeviceIDs24h)
+	}
+	if !containsTag(u.RiskTags, "content_safety_violation") || u.RiskLevel != config.RiskLevelWarn {
+		t.Fatalf("expected persisted content_safety_violation tag after restart, got level=%s tags=%v", u.RiskLevel, u.RiskTags)
 	}
 }

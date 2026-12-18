@@ -88,7 +88,7 @@ export function renderUpstreamsMonitor(container: HTMLElement, onRefresh: () => 
         </div>
         <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
           <span class="badge badge-neutral" id="incCountBadge">共 ${allIncidents.length} 条</span>
-          <button type="button" class="btn btn-sm" id="goRiskPolicyBtn">自动隔离策略 →</button>
+          <button type="button" class="btn btn-sm" id="goRiskPolicyBtn">红线封禁与巡检 →</button>
         </div>
       </div>
       <div class="filter-bar">
@@ -464,7 +464,7 @@ function openIncidentDrawer(inc: UpstreamIncident, nav: NavActions): void {
     ${
       jumpKey
         ? `<div class="drawer-actions">
-            <button type="button" class="btn btn-sm btn-primary" id="incGoRiskBtn">查看该用户风险画像 →</button>
+            <button type="button" class="btn btn-sm btn-primary" id="incGoRiskBtn">查看该用户详情与处置 →</button>
             <button type="button" class="btn btn-sm" id="incGoLogsBtn">查看该用户审计日志 →</button>
           </div>`
         : ''

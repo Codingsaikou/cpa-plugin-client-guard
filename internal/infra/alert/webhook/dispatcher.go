@@ -80,7 +80,8 @@ func (d *Dispatcher) Enqueue(cfg config.AlertingConfig, evt alert.Event) bool {
 	}
 	isUpstreamAlert := strings.HasPrefix(evt.Action, "upstream_")
 	isNodeAlert := evt.Action == "node_offline" || evt.Action == "node_recovered"
-	if !isUpstreamAlert && !isNodeAlert && config.RiskLevelRank(evt.RiskLevel) < config.RiskLevelRank(cfg.MinLevel) {
+	isInspectionAlert := evt.Action == "caller_inspection_alert"
+	if !isUpstreamAlert && !isNodeAlert && !isInspectionAlert && config.RiskLevelRank(evt.RiskLevel) < config.RiskLevelRank(cfg.MinLevel) {
 		return false
 	}
 	evt.WebhookURL = strings.TrimSpace(cfg.WebhookURL)
@@ -98,6 +99,12 @@ func (d *Dispatcher) Enqueue(cfg config.AlertingConfig, evt alert.Event) bool {
 		if evt.Action == "node_recovered" {
 			cooldown = 15 * time.Second
 		}
+	} else if isInspectionAlert {
+		tag := ""
+		if len(evt.RiskTags) > 0 {
+			tag = strings.Join(evt.RiskTags, ",")
+		}
+		dedupKey = evt.Action + "|" + evt.CallerID + "|" + tag
 	} else if isUpstreamAlert {
 		tag := ""
 		if len(evt.RiskTags) > 0 {

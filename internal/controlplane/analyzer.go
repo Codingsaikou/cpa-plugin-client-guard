@@ -2,7 +2,6 @@ package controlplane
 
 import (
 	"fmt"
-	"math"
 	"net"
 	"sort"
 	"strings"
@@ -99,25 +98,27 @@ type clusterProfile struct {
 	lastTags             []string
 	lastBreakdown        []behavior.RiskSignalScore
 	lastAnomalyAt        time.Time
+	dirty                bool
 }
 
-// Analyzer aggregates telemetry events across all CPA nodes into unified caller risk profiles
+// Analyzer aggregates telemetry events across all CPA nodes into unified caller monitoring profiles
 // and upstream OAuth incident attributions.
 type Analyzer struct {
-	mu           sync.RWMutex
-	nowFunc      func() time.Time
-	profiles     map[string]*clusterProfile
-	authHealth   map[string]*oauthAuthHealthState
-	reqToCaller  map[string]string // req_id/trace_id -> canonical callerID
-	byClient     map[string]int64
-	totalEvents  int64
-	totalReqs    int64
-	totalBlocked int64
-	totalAudited int64
-	totalFallbk  int64
-	dcCIDRs      []*net.IPNet
-	whitelist    map[string]struct{}
-	upMonitor    *upstream.Monitor
+	mu             sync.RWMutex
+	nowFunc        func() time.Time
+	profiles       map[string]*clusterProfile
+	authHealth     map[string]*oauthAuthHealthState
+	reqToCaller    map[string]string // req_id/trace_id -> canonical callerID
+	byClient       map[string]int64
+	totalEvents    int64
+	totalReqs      int64
+	totalBlocked   int64
+	totalAudited   int64
+	totalFallbk    int64
+	dcCIDRs        []*net.IPNet
+	whitelist      map[string]struct{}
+	overlapSeconds int
+	upMonitor      *upstream.Monitor
 }
 
 func NewAnalyzer(nowFunc func() time.Time) *Analyzer {
@@ -125,13 +126,14 @@ func NewAnalyzer(nowFunc func() time.Time) *Analyzer {
 		nowFunc = time.Now
 	}
 	return &Analyzer{
-		nowFunc:     nowFunc,
-		profiles:    make(map[string]*clusterProfile),
-		authHealth:  make(map[string]*oauthAuthHealthState),
-		reqToCaller: make(map[string]string),
-		byClient:    make(map[string]int64),
-		whitelist:   make(map[string]struct{}),
-		upMonitor:   upstream.NewMonitor(nowFunc),
+		nowFunc:        nowFunc,
+		profiles:       make(map[string]*clusterProfile),
+		authHealth:     make(map[string]*oauthAuthHealthState),
+		reqToCaller:    make(map[string]string),
+		byClient:       make(map[string]int64),
+		whitelist:      make(map[string]struct{}),
+		overlapSeconds: 60,
+		upMonitor:      upstream.NewMonitor(nowFunc),
 	}
 }
 
@@ -144,9 +146,14 @@ func (a *Analyzer) RefreshPolicy(pol protocol.PolicyConfig) {
 			wl[w] = struct{}{}
 		}
 	}
+	overlapSec := pol.MultiIP.OverlapSeconds
+	if overlapSec < 5 {
+		overlapSec = 60
+	}
 	a.mu.Lock()
 	a.dcCIDRs = cidrs
 	a.whitelist = wl
+	a.overlapSeconds = overlapSec
 	a.mu.Unlock()
 }
 
@@ -256,9 +263,9 @@ func (a *Analyzer) ProcessEvent(ev protocol.TelemetryEvent, pol protocol.PolicyC
 				cacheCreation:  ev.CacheCreation,
 				cacheInclusive: cacheInclusive,
 			})
-			maxWin := pol.AntiDistill.WindowSize
-			if maxWin < 20 {
-				maxWin = 50
+			maxWin := max(200, max(pol.AntiDistill.WindowSize, pol.AntiDistill.MinSamples))
+			if maxWin > 1000 {
+				maxWin = 1000
 			}
 			if len(p.usageSamples) > maxWin {
 				p.usageSamples = p.usageSamples[len(p.usageSamples)-maxWin:]
@@ -550,6 +557,7 @@ func (a *Analyzer) getOrCreateProfileLocked(canonicalID string, ev protocol.Tele
 		p.lastIP = ev.ClientIP
 	}
 	p.lastSeen = now
+	p.dirty = true
 	return p
 }
 
@@ -617,190 +625,103 @@ func (a *Analyzer) recordRequestSignalsLocked(p *clusterProfile, ev protocol.Tel
 		hasToolResult: ev.HasToolResult,
 		spoofed:       ev.Spoofed || len(ev.ConflictSignals) > 0,
 	})
-	maxWin := pol.AntiDistill.WindowSize
-	if maxWin < 20 {
-		maxWin = 50
+	maxWin := max(200, max(pol.AntiDistill.WindowSize, pol.AntiDistill.MinSamples))
+	if maxWin > 1000 {
+		maxWin = 1000
 	}
 	if len(p.samples) > maxWin {
 		p.samples = p.samples[len(p.samples)-maxWin:]
 	}
 }
 
+// recomputeRiskLocked evaluates v3.3.0 lightweight alert-only inspection rules.
+// It NEVER produces heuristic auto-ban or auto-degrade decisions; hard bans come strictly
+// from deterministic rules (high-risk content safety refusals, upstream poison, or manual admin actions).
 func (a *Analyzer) recomputeRiskLocked(p *clusterProfile, pol protocol.PolicyConfig, nodeID string, now time.Time) (*protocol.DecisionEntry, *alert.Event) {
-	score := 0
 	var breakdown []behavior.RiskSignalScore
 	var tags []string
-	addScore := func(tag string, pts int, detail string) {
-		if pts <= 0 {
-			return
-		}
-		score += pts
-		tags = append(tags, tag)
-		breakdown = append(breakdown, behavior.RiskSignalScore{Tag: tag, Points: pts, Detail: detail})
-	}
+	var alertTags []string
+	var alertReasons []string
 
-	// 1. Multi-IP concurrent overlap across ALL CPA nodes.
+	overlapSec := max(5, pol.MultiIP.OverlapSeconds)
+	overlap := countConcurrentSubnets(p.subnetActivity, time.Duration(overlapSec)*time.Second)
+
+	// 1. Multi-IP concurrent sharing inspection (alert-only).
 	if pol.MultiIP.Enabled {
-		overlap := countConcurrentSubnets(p.subnetActivity, time.Duration(max(5, pol.MultiIP.OverlapSeconds))*time.Second)
-		if overlap >= pol.MultiIP.AbuseConcurrentSubnets && pol.MultiIP.AbuseConcurrentSubnets > 0 {
-			addScore("multi_ip_abuse", 40, fmt.Sprintf("全集群 %d 个网段在 %ds 内并发重叠", overlap, pol.MultiIP.OverlapSeconds))
-		} else if overlap >= pol.MultiIP.WarnConcurrentSubnets && pol.MultiIP.WarnConcurrentSubnets > 0 {
-			addScore("multi_ip_warn", 20, fmt.Sprintf("全集群 %d 个网段在 %ds 内并发重叠", overlap, pol.MultiIP.OverlapSeconds))
+		abuseSubnets := pol.MultiIP.AbuseConcurrentSubnets
+		if abuseSubnets < 2 {
+			abuseSubnets = 3
+		}
+		if overlap >= abuseSubnets {
+			detail := fmt.Sprintf("全集群 %d 个不同网段在 %ds 内同时并发访问（提醒线 ≥%d 个网段）", overlap, overlapSec, abuseSubnets)
+			tags = append(tags, "multi_ip_sharing")
+			breakdown = append(breakdown, behavior.RiskSignalScore{Tag: "multi_ip_sharing", Points: 0, Detail: detail})
+			alertTags = append(alertTags, "multi_ip_sharing")
+			alertReasons = append(alertReasons, detail)
 		}
 	}
 
-	// 2. Anti-proxy signals across ALL CPA nodes.
-	if pol.AntiProxy.Enabled {
-		if len(p.deviceActivity) > pol.AntiProxy.MaxDeviceIDs24h && pol.AntiProxy.MaxDeviceIDs24h > 0 {
-			addScore("device_id_explosion", 35, fmt.Sprintf("24h 内观测到 %d 个不同 device_id（上限 %d）", len(p.deviceActivity), pol.AntiProxy.MaxDeviceIDs24h))
+	// 2. Bulk low-cache distillation inspection (alert-only).
+	cacheRatio, _ := computeUsageRatios(p.usageSamples)
+	if pol.AntiDistill.Enabled {
+		minSamples := pol.AntiDistill.MinSamples
+		if minSamples <= 0 {
+			minSamples = 100
 		}
-		if len(p.uaActivity) > pol.AntiProxy.MaxUAVariants10m && pol.AntiProxy.MaxUAVariants10m > 0 {
-			addScore("ua_drift", 25, fmt.Sprintf("10m 内观测到 %d 种客户端 UA 变体（上限 %d）", len(p.uaActivity), pol.AntiProxy.MaxUAVariants10m))
+		lowCache := pol.AntiDistill.LowCacheHitRatio
+		if lowCache <= 0 {
+			lowCache = 0.20
 		}
-		if pol.AntiProxy.DetectProxyHeaders && len(p.proxyHits) > 0 {
-			addScore("proxy_header_leak", 30, fmt.Sprintf("30m 内命中 %d 次代理透传头（Via/Forwarded/多跳XFF）", len(p.proxyHits)))
-		}
-		if len(p.datacenterHits) > 0 {
-			addScore("datacenter_ip", 20, fmt.Sprintf("30m 内命中 %d 次云机房 CIDR IP", len(p.datacenterHits)))
-		}
-	}
-
-	// 3. Passive anti-distillation across ALL CPA nodes.
-	if pol.AntiDistill.Enabled && len(p.samples) >= pol.AntiDistill.MinSamples {
-		singleCnt, toolCnt, spoofCnt := 0, 0, 0
-		for _, s := range p.samples {
-			if s.singleTurn {
-				singleCnt++
-			}
-			if s.hasTools || s.hasToolResult {
-				toolCnt++
-			}
-			if s.spoofed {
-				spoofCnt++
-			}
-		}
-		singleRatio := float64(singleCnt) / float64(len(p.samples))
-		toolRatio := float64(toolCnt) / float64(len(p.samples))
-		if singleRatio >= pol.AntiDistill.HighSingleTurnRatio {
-			addScore("high_single_turn", 18, fmt.Sprintf("单轮无上下文占比 %.0f%%（红线 %.0f%%）", singleRatio*100, pol.AntiDistill.HighSingleTurnRatio*100))
-		}
-		if toolRatio <= pol.AntiDistill.LowToolUsageRatio {
-			addScore("low_tool_usage", 15, fmt.Sprintf("代码工具调用占比仅 %.0f%%（红线 %.0f%%）", toolRatio*100, pol.AntiDistill.LowToolUsageRatio*100))
-		}
-		if len(p.activeHours) >= pol.AntiDistill.MaxActiveHours24h && pol.AntiDistill.MaxActiveHours24h > 0 {
-			addScore("sustained_24h", 20, fmt.Sprintf("24h 内活跃 %d 小时（红线 %dh）", len(p.activeHours), pol.AntiDistill.MaxActiveHours24h))
-		}
-		if cv, okCV := intervalCV(p.reqTimestamps); okCV && cv <= pol.AntiDistill.LowIntervalCV {
-			addScore("mechanical_cadence", 20, fmt.Sprintf("请求间隔变异系数 CV=%.2f（机械脚本节奏）", cv))
-		}
-		if spoofCnt > 0 {
-			addScore("spoofed_client", 35, fmt.Sprintf("近期命中 %d 次客户端伪造内容冲突", spoofCnt))
-		}
-		if len(p.usageSamples) >= pol.AntiDistill.MinSamples {
-			cacheRatio, outInRatio := computeUsageRatios(p.usageSamples)
-			if cacheRatio <= pol.AntiDistill.LowCacheHitRatio {
-				addScore("low_cache_hit", 25, fmt.Sprintf("Prompt Cache 命中率仅 %.1f%%（红线 %.0f%%）", cacheRatio*100, pol.AntiDistill.LowCacheHitRatio*100))
-			}
-			if outInRatio >= pol.AntiDistill.HighOutputInputRatio {
-				addScore("output_input_inversion", 15, fmt.Sprintf("输出/输入 Token 比 %.2f（红线 %.2f）", outInRatio, pol.AntiDistill.HighOutputInputRatio))
-			}
-		}
-	} else {
-		// Even before min_samples, spoofed client conflict is a high-confidence immediate signal.
-		for _, s := range p.samples {
-			if s.spoofed {
-				addScore("spoofed_client", 35, "命中客户端伪造内容冲突")
-				break
-			}
+		if len(p.usageSamples) >= minSamples && cacheRatio <= lowCache {
+			detail := fmt.Sprintf("近 %d 次对话上下文缓存命中率仅 %.1f%%（提醒线 ≤%.0f%%，正常编程客户端通常 >70%%）", len(p.usageSamples), cacheRatio*100, lowCache*100)
+			tags = append(tags, "low_cache_bulk")
+			breakdown = append(breakdown, behavior.RiskSignalScore{Tag: "low_cache_bulk", Points: 0, Detail: detail})
+			alertTags = append(alertTags, "low_cache_bulk")
+			alertReasons = append(alertReasons, detail)
 		}
 	}
 
-	// 4. Upstream content safety / Usage Policy rejections in 24h window.
+	// 3. 24h upstream content-safety / Usage Policy rejections (display tag only; completion path sends urgent Feishu card).
 	p.contentFilterHits = pruneWindow(p.contentFilterHits, now, 24*time.Hour)
 	if len(p.contentFilterHits) > 0 {
-		pts := len(p.contentFilterHits) * 25
-		if pts > 75 {
-			pts = 75
-		}
-		addScore("content_safety_violation", pts, fmt.Sprintf("24h 内触发 %d 次上游内容安全 / Usage Policy 拦截", len(p.contentFilterHits)))
+		detail := fmt.Sprintf("24h 内触发 %d 次官方内容安全 / 使用条款拒答", len(p.contentFilterHits))
+		tags = append(tags, "content_safety_violation")
+		breakdown = append(breakdown, behavior.RiskSignalScore{Tag: "content_safety_violation", Points: 0, Detail: detail})
 	}
 
-	if score > 100 {
-		score = 100
-	}
-	if score > 0 {
-		p.lastAnomalyAt = now
-	}
-	prevLevel := p.lastLevel
-	p.lastScore = score
+	p.lastScore = 0
 	p.lastTags = tags
 	p.lastBreakdown = breakdown
-
-	switch {
-	case score >= pol.Thresholds.BlockScore:
-		p.lastLevel = config.RiskLevelBlock
-	case score >= pol.Thresholds.DegradeScore:
-		p.lastLevel = config.RiskLevelDegrade
-	case score >= pol.Thresholds.WarnScore:
+	if len(tags) > 0 {
 		p.lastLevel = config.RiskLevelWarn
-	default:
+		p.lastAnomalyAt = now
+	} else {
 		p.lastLevel = config.RiskLevelNormal
 	}
+	p.dirty = true
 
-	var dec *protocol.DecisionEntry
 	var al *alert.Event
-
-	enforceMode := pol.EffectiveModeForNode(nodeID) == config.GlobalModeEnforce
-	if p.lastLevel == config.RiskLevelBlock && enforceMode {
-		dur := time.Duration(max(5, pol.Thresholds.AutoBanMinutes)) * time.Minute
-		exp := now.Add(dur)
-		dec = &protocol.DecisionEntry{
-			CallerID:  p.callerID,
-			UserID:    p.userID,
-			Username:  p.username,
-			Action:    protocol.DecisionBlock,
-			Source:    protocol.DecisionSourceAutoRisk,
-			Reason:    fmt.Sprintf("全集群风险分达到 %d（%s）", score, strings.Join(tags, ",")),
-			CreatedBy: "control-plane:auto-risk",
-			CreatedAt: now,
-			ExpiresAt: &exp,
-			Active:    true,
-		}
-	} else if p.lastLevel == config.RiskLevelDegrade && enforceMode {
-		exp := now.Add(time.Duration(max(15, pol.Thresholds.ScoreDecayMinutes)) * time.Minute)
-		dec = &protocol.DecisionEntry{
-			CallerID:  p.callerID,
-			UserID:    p.userID,
-			Username:  p.username,
-			Action:    protocol.DecisionDegrade,
-			Source:    protocol.DecisionSourceAutoRisk,
-			Reason:    fmt.Sprintf("全集群风险分达到 %d，已自动避让 OAuth 账号", score),
-			CreatedBy: "control-plane:auto-risk",
-			CreatedAt: now,
-			ExpiresAt: &exp,
-			Active:    true,
-		}
-	}
-
-	if riskRank(p.lastLevel) >= riskRank(pol.Alerting.MinLevel) && (p.lastLevel != prevLevel || p.lastLevel == config.RiskLevelBlock) && p.lastLevel != config.RiskLevelNormal {
+	if len(alertTags) > 0 {
 		al = &alert.Event{
 			Timestamp:      now,
 			PluginID:       config.PluginDisplayName,
+			NodeID:         nodeID,
 			CallerID:       p.callerID,
 			CallerDisplay:  nonEmpty(p.username, p.callerDisplay, p.callerID),
 			ClientIP:       p.lastIP,
 			DetectedClient: p.lastClient,
-			RiskScore:      score,
-			RiskLevel:      p.lastLevel,
-			RiskTags:       append([]string(nil), tags...),
-			Action:         p.lastLevel,
-			ActiveSubnets:  len(p.subnetActivity),
+			RiskScore:      0,
+			RiskLevel:      config.RiskLevelWarn,
+			RiskTags:       alertTags,
+			Action:         "caller_inspection_alert",
+			ActiveSubnets:  overlap,
 			DeviceIDs24h:   len(p.deviceActivity),
-			Reason:         fmt.Sprintf("全集群风险分 %d (%s)，命中特征：%s", score, p.lastLevel, strings.Join(tags, ", ")),
+			CacheHitRatio:  cacheRatio,
+			Reason:         strings.Join(alertReasons, "；"),
 		}
 	}
 
-	return dec, al
+	return nil, al
 }
 
 // ListCallerViews returns sorted caller risk profiles enriched with active decisions.
@@ -814,6 +735,7 @@ func (a *Analyzer) ListCallerViews(decisions map[string]protocol.DecisionEntry, 
 	defer a.mu.RUnlock()
 
 	now := a.nowFunc()
+	overlapDur := time.Duration(max(5, a.overlapSeconds)) * time.Second
 	out := make([]CallerProfileView, 0, len(a.profiles)+len(decisions))
 	seen := make(map[string]struct{}, len(a.profiles))
 	for _, p := range a.profiles {
@@ -823,12 +745,26 @@ func (a *Analyzer) ListCallerViews(decisions map[string]protocol.DecisionEntry, 
 			c := d
 			decCopy = &c
 		}
-		effLevel := p.lastLevel
-		if decCopy != nil && decCopy.Action == protocol.DecisionBlock {
-			effLevel = "banned"
-		}
-		if levelFilter != "" && effLevel != levelFilter {
-			continue
+		isBannedOrRestricted := decCopy != nil && (decCopy.Action == protocol.DecisionBlock || decCopy.Action == protocol.DecisionDegrade)
+		hasAlert := p.lastLevel == config.RiskLevelWarn || len(p.lastTags) > 0
+		switch levelFilter {
+		case "":
+		case "banned":
+			if !isBannedOrRestricted {
+				continue
+			}
+		case "warn":
+			if !hasAlert {
+				continue
+			}
+		case "normal":
+			if isBannedOrRestricted || hasAlert {
+				continue
+			}
+		default:
+			if p.lastLevel != levelFilter {
+				continue
+			}
 		}
 		if searchLower != "" {
 			hay := strings.ToLower(p.callerID + " " + p.callerDisplay + " " + p.username + " " + p.lastIP + " " + strings.Join(p.lastTags, " "))
@@ -876,7 +812,7 @@ func (a *Analyzer) ListCallerViews(decisions map[string]protocol.DecisionEntry, 
 			LastClientType:    p.lastClient,
 			LastIP:            p.lastIP,
 			ActiveSubnets10m:  len(p.subnetActivity),
-			OverlapSubnets10m: countConcurrentSubnets(p.subnetActivity, 60*time.Second),
+			OverlapSubnets10m: countConcurrentSubnets(p.subnetActivity, overlapDur),
 			DeviceIDs24h:      len(p.deviceActivity),
 			UAVariants10m:     len(p.uaActivity),
 			SampleCount:       len(p.samples),
@@ -886,7 +822,7 @@ func (a *Analyzer) ListCallerViews(decisions map[string]protocol.DecisionEntry, 
 			ToolUsageRatio:    toolRatio,
 			OutputInputRatio:  outInRatio,
 			ActiveHours24h:    len(p.activeHours),
-			RiskScore:         p.lastScore,
+			RiskScore:         0,
 			RiskLevel:         p.lastLevel,
 			RiskTags:          append([]string(nil), p.lastTags...),
 			Breakdown:         append([]behavior.RiskSignalScore(nil), p.lastBreakdown...),
@@ -906,15 +842,7 @@ func (a *Analyzer) ListCallerViews(decisions map[string]protocol.DecisionEntry, 
 		if _, exists := seen[cid]; exists {
 			continue
 		}
-		effLevel := "degrade"
-		riskScore := 70
-		riskLevel := config.RiskLevelDegrade
-		if d.Action == protocol.DecisionBlock {
-			effLevel = "banned"
-			riskScore = 100
-			riskLevel = config.RiskLevelBlock
-		}
-		if levelFilter != "" && effLevel != levelFilter {
+		if levelFilter != "" && levelFilter != "banned" {
 			continue
 		}
 		display := nonEmpty(d.Username, cid)
@@ -930,8 +858,8 @@ func (a *Analyzer) ListCallerViews(decisions map[string]protocol.DecisionEntry, 
 			CallerDisplay: display,
 			UserID:        d.UserID,
 			Username:      d.Username,
-			RiskScore:     riskScore,
-			RiskLevel:     riskLevel,
+			RiskScore:     0,
+			RiskLevel:     config.RiskLevelNormal,
 			Decision:      &decCopy,
 			LastSeen:      d.CreatedAt,
 		})
@@ -943,8 +871,15 @@ func (a *Analyzer) ListCallerViews(decisions map[string]protocol.DecisionEntry, 
 		if bi != bj {
 			return bi
 		}
-		if out[i].RiskScore != out[j].RiskScore {
-			return out[i].RiskScore > out[j].RiskScore
+		di := out[i].Decision != nil && out[i].Decision.Action == protocol.DecisionDegrade
+		dj := out[j].Decision != nil && out[j].Decision.Action == protocol.DecisionDegrade
+		if di != dj {
+			return di
+		}
+		wi := len(out[i].RiskTags) > 0 || out[i].RiskLevel == config.RiskLevelWarn
+		wj := len(out[j].RiskTags) > 0 || out[j].RiskLevel == config.RiskLevelWarn
+		if wi != wj {
+			return wi
 		}
 		return out[i].LastSeen.After(out[j].LastSeen)
 	})
@@ -952,6 +887,174 @@ func (a *Analyzer) ListCallerViews(decisions map[string]protocol.DecisionEntry, 
 		out = out[:limit]
 	}
 	return out
+}
+
+// ExportDirtyProfiles extracts modified caller profiles for periodic / graceful-shutdown persistence.
+func (a *Analyzer) ExportDirtyProfiles() []PersistedCallerState {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+
+	now := a.nowFunc()
+	nowHour := now.Unix() / 3600
+	var out []PersistedCallerState
+	for _, p := range a.profiles {
+		if !p.dirty {
+			continue
+		}
+		hours := make([]int64, 0, len(p.activeHours))
+		for hb := range p.activeHours {
+			if nowHour-hb < 24 {
+				hours = append(hours, hb)
+			} else {
+				delete(p.activeHours, hb)
+			}
+		}
+		sort.Slice(hours, func(i, j int) bool { return hours[i] < hours[j] })
+
+		devs := make(map[string]int64, len(p.deviceActivity))
+		for dev, ts := range p.deviceActivity {
+			if now.Sub(ts) <= 24*time.Hour {
+				devs[dev] = ts.UnixMilli()
+			} else {
+				delete(p.deviceActivity, dev)
+			}
+		}
+
+		p.contentFilterHits = pruneWindow(p.contentFilterHits, now, 24*time.Hour)
+		cfHits := make([]int64, 0, len(p.contentFilterHits))
+		for _, ts := range p.contentFilterHits {
+			cfHits = append(cfHits, ts.UnixMilli())
+		}
+
+		p.contentFilterBanHits = pruneWindow(p.contentFilterBanHits, now, 24*time.Hour)
+		cfBans := make([]int64, 0, len(p.contentFilterBanHits))
+		for _, ts := range p.contentFilterBanHits {
+			cfBans = append(cfBans, ts.UnixMilli())
+		}
+
+		nodes := make([]string, 0, len(p.activeNodes))
+		for n := range p.activeNodes {
+			nodes = append(nodes, n)
+		}
+		sort.Strings(nodes)
+
+		tnames := make([]string, 0, len(p.tokenNames))
+		for tn := range p.tokenNames {
+			tnames = append(tnames, tn)
+		}
+		sort.Strings(tnames)
+
+		out = append(out, PersistedCallerState{
+			CallerID:            p.callerID,
+			CallerDisplay:       p.callerDisplay,
+			UserID:              p.userID,
+			Username:            p.username,
+			UserGroup:           p.userGroup,
+			TokenNames:          tnames,
+			ActiveNodes:         nodes,
+			LastClient:          p.lastClient,
+			LastIP:              p.lastIP,
+			LastSeenMs:          p.lastSeen.UnixMilli(),
+			TotalRequests:       p.totalRequests,
+			BlockedCount:        p.blockedCount,
+			ActiveHours:         hours,
+			DeviceIDs24h:        devs,
+			ContentFilterHitsMs: cfHits,
+			ContentFilterBanMs:  cfBans,
+			RiskScore:           0,
+			RiskLevel:           p.lastLevel,
+			RiskTags:            append([]string(nil), p.lastTags...),
+		})
+		p.dirty = false
+	}
+	return out
+}
+
+// HydrateProfiles restores persisted caller states from cg_caller_profiles on control-plane startup.
+func (a *Analyzer) HydrateProfiles(states []PersistedCallerState) {
+	if len(states) == 0 {
+		return
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+
+	now := a.nowFunc()
+	nowHour := now.Unix() / 3600
+	for _, st := range states {
+		if st.CallerID == "" {
+			continue
+		}
+		if _, exists := a.profiles[st.CallerID]; exists {
+			continue
+		}
+		lastSeen := time.UnixMilli(st.LastSeenMs)
+		if st.LastSeenMs <= 0 {
+			lastSeen = now
+		}
+		p := &clusterProfile{
+			callerID:       st.CallerID,
+			callerDisplay:  nonEmpty(st.Username, st.CallerDisplay, st.CallerID),
+			userID:         st.UserID,
+			username:       st.Username,
+			userGroup:      st.UserGroup,
+			tokenNames:     make(map[string]struct{}, len(st.TokenNames)),
+			activeNodes:    make(map[string]time.Time, len(st.ActiveNodes)),
+			lastClient:     st.LastClient,
+			lastIP:         st.LastIP,
+			lastSeen:       lastSeen,
+			totalRequests:  st.TotalRequests,
+			blockedCount:   st.BlockedCount,
+			subnetActivity: make(map[string]*subnetSpan),
+			deviceActivity: make(map[string]time.Time, len(st.DeviceIDs24h)),
+			uaActivity:     make(map[string]time.Time),
+			activeHours:    make(map[int64]struct{}, len(st.ActiveHours)),
+			lastLevel:      config.RiskLevelNormal,
+			dirty:          false,
+		}
+		for _, tn := range st.TokenNames {
+			if tn != "" {
+				p.tokenNames[tn] = struct{}{}
+			}
+		}
+		for _, n := range st.ActiveNodes {
+			if n != "" {
+				p.activeNodes[n] = lastSeen
+			}
+		}
+		for _, hb := range st.ActiveHours {
+			if nowHour-hb < 24 {
+				p.activeHours[hb] = struct{}{}
+			}
+		}
+		for dev, tsMs := range st.DeviceIDs24h {
+			ts := time.UnixMilli(tsMs)
+			if dev != "" && now.Sub(ts) <= 24*time.Hour {
+				p.deviceActivity[dev] = ts
+			}
+		}
+		for _, tsMs := range st.ContentFilterHitsMs {
+			ts := time.UnixMilli(tsMs)
+			if now.Sub(ts) <= 24*time.Hour {
+				p.contentFilterHits = append(p.contentFilterHits, ts)
+			}
+		}
+		for _, tsMs := range st.ContentFilterBanMs {
+			ts := time.UnixMilli(tsMs)
+			if now.Sub(ts) <= 24*time.Hour {
+				p.contentFilterBanHits = append(p.contentFilterBanHits, ts)
+			}
+		}
+		if len(p.contentFilterHits) > 0 {
+			p.lastLevel = config.RiskLevelWarn
+			p.lastTags = []string{"content_safety_violation"}
+			p.lastBreakdown = []behavior.RiskSignalScore{{
+				Tag:    "content_safety_violation",
+				Points: 0,
+				Detail: fmt.Sprintf("24h 内触发 %d 次官方内容安全 / 使用条款拒答", len(p.contentFilterHits)),
+			}}
+		}
+		a.profiles[st.CallerID] = p
+	}
 }
 
 // ResetCaller clears in-memory behavioral history and risk score for one caller.
@@ -983,7 +1086,7 @@ func (a *Analyzer) Stats() StatsSnapshot {
 	}
 	highRisk := 0
 	for _, p := range a.profiles {
-		if p.lastLevel == config.RiskLevelDegrade || p.lastLevel == config.RiskLevelBlock {
+		if p.lastLevel != config.RiskLevelNormal && p.lastLevel != "" {
 			highRisk++
 		}
 	}
@@ -1036,40 +1139,6 @@ func countConcurrentSubnets(spans map[string]*subnetSpan, overlap time.Duration)
 		}
 	}
 	return maxOverlap
-}
-
-func intervalCV(ts []time.Time) (float64, bool) {
-	if len(ts) < 12 {
-		return 0, false
-	}
-	recent := ts
-	if len(recent) > 30 {
-		recent = recent[len(recent)-30:]
-	}
-	gaps := make([]float64, 0, len(recent)-1)
-	var sum float64
-	for i := 1; i < len(recent); i++ {
-		g := recent[i].Sub(recent[i-1]).Seconds()
-		if g < 0.2 || g > 300 {
-			continue
-		}
-		gaps = append(gaps, g)
-		sum += g
-	}
-	if len(gaps) < 10 {
-		return 0, false
-	}
-	mean := sum / float64(len(gaps))
-	if mean <= 0 {
-		return 0, false
-	}
-	var sq float64
-	for _, g := range gaps {
-		d := g - mean
-		sq += d * d
-	}
-	std := math.Sqrt(sq / float64(len(gaps)))
-	return std / mean, true
 }
 
 func computeUsageRatios(samples []tokSample) (cacheHitRatio float64, outputInputRatio float64) {
@@ -1132,19 +1201,6 @@ func isProxyOrTransportFailure(errSummary string) bool {
 		}
 	}
 	return false
-}
-
-func riskRank(level string) int {
-	switch level {
-	case config.RiskLevelBlock:
-		return 3
-	case config.RiskLevelDegrade:
-		return 2
-	case config.RiskLevelWarn:
-		return 1
-	default:
-		return 0
-	}
 }
 
 func nonEmpty(vals ...string) string {

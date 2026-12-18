@@ -30,8 +30,8 @@ export function renderPolicyTraffic(
   }
 
   const modeCards: Array<{ val: GlobalMode; title: string; desc: string }> = [
-    { val: 'audit', title: '仅观察模式（首周推荐）', desc: '全集群正常采集、打分与发告警，但不执行任何拦截或限流，零业务风险。' },
-    { val: 'enforce', title: '拦截生效模式', desc: '命中隔离、伪造客户端、上游不匹配或模型/并发限流时立即生效拦截。' },
+    { val: 'audit', title: '仅观察模式（首周推荐）', desc: '全集群正常采集、巡检与发告警，但不执行任何拦截或限流，零业务风险。' },
+    { val: 'enforce', title: '拦截生效模式', desc: '命中红线封禁、伪造客户端、上游不匹配或模型/并发限流时立即生效拦截。' },
     { val: 'bypass', title: '全局紧急旁路', desc: '一键放行全部流量，仅保留心跳监控，用于极端故障应急演练或排查。' },
   ];
 
@@ -449,7 +449,11 @@ function openModelLimitDrawer(idx: number, rule: ModelRateLimitRule, onRerender:
       <div class="field"><label>每小时上限（0=不限）</label><input id="mrlRph" type="number" min="0" value="${rule.max_rph}" /></div>
     </div>
     <div class="field">
-      <label><input id="mrlFb" type="checkbox" ${rule.fallback_on_exceed ? 'checked' : ''} /> 仅「单 OAuth 账号」生效：超限时优先切同池备用号（无备用号则返回 429）</label>
+      <label style="${rule.scope !== 'per_oauth_auth' ? 'opacity:0.55;' : ''}" id="mrlFbLabel">
+        <input id="mrlFb" type="checkbox" ${rule.scope === 'per_oauth_auth' && rule.fallback_on_exceed ? 'checked' : ''} ${rule.scope !== 'per_oauth_auth' ? 'disabled' : ''} />
+        超限时优先切同池备用号（无备用号则返回 429）
+      </label>
+      <div class="hint" id="mrlFbHint">${rule.scope === 'per_oauth_auth' ? '多号池推荐勾选：单张订阅号触顶时自动切同池其他空闲号。' : '单用户 / 单节点维度超限一律直接返回 429 削峰，不支持切备用号。'}</div>
     </div>
     <div class="field">
       <label><input id="mrlEn" type="checkbox" ${rule.enabled ? 'checked' : ''} /> 启用此规则</label>
@@ -460,6 +464,22 @@ function openModelLimitDrawer(idx: number, rule: ModelRateLimitRule, onRerender:
     body,
     '<button type="button" class="btn" id="mrlCancel">取消</button><button type="button" class="btn btn-primary" id="mrlOk">暂存到草稿</button>',
   );
+  const scopeSel = document.getElementById('mrlScope') as HTMLSelectElement;
+  const fbChk = document.getElementById('mrlFb') as HTMLInputElement;
+  const fbLbl = document.getElementById('mrlFbLabel') as HTMLElement;
+  const fbHint = document.getElementById('mrlFbHint') as HTMLElement;
+  const syncFbState = (): void => {
+    const isOAuth = scopeSel.value === 'per_oauth_auth';
+    fbChk.disabled = !isOAuth;
+    if (!isOAuth) fbChk.checked = false;
+    fbLbl.style.opacity = isOAuth ? '1' : '0.55';
+    fbHint.textContent = isOAuth
+      ? '多号池推荐勾选：单张订阅号触顶时自动切同池其他空闲号。'
+      : '单用户 / 单节点维度超限一律直接返回 429 削峰，不支持切备用号。';
+  };
+  scopeSel.onchange = syncFbState;
+  syncFbState();
+
   (document.getElementById('mrlCancel') as HTMLButtonElement).onclick = closeDrawer;
   (document.getElementById('mrlOk') as HTMLButtonElement).onclick = () => {
     const pattern = (document.getElementById('mrlPattern') as HTMLInputElement).value.trim();
@@ -467,16 +487,17 @@ function openModelLimitDrawer(idx: number, rule: ModelRateLimitRule, onRerender:
       toast('请填写匹配模型通配符', 'warn');
       return;
     }
+    const scope = scopeSel.value as LimitScope;
     const nextRule: ModelRateLimitRule = {
       id: rule.id || 'mrl-' + Date.now().toString(36),
       name: (document.getElementById('mrlName') as HTMLInputElement).value.trim() || pattern,
       model_pattern: pattern,
-      scope: (document.getElementById('mrlScope') as HTMLSelectElement).value as LimitScope,
+      scope,
       enabled: (document.getElementById('mrlEn') as HTMLInputElement).checked,
       max_concurrency: Math.max(0, Number((document.getElementById('mrlConc') as HTMLInputElement).value) || 0),
       max_rpm: Math.max(0, Number((document.getElementById('mrlRpm') as HTMLInputElement).value) || 0),
       max_rph: Math.max(0, Number((document.getElementById('mrlRph') as HTMLInputElement).value) || 0),
-      fallback_on_exceed: (document.getElementById('mrlFb') as HTMLInputElement).checked,
+      fallback_on_exceed: scope === 'per_oauth_auth' && fbChk.checked,
     };
     pol.model_rate_limits = pol.model_rate_limits || [];
     if (isNew) {
@@ -566,11 +587,7 @@ function openWhitelistDrawer(onRerender: () => void): void {
     <div class="field">
       <label>免检白名单调用方（每行一个，支持 <code>user:42</code> 或 <code>key:xxxx</code>）</label>
       <textarea id="wlCallers" rows="5" placeholder="user:1">${esc((pol.whitelist_callers || []).join('\n'))}</textarea>
-      <div class="hint">白名单用户跳过客户端检测、自动风控评分和单人限流</div>
-    </div>
-    <div class="field">
-      <label>云机房 CIDR 列表（命中加 +20 反代风险分，每行一个 CIDR）</label>
-      <textarea id="wlCIDRs" rows="4" placeholder="198.51.100.0/24">${esc((pol.anti_proxy.datacenter_cidrs || []).join('\n'))}</textarea>
+      <div class="hint">白名单用户跳过客户端检测、内容安全自动封禁、异常巡检和单人限流</div>
     </div>
     <details class="adv-details" style="margin-top:12px;">
       <summary>高级透传请求头设置（网关已配好一般无需修改）</summary>
@@ -597,7 +614,6 @@ function openWhitelistDrawer(onRerender: () => void): void {
         .map((s) => s.trim())
         .filter(Boolean);
     pol.whitelist_callers = parseLines('wlCallers');
-    pol.anti_proxy.datacenter_cidrs = parseLines('wlCIDRs');
     pol.caller_id_headers = parseLines('wlCallerHdrs');
     pol.trusted_ip_headers = parseLines('wlIPHdrs');
     markDirty();

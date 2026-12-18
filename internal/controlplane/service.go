@@ -107,6 +107,11 @@ func NewService(cfg ServerConfig) (*Service, error) {
 		s.analyzer.HydrateAuthHealthFromIncidents(incs)
 	}
 
+	// Hydrate persisted caller telemetry profiles (last 48h) so restarts preserve active hours & totals.
+	if states, errStates := st.ListCallerProfileStates(ctx, time.Now().Add(-48*time.Hour).UnixMilli(), 2000); errStates == nil && len(states) > 0 {
+		s.analyzer.HydrateProfiles(states)
+	}
+
 	s.rebuildSnapshotLocked()
 	s.startBackgroundLoops()
 	return s, nil
@@ -119,9 +124,19 @@ func (s *Service) Close() {
 		close(s.stopCh)
 	}
 	s.wg.Wait()
+	flushCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	s.flushDirtyProfiles(flushCtx)
+	cancel()
 	s.alerts.Shutdown()
 	_ = s.enricher.Close()
 	_ = s.store.Close()
+}
+
+func (s *Service) flushDirtyProfiles(ctx context.Context) {
+	dirty := s.analyzer.ExportDirtyProfiles()
+	for _, st := range dirty {
+		_ = s.store.SaveCallerProfileState(ctx, st)
+	}
 }
 
 func (s *Service) startBackgroundLoops() {
@@ -130,9 +145,11 @@ func (s *Service) startBackgroundLoops() {
 		defer s.wg.Done()
 		enrichTicker := time.NewTicker(60 * time.Second)
 		livenessTicker := time.NewTicker(15 * time.Second)
+		profileFlushTicker := time.NewTicker(30 * time.Second)
 		pruneTicker := time.NewTicker(10 * time.Minute)
 		defer enrichTicker.Stop()
 		defer livenessTicker.Stop()
+		defer profileFlushTicker.Stop()
 		defer pruneTicker.Stop()
 		for {
 			select {
@@ -140,6 +157,8 @@ func (s *Service) startBackgroundLoops() {
 				return
 			case <-livenessTicker.C:
 				s.checkNodeLiveness()
+			case <-profileFlushTicker.C:
+				s.flushDirtyProfiles(context.Background())
 			case <-enrichTicker.C:
 				_ = s.enricher.Refresh(context.Background())
 				s.expireDecisionsAndRebuild()
@@ -449,8 +468,10 @@ func (s *Service) UpdatePolicy(ctx context.Context, next protocol.PolicyConfig, 
 			switch strings.ToLower(strings.TrimSpace(r.Scope)) {
 			case protocol.LimitScopePerCaller:
 				r.Scope = protocol.LimitScopePerCaller
+				r.FallbackOnExceed = false
 			case protocol.LimitScopePerNode:
 				r.Scope = protocol.LimitScopePerNode
+				r.FallbackOnExceed = false
 			default:
 				r.Scope = protocol.LimitScopePerOAuthAuth
 			}
@@ -573,6 +594,7 @@ func (s *Service) ApplyDecisionAction(ctx context.Context, callerID, action, rea
 
 	case "reset":
 		s.analyzer.ResetCaller(canonicalID)
+		_ = s.store.DeleteCallerProfileState(ctx, canonicalID)
 		s.mu.Lock()
 		if d, exists := s.decisions[canonicalID]; exists {
 			d.Active = false

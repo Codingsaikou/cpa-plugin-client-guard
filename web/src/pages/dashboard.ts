@@ -15,7 +15,9 @@ export function renderDashboard(container: HTMLElement, nav: NavActions): void {
   const byClient = ov.by_client || {};
   const clientEntries = Object.entries(byClient).sort((a, b) => b[1] - a[1]);
   const clientTotal = clientEntries.reduce((acc, [, v]) => acc + v, 0) || 1;
-  const topRisk = state.callers.filter((c) => c.risk_score > 0 || c.decision).slice(0, 5);
+  const topRisk = state.callers
+    .filter((c) => (c.risk_tags && c.risk_tags.length > 0) || Boolean(c.decision?.active))
+    .slice(0, 5);
   const alertHealth = (state.authHealth || []).filter(
     (h) => h.health_status === 'poisoned' || h.health_status === 'overloaded' || h.health_status === 'crowded',
   );
@@ -25,8 +27,22 @@ export function renderDashboard(container: HTMLElement, nav: NavActions): void {
 
   const enabledModelRules = (pol?.model_rate_limits || []).filter((r) => r.enabled).length;
   const oauthCap = pol?.oauth_auth_max_concurrency ?? 0;
+  const cfAutoBanOn = Boolean(pol?.upstream_monitor?.content_filter_auto_ban_enabled);
   const alertOn = Boolean(pol?.alerting?.enabled && pol?.alerting?.webhook_url);
   const overrideCnt = Object.keys(pol?.node_modes || {}).length;
+
+  const userStatusPill = (c: (typeof topRisk)[number]): string => {
+    if (c.decision?.active && c.decision.action === 'block') {
+      if (c.decision.newapi_banned) return '<span class="badge badge-danger">NewAPI 已封号</span>';
+      return c.decision.expires_at
+        ? '<span class="badge badge-danger">CPA 临时隔离中</span>'
+        : '<span class="badge badge-danger">CPA 已封禁</span>';
+    }
+    if (c.decision?.active && c.decision.action === 'degrade') {
+      return '<span class="badge badge-warn">已禁 OAuth</span>';
+    }
+    return '<span class="badge badge-warn">异常提醒</span>';
+  };
 
   container.innerHTML = `
     <div class="section-hint-bar">
@@ -35,6 +51,8 @@ export function renderDashboard(container: HTMLElement, nav: NavActions): void {
         <span>已启用 <strong>${enabledModelRules}</strong> 条模型限流</span>
         <span>·</span>
         <span>单号并发上限 <strong>${oauthCap > 0 ? oauthCap : '不限'}</strong></span>
+        <span>·</span>
+        <span>红线拒答自动封禁 <strong style="color:${cfAutoBanOn ? 'var(--ok)' : 'var(--text-3)'};">${cfAutoBanOn ? '已开启' : '未开启'}</strong></span>
         ${overrideCnt > 0 ? `<span>·</span><span><strong>${overrideCnt}</strong> 台节点单独设了模式</span>` : ''}
         <span>·</span>
         <span>飞书告警 <strong style="color:${alertOn ? 'var(--ok)' : 'var(--text-3)'};">${alertOn ? '已开启' : '未开启'}</strong></span>
@@ -57,8 +75,8 @@ export function renderDashboard(container: HTMLElement, nav: NavActions): void {
         <div class="kpi-sub">累计请求 ${ov.total_requests} · 仅观察记录 ${ov.total_audited} · 切备用号 ${ov.total_fallbacks}</div>
       </div>
       <div class="kpi-card" id="kpiRisk">
-        <div class="kpi-label"><span>高风险用户 / 隔离中</span><span style="color:var(--primary);">去处置 →</span></div>
-        <div class="kpi-val" style="color:${ov.high_risk_callers > 0 ? 'var(--warn)' : 'var(--text)'};">${ov.high_risk_callers} <span style="font-size:14px;color:var(--danger);font-weight:600;">(${ov.active_bans} 隔离)</span></div>
+        <div class="kpi-label"><span>异常提醒 / 已封禁用户</span><span style="color:var(--primary);">去处置 →</span></div>
+        <div class="kpi-val" style="color:${ov.high_risk_callers > 0 ? 'var(--warn)' : 'var(--text)'};">${ov.high_risk_callers} <span style="font-size:14px;color:var(--danger);font-weight:600;">(${ov.active_bans} 封禁)</span></div>
         <div class="kpi-sub">已识别 ${ov.mapped_users} 位 NewAPI 用户（${ov.mapped_tokens} 个密钥）</div>
       </div>
       <div class="kpi-card" id="kpiUpstreams">
@@ -127,14 +145,14 @@ export function renderDashboard(container: HTMLElement, nav: NavActions): void {
           </div>
           <div style="display:flex;gap:6px;">
             <button type="button" class="btn btn-sm" id="dashGoUpstreams">凭证监控 →</button>
-            <button type="button" class="btn btn-sm" id="dashGoRisk">风险用户 →</button>
+            <button type="button" class="btn btn-sm" id="dashGoRisk">用户监控 →</button>
           </div>
         </div>
         ${
           alertHealth.length === 0 && topRisk.length === 0
-            ? '<div class="empty-state">目前全集群运行平稳，无高风险用户，也无异常/过载 OAuth 账号</div>'
+            ? '<div class="empty-state">目前全集群运行平稳，无异常提醒或封禁用户，也无异常/过载 OAuth 账号</div>'
             : `<div class="table-wrap"><table>
-                <thead><tr><th>对象</th><th>状态 / 风险</th><th>节点</th><th>异常摘要</th></tr></thead>
+                <thead><tr><th>对象</th><th>状态</th><th>节点</th><th>异常摘要</th></tr></thead>
                 <tbody>
                   ${alertHealth
                     .slice(0, 4)
@@ -151,9 +169,9 @@ export function renderDashboard(container: HTMLElement, nav: NavActions): void {
                     .map(
                       (c) => `<tr class="clickable" data-dash-risk="${esc(c.username || c.caller_display)}">
                         <td><strong>${esc(c.username || c.caller_display)}</strong></td>
-                        <td><span class="badge ${c.risk_score >= 80 ? 'badge-danger' : c.risk_score >= 60 ? 'badge-warn' : 'badge-info'}">${c.risk_score} 分</span></td>
+                        <td>${userStatusPill(c)}</td>
                         <td class="mono">${esc((c.active_nodes || []).join(', ') || '—')}</td>
-                        <td>${(c.risk_tags || []).slice(0, 2).map((t) => `<span class="badge badge-neutral" style="margin-right:4px;">${esc(riskTagLabel(t))}</span>`).join('') || '—'}</td>
+                        <td>${(c.risk_tags || []).slice(0, 2).map((t) => `<span class="badge ${t === 'content_safety_violation' ? 'badge-danger' : 'badge-warn'}" style="margin-right:4px;">${esc(riskTagLabel(t))}</span>`).join('') || (c.decision?.reason ? `<span style="font-size:12px;color:var(--text-2);">${esc(c.decision.reason.slice(0, 40))}</span>` : '—')}</td>
                       </tr>`,
                     )
                     .join('')}

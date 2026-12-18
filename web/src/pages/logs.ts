@@ -215,7 +215,8 @@ function openEventDrawer(ev: TelemetryEvent, nav: NavActions): void {
     ev.action === 'reject' ||
     ev.action === 'rate_limit' ||
     ev.action === 'upstream_poison' ||
-    ev.action === 'upstream_content_filter';
+    ev.action === 'upstream_content_filter' ||
+    ev.action === 'upstream_content_filter_banned';
   const rawJSON = JSON.stringify(ev, null, 2);
   const jumpKey = ev.caller_display || ev.caller_id || '';
 
@@ -254,7 +255,7 @@ function openEventDrawer(ev: TelemetryEvent, nav: NavActions): void {
     ${
       jumpKey
         ? `<div class="drawer-actions" style="margin-bottom:14px;">
-            <button type="button" class="btn btn-sm btn-primary" id="evGoRiskBtn">查看该用户风险画像 →</button>
+            <button type="button" class="btn btn-sm btn-primary" id="evGoRiskBtn">查看该用户详情与处置 →</button>
           </div>`
         : ''
     }

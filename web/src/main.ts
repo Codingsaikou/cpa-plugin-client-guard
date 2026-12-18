@@ -34,10 +34,10 @@ import { modeLabel } from './utils/labels';
 const PAGE_META: Record<PageId, { group: string; title: string }> = {
   dashboard: { group: '监控与处置', title: '集群总览' },
   upstreams_monitor: { group: '监控与处置', title: '上游凭证监控' },
-  risk: { group: '监控与处置', title: '风险用户与处置' },
+  risk: { group: '监控与处置', title: '用户监控与处置' },
   logs: { group: '监控与处置', title: '全集群审计日志' },
   policy_traffic: { group: '风控策略', title: '流量护栏与准入' },
-  policy_risk: { group: '风控策略', title: '行为风控与溯源' },
+  policy_risk: { group: '风控策略', title: '红线封禁与巡检' },
   settings: { group: '系统设置', title: '系统与告警集成' },
 };
 
@@ -111,7 +111,7 @@ function updateChrome(): void {
     $el('globalNoticeText').textContent =
       ov.global_mode === 'bypass'
         ? '当前处于「全局旁路」状态，所有拦截与限流均已暂停。'
-        : '当前处于「仅观察」模式：全集群正常采集、打分与告警，但不会真实拦截请求。';
+        : '当前处于「仅观察」模式：全集群正常采集、巡检与告警，但不会真实拦截请求。';
     banner.classList.remove('hidden');
   } else {
     banner.classList.add('hidden');
@@ -445,7 +445,7 @@ async function requestSavePolicy(): Promise<void> {
       okText: isBypass ? '确认开启旁路' : '确认开启拦截生效',
       message: isBypass
         ? '开启后，全集群所有 CPA 节点将暂停客户端检测、模型限流与自动风控拦截（仅保留心跳监控），确定继续？'
-        : '开启后，全集群所有未单独覆写的 CPA 节点将在 3 秒内开始真实执行客户端校验、模型/并发限流与风险隔离。请确认下方策略阈值已检查无误。',
+        : '开启后，全集群所有未单独覆写的 CPA 节点将在 3 秒内开始真实执行客户端校验、模型/并发限流与红线封禁。请确认下方策略配置已检查无误。',
       onConfirm: async () => {
         await commitPolicy(draft, true);
       },
@@ -528,7 +528,7 @@ async function boot(): Promise<void> {
     openConfirm({
       title: '确认切为全集群「拦截生效模式」？',
       okText: '确认开启拦截',
-      message: `确认后，全集群 CPA 节点将在 3 秒内从「${modeLabel(basePol.global_mode)}」切为「拦截生效」，开始真实执行限流、客户端准入与风险隔离。${dirtyHint}`,
+      message: `确认后，全集群 CPA 节点将在 3 秒内从「${modeLabel(basePol.global_mode)}」切为「拦截生效」，开始真实执行限流、客户端准入与红线封禁。${dirtyHint}`,
       onConfirm: async () => {
         const nextPol = deepClone(basePol);
         nextPol.global_mode = 'enforce';

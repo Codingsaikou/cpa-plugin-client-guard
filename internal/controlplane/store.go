@@ -629,6 +629,96 @@ func (s *Store) DeleteIncidentsForAuth(ctx context.Context, nodeID, authID strin
 	return err
 }
 
+// PersistedCallerState stores lightweight caller telemetry history in cg_caller_profiles
+// so control-plane restarts preserve active hours, request counts, and 24h content-safety hits.
+type PersistedCallerState struct {
+	CallerID            string           `json:"caller_id"`
+	CallerDisplay       string           `json:"caller_display,omitempty"`
+	UserID              int64            `json:"user_id,omitempty"`
+	Username            string           `json:"username,omitempty"`
+	UserGroup           string           `json:"user_group,omitempty"`
+	TokenNames          []string         `json:"token_names,omitempty"`
+	ActiveNodes         []string         `json:"active_nodes,omitempty"`
+	LastClient          string           `json:"last_client,omitempty"`
+	LastIP              string           `json:"last_ip,omitempty"`
+	LastSeenMs          int64            `json:"last_seen_ms"`
+	TotalRequests       int64            `json:"total_requests"`
+	BlockedCount        int64            `json:"blocked_count"`
+	ActiveHours         []int64          `json:"active_hours,omitempty"`
+	DeviceIDs24h        map[string]int64 `json:"device_ids_24h,omitempty"`
+	ContentFilterHitsMs []int64          `json:"content_filter_hits_ms,omitempty"`
+	ContentFilterBanMs  []int64          `json:"content_filter_ban_ms,omitempty"`
+	RiskScore           int              `json:"risk_score,omitempty"`
+	RiskLevel           string           `json:"risk_level,omitempty"`
+	RiskTags            []string         `json:"risk_tags,omitempty"`
+}
+
+// SaveCallerProfileState upserts a caller's restart-durable state into cg_caller_profiles.
+func (s *Store) SaveCallerProfileState(ctx context.Context, st PersistedCallerState) error {
+	if s == nil || s.db == nil || strings.TrimSpace(st.CallerID) == "" {
+		return nil
+	}
+	raw, errEnc := json.Marshal(st)
+	if errEnc != nil {
+		return errEnc
+	}
+	updatedAt := st.LastSeenMs
+	if updatedAt <= 0 {
+		updatedAt = time.Now().UnixMilli()
+	}
+	q := s.rebind(`INSERT INTO cg_caller_profiles (caller_id, user_id, username, profile_json, risk_score, risk_level, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT (caller_id) DO UPDATE SET
+			user_id = EXCLUDED.user_id,
+			username = EXCLUDED.username,
+			profile_json = EXCLUDED.profile_json,
+			risk_score = EXCLUDED.risk_score,
+			risk_level = EXCLUDED.risk_level,
+			updated_at = EXCLUDED.updated_at`)
+	_, err := s.db.ExecContext(ctx, q,
+		st.CallerID, st.UserID, st.Username, string(raw), st.RiskScore, st.RiskLevel, updatedAt,
+	)
+	return err
+}
+
+// ListCallerProfileStates loads recent caller states from cg_caller_profiles on startup.
+func (s *Store) ListCallerProfileStates(ctx context.Context, sinceMs int64, limit int) ([]PersistedCallerState, error) {
+	if s == nil || s.db == nil {
+		return nil, nil
+	}
+	if limit <= 0 || limit > 5000 {
+		limit = 2000
+	}
+	q := s.rebind(`SELECT profile_json FROM cg_caller_profiles WHERE updated_at >= ? ORDER BY updated_at DESC LIMIT ?`)
+	rows, errQuery := s.db.QueryContext(ctx, q, sinceMs, limit)
+	if errQuery != nil {
+		return nil, errQuery
+	}
+	defer func() { _ = rows.Close() }()
+
+	out := make([]PersistedCallerState, 0, 64)
+	for rows.Next() {
+		var raw string
+		if rows.Scan(&raw) != nil {
+			continue
+		}
+		var st PersistedCallerState
+		if json.Unmarshal([]byte(raw), &st) == nil && st.CallerID != "" {
+			out = append(out, st)
+		}
+	}
+	return out, nil
+}
+
+// DeleteCallerProfileState deletes a caller's persisted profile row (used by admin reset).
+func (s *Store) DeleteCallerProfileState(ctx context.Context, callerID string) error {
+	if s == nil || s.db == nil || strings.TrimSpace(callerID) == "" {
+		return nil
+	}
+	_, err := s.db.ExecContext(ctx, s.rebind(`DELETE FROM cg_caller_profiles WHERE caller_id = ?`), strings.TrimSpace(callerID))
+	return err
+}
+
 // SaveCallerProfileSnapshot upserts a caller profile snapshot for restart durability.
 func (s *Store) SaveCallerProfileSnapshot(ctx context.Context, snap CallerProfileView) error {
 	raw, errEnc := json.Marshal(snap)

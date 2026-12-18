@@ -25,12 +25,17 @@ func BuildPayload(evt alert.Event) ([]byte, error) {
 			templateColor = "orange"
 			titlePrefix = "高危降级避让告警"
 		}
+		var md string
 		if evt.Action == "test_alert" {
 			templateColor = "blue"
 			titlePrefix = "Webhook 连通性测试"
-		}
-		var md string
-		if evt.Action == "node_offline" || evt.Action == "node_recovered" {
+			md = fmt.Sprintf(
+				"**状态**: Webhook 连通性正常\n**版本**: `v%s`\n**说明**: %s\n**时间 (UTC)**: `%s`",
+				config.PluginVersion,
+				config.FallbackText(evt.Reason, "Client Guard 告警通知测试消息"),
+				evt.Timestamp.Format(time.RFC3339),
+			)
+		} else if evt.Action == "node_offline" || evt.Action == "node_recovered" {
 			if evt.Action == "node_offline" {
 				templateColor = "red"
 				titlePrefix = "CPA 节点失联离线告警"
@@ -82,6 +87,23 @@ func BuildPayload(evt alert.Event) ([]byte, error) {
 				evt.StatusCode,
 				config.FallbackText(evt.TraceID, "-"),
 				isoText,
+				config.FallbackText(evt.Reason, "-"),
+				evt.Timestamp.Format(time.RFC3339),
+			)
+		} else if evt.Action == "caller_inspection_alert" {
+			templateColor = "orange"
+			titlePrefix = "用户异常巡检提醒（仅提醒，未自动封禁）"
+			tagsStr := "-"
+			if len(evt.RiskTags) > 0 {
+				tagsStr = strings.Join(evt.RiskTags, ", ")
+			}
+			md = fmt.Sprintf(
+				"**用户 / 调用方**: `%s` (`%s`)\n**触发巡检项**: `%s`\n**实测特征**: 10m 网段 `%d` · 24h 设备 `%d` · 缓存命中 `%.1f%%`\n**来源 IP**: `%s`\n**说明**: %s\n**建议操作**: 系统未自动封禁，请到控制台查看该用户日志确认后再决定是否手动封禁。\n**时间 (UTC)**: `%s`",
+				config.FallbackText(evt.CallerDisplay, "-"),
+				config.FallbackText(evt.CallerID, "-"),
+				tagsStr,
+				evt.ActiveSubnets, evt.DeviceIDs24h, evt.CacheHitRatio*100,
+				config.FallbackText(evt.ClientIP, "-"),
 				config.FallbackText(evt.Reason, "-"),
 				evt.Timestamp.Format(time.RFC3339),
 			)
