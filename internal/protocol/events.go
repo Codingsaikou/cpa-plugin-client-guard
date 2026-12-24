@@ -64,6 +64,7 @@ type TelemetryEvent struct {
 	StatusCode      int    `json:"status_code,omitempty"`
 	Outcome         string `json:"outcome,omitempty"`
 	ErrorSummary    string `json:"error_summary,omitempty"`
+	TriggerQuery    string `json:"trigger_query,omitempty"` // populated ONLY on upstream content-safety refusal completions (truncated <=500 runes)
 	LocalRejected   bool   `json:"local_rejected,omitempty"`
 
 	// Passive token billing signals from CPA UsagePlugin.

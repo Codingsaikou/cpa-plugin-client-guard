@@ -727,10 +727,11 @@ func (s *Service) ListIncidents(ctx context.Context, category string, limit int)
 }
 
 func (s *Service) enrichIncidents(list []upstream.Incident) {
-	if s.enricher == nil {
-		return
-	}
 	for i := range list {
+		list[i].ErrorSummary = upstream.SanitizeErrorSummary(list[i].ErrorSummary)
+		if s.enricher == nil {
+			continue
+		}
 		cid := strings.TrimSpace(list[i].CallerID)
 		if cid == "" || cid == "anonymous" {
 			continue
@@ -863,5 +864,12 @@ func (s *Service) Overview() OverviewPayload {
 		EnricherError:    enErr,
 		NewAPIConfigured: s.newapi.Configured(),
 		TrustProxyAuth:   s.cfg.TrustProxyAuth,
+	}
+}
+
+// SetAlertSendOverrideForTest hooks outbound webhook delivery for cross-package integration tests.
+func (s *Service) SetAlertSendOverrideForTest(fn func(ctx context.Context, webhookURL string, payload []byte) (int, error)) {
+	if s != nil && s.alerts != nil {
+		s.alerts.SendOverride = fn
 	}
 }

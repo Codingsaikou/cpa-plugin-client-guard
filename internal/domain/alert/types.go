@@ -35,6 +35,7 @@ type Event struct {
 	UpstreamModel      string
 	AutoIsolated       bool
 	AutoBanStatus      string
+	TriggerQuery       string
 	Quota5hPct         *float64
 	Quota5hResetAt     *time.Time
 	Quota7dPct         *float64

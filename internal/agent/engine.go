@@ -68,6 +68,7 @@ type pendingReq struct {
 	targetAuthID   string
 	targetAuthType string
 	upstreamModel  string
+	lastUserQuery  string // ephemeral in-memory only; attached to telemetry ONLY if upstream returns content-safety refusal
 	localRejected  bool
 }
 
@@ -280,6 +281,7 @@ func (e *Engine) EvaluateBeforeAuth(req InterceptRequest) InterceptOutcome {
 		signals:        sig,
 		requestedModel: req.RequestedModel,
 		sourceFormat:   req.SourceFormat,
+		lastUserQuery:  ExtractLastUserQuery(req.SourceFormat, req.Body, maxTriggerQueryRunes),
 	}
 
 	// 1. O(1) blacklist enforcement: cluster snapshot + 0ms local pre-ban bridge.
@@ -614,6 +616,16 @@ func (e *Engine) HandleRequestComplete(req CompletionRequest) {
 		}
 		if ev.RequestedModel == "" {
 			ev.RequestedModel = st.requestedModel
+		}
+
+		// Privacy-preserving evidence capture: attach the ephemeral last user prompt
+		// ONLY when upstream returns a content-safety / Usage Policy refusal.
+		// Normal requests and all other errors never ship or persist user prompts.
+		if isContentFilterRefusal(req.Error, snap) {
+			urgent = true
+			if st.lastUserQuery != "" {
+				ev.TriggerQuery = st.lastUserQuery
+			}
 		}
 
 		// 0ms local pre-ban bridge on deterministic high-risk content-safety refusals so

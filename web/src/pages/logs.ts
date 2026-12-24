@@ -242,6 +242,18 @@ function openEventDrawer(ev: TelemetryEvent, nav: NavActions): void {
         : ''
     }
 
+    ${
+      ev.trigger_query
+        ? `<div class="text-detail-box danger">
+            <div class="text-detail-head">
+              <span>触发内容安全的用户提问（≤500字 · 仅拒答时留证）</span>
+              <button type="button" class="btn btn-sm" id="copyEvQueryBtn">一键复制</button>
+            </div>
+            <pre class="text-detail-pre">${esc(ev.trigger_query)}</pre>
+          </div>`
+        : ''
+    }
+
     <div class="kv-grid" style="margin-bottom:14px;">
       <div class="kv-item"><span>调用方</span><strong>${esc(who.primary)}${who.secondary ? ` <span class="mono" style="font-size:11.5px;color:var(--text-3);">(${esc(who.secondary)})</span>` : ''}</strong></div>
       <div class="kv-item"><span>CPA 节点</span><strong class="mono">${esc(ev.node_id)}</strong></div>
@@ -278,6 +290,13 @@ function openEventDrawer(ev: TelemetryEvent, nav: NavActions): void {
     copyReasonBtn.onclick = async () => {
       const ok = await copyToClipboard(fullReason);
       toast(ok ? '已复制完整原因全文' : '复制失败', ok ? 'ok' : 'warn');
+    };
+  }
+  const copyQueryBtn = document.getElementById('copyEvQueryBtn');
+  if (copyQueryBtn) {
+    copyQueryBtn.onclick = async () => {
+      const ok = await copyToClipboard(ev.trigger_query || '');
+      toast(ok ? '已复制触发提问内容' : '复制失败', ok ? 'ok' : 'warn');
     };
   }
   const copyJsonBtn = document.getElementById('copyEvJsonBtn');

@@ -40,6 +40,7 @@ type CompletionInput struct {
 	KeyLabel       string
 	ClientIP       string
 	DetectedClient config.ClientType
+	TriggerQuery   string
 }
 
 // Incident captures one upstream failure attributed to its downstream caller and selected credential.
@@ -63,6 +64,7 @@ type Incident struct {
 	ClientIP       string            `json:"client_ip,omitempty"`
 	DetectedClient config.ClientType `json:"detected_client,omitempty"`
 	ErrorSummary   string            `json:"error_summary"`
+	TriggerQuery   string            `json:"trigger_query,omitempty"`
 	AutoIsolated   bool              `json:"auto_isolated,omitempty"`
 }
 
@@ -142,6 +144,15 @@ func ClassifyFailure(cfg *config.CompiledConfig, statusCode int, authType, errMs
 	return CategoryOther
 }
 
+// IsContentFilterError reports whether errMsg matches built-in upstream content-safety refusal patterns.
+func IsContentFilterError(errMsg string) bool {
+	errLower := strings.ToLower(strings.TrimSpace(errMsg))
+	if errLower == "" {
+		return false
+	}
+	return isContentFilterError(errLower)
+}
+
 func isContentFilterError(errLower string) bool {
 	for _, kw := range []string{
 		"claude refusal",
@@ -198,6 +209,11 @@ func (m *Monitor) Record(cfg *config.CompiledConfig, nodeID string, in Completio
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
+	triggerQuery := ""
+	if category == CategoryContentFilter {
+		triggerQuery = truncateTriggerQuery(in.TriggerQuery)
+	}
+
 	m.nextID++
 	inc := Incident{
 		ID:             m.nextID,
@@ -218,7 +234,8 @@ func (m *Monitor) Record(cfg *config.CompiledConfig, nodeID string, in Completio
 		KeyLabel:       in.KeyLabel,
 		ClientIP:       in.ClientIP,
 		DetectedClient: in.DetectedClient,
-		ErrorSummary:   truncateErrorSummary(in.Error, in.StatusCode, in.Outcome),
+		ErrorSummary:   truncateErrorSummary(SanitizeErrorSummary(in.Error), in.StatusCode, in.Outcome),
+		TriggerQuery:   triggerQuery,
 	}
 
 	m.totalErrors++

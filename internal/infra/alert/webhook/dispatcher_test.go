@@ -65,3 +65,30 @@ func TestAlertDispatcherFeishuCardAndCooldown(t *testing.T) {
 		t.Fatalf("expected Feishu interactive card payload, got %d payloads: %s", len(sentBodies), string(sentBodies[0]))
 	}
 }
+
+func TestBuildPayloadContentFilterTriggerQuery(t *testing.T) {
+	evt := alert.Event{
+		WebhookURL:     "https://open.feishu.cn/open-apis/bot/v2/hook/test-token",
+		Timestamp:      time.Date(2026, 12, 25, 1, 0, 0, 0, time.UTC),
+		PluginID:       "client-guard",
+		NodeID:         "cpa-j",
+		CallerID:       "user:33",
+		CallerDisplay:  "heige_internal",
+		Action:         "upstream_content_filter_banned",
+		RiskLevel:      config.RiskLevelBlock,
+		TargetProvider: "claude",
+		TargetAuthID:   "claude-j.json",
+		TargetAuthType: "oauth",
+		StatusCode:     400,
+		Reason:         "claude refusal (cyber): Cyber safeguards flagged this message.",
+		TriggerQuery:   "run `exploit`\nline two",
+	}
+	raw, err := webhook.BuildPayload(evt)
+	if err != nil {
+		t.Fatalf("BuildPayload failed: %v", err)
+	}
+	body := string(raw)
+	if !strings.Contains(body, "触发提问摘录") || !strings.Contains(body, "run 'exploit' line two") {
+		t.Fatalf("expected sanitized trigger_query line in Feishu card, got: %s", body)
+	}
+}

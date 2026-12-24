@@ -5,7 +5,7 @@ type ClientType string
 
 const (
 	PluginDisplayName = "client-guard"
-	PluginVersion     = "3.5.0"
+	PluginVersion     = "3.6.0"
 
 	ClientClaudeCode ClientType = "claude-code"
 	ClientCodex      ClientType = "codex"

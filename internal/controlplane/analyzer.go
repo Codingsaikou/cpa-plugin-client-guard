@@ -101,25 +101,34 @@ type clusterProfile struct {
 	dirty                bool
 }
 
+const (
+	transientAlertWindow   = 5 * time.Minute
+	transientAlertMinCount = 5
+	transientAlertMinSpan  = 90 * time.Second
+	maxTransientAlertKeys  = 2048
+	maxTransientTimestamps = 512
+)
+
 // Analyzer aggregates telemetry events across all CPA nodes into unified caller monitoring profiles
 // and upstream OAuth incident attributions.
 type Analyzer struct {
-	mu             sync.RWMutex
-	nowFunc        func() time.Time
-	profiles       map[string]*clusterProfile
-	authHealth     map[string]*oauthAuthHealthState
-	reqToCaller    map[string]string // req_id/trace_id -> canonical callerID
-	byClient       map[string]int64
-	totalEvents    int64
-	totalReqs      int64
-	totalBlocked   int64
-	totalAudited   int64
-	totalFallbk    int64
-	dcCIDRs        []*net.IPNet
-	whitelist      map[string]struct{}
-	overlapSeconds int
-	quotaGuardCfg  protocol.OAuthQuotaGuardConfig
-	upMonitor      *upstream.Monitor
+	mu              sync.RWMutex
+	nowFunc         func() time.Time
+	profiles        map[string]*clusterProfile
+	authHealth      map[string]*oauthAuthHealthState
+	reqToCaller     map[string]string // req_id/trace_id -> canonical callerID
+	transientErrWin map[string][]time.Time
+	byClient        map[string]int64
+	totalEvents     int64
+	totalReqs       int64
+	totalBlocked    int64
+	totalAudited    int64
+	totalFallbk     int64
+	dcCIDRs         []*net.IPNet
+	whitelist       map[string]struct{}
+	overlapSeconds  int
+	quotaGuardCfg   protocol.OAuthQuotaGuardConfig
+	upMonitor       *upstream.Monitor
 }
 
 func NewAnalyzer(nowFunc func() time.Time) *Analyzer {
@@ -127,14 +136,15 @@ func NewAnalyzer(nowFunc func() time.Time) *Analyzer {
 		nowFunc = time.Now
 	}
 	return &Analyzer{
-		nowFunc:        nowFunc,
-		profiles:       make(map[string]*clusterProfile),
-		authHealth:     make(map[string]*oauthAuthHealthState),
-		reqToCaller:    make(map[string]string),
-		byClient:       make(map[string]int64),
-		whitelist:      make(map[string]struct{}),
-		overlapSeconds: 60,
-		upMonitor:      upstream.NewMonitor(nowFunc),
+		nowFunc:         nowFunc,
+		profiles:        make(map[string]*clusterProfile),
+		authHealth:      make(map[string]*oauthAuthHealthState),
+		reqToCaller:     make(map[string]string),
+		transientErrWin: make(map[string][]time.Time),
+		byClient:        make(map[string]int64),
+		whitelist:       make(map[string]struct{}),
+		overlapSeconds:  60,
+		upMonitor:       upstream.NewMonitor(nowFunc),
 	}
 }
 
@@ -283,7 +293,7 @@ func (a *Analyzer) ProcessEvent(ev protocol.TelemetryEvent, pol protocol.PolicyC
 		}
 
 	case protocol.EventKindCompletion:
-		if !ev.LocalRejected && !isLocalPluginTermination(ev.ErrorSummary) && ev.StatusCode >= 400 && pol.UpstreamMonitor.Enabled {
+		if !ev.LocalRejected && !isLocalPluginTermination(ev.ErrorSummary) && (ev.StatusCode >= 400 || upstream.IsContentFilterError(ev.ErrorSummary)) && pol.UpstreamMonitor.Enabled {
 			compiledMock := &config.CompiledConfig{
 				Raw: config.PluginConfig{
 					GlobalMode:      pol.GlobalMode,
@@ -306,6 +316,7 @@ func (a *Analyzer) ProcessEvent(ev protocol.TelemetryEvent, pol protocol.PolicyC
 				KeyMask:        ev.CallerDisplay,
 				ClientIP:       ev.ClientIP,
 				DetectedClient: ev.DetectedClient,
+				TriggerQuery:   ev.TriggerQuery,
 			})
 			shouldIsolate := pol.UpstreamMonitor.AutoIsolateEnabled &&
 				(inc.Category == upstream.CategoryPoison || thresholdTriggered) &&
@@ -409,6 +420,8 @@ func (a *Analyzer) ProcessEvent(ev protocol.TelemetryEvent, pol protocol.PolicyC
 				evAudit.EffectiveAction = "upstream_error"
 			}
 			evAudit.Reason = inc.ErrorSummary
+			evAudit.ErrorSummary = inc.ErrorSummary
+			evAudit.TriggerQuery = inc.TriggerQuery
 			out.AuditEvent = &evAudit
 
 			if contentFilterAutoBanned && (pol.UpstreamMonitor.AlertOnPoison || pol.Alerting.Enabled) {
@@ -432,6 +445,7 @@ func (a *Analyzer) ProcessEvent(ev protocol.TelemetryEvent, pol protocol.PolicyC
 					UpstreamModel:  inc.UpstreamModel,
 					AutoIsolated:   true,
 					AutoBanStatus:  cfBanStatus,
+					TriggerQuery:   inc.TriggerQuery,
 					Reason:         fmt.Sprintf("用户触发高危内容安全拒答 [%s]（24h 命中 %d 次，%s/%s HTTP %d）: %s", matchedCFKeyword, cfBanHitCount, inc.TargetProvider, inc.TargetAuthID, inc.StatusCode, inc.ErrorSummary),
 				}
 			} else if pol.UpstreamMonitor.AlertOnPoison {
@@ -481,17 +495,10 @@ func (a *Analyzer) ProcessEvent(ev protocol.TelemetryEvent, pol protocol.PolicyC
 						StatusCode:     inc.StatusCode,
 						UpstreamModel:  inc.UpstreamModel,
 						AutoIsolated:   shouldIsolate,
+						TriggerQuery:   inc.TriggerQuery,
 						Reason:         fmt.Sprintf("用户触发上游内容安全/Usage Policy 审查 (%s/%s HTTP %d): %s", inc.TargetProvider, inc.TargetAuthID, inc.StatusCode, inc.ErrorSummary),
 					}
-				} else {
-					actionName := "upstream_error"
-					riskLevel := config.RiskLevelDegrade
-					score := 70
-					if isProxyOrTransportFailure(inc.ErrorSummary) {
-						actionName = "upstream_proxy_error"
-						riskLevel = config.RiskLevelBlock
-						score = 95
-					}
+				} else if isProxyOrTransportFailure(inc.ErrorSummary) {
 					out.AlertEvent = &alert.Event{
 						Timestamp:      inc.Timestamp,
 						PluginID:       config.PluginDisplayName,
@@ -500,10 +507,59 @@ func (a *Analyzer) ProcessEvent(ev protocol.TelemetryEvent, pol protocol.PolicyC
 						CallerDisplay:  nonEmpty(meta.Username, ev.CallerDisplay, canonicalID),
 						ClientIP:       ev.ClientIP,
 						DetectedClient: string(ev.DetectedClient),
-						RiskScore:      score,
-						RiskLevel:      riskLevel,
+						RiskScore:      95,
+						RiskLevel:      config.RiskLevelBlock,
 						RiskTags:       []string{"upstream_" + inc.Category},
-						Action:         actionName,
+						Action:         "upstream_proxy_error",
+						TargetProvider: inc.TargetProvider,
+						TargetAuthID:   inc.TargetAuthID,
+						TargetAuthType: inc.TargetAuthType,
+						TraceID:        ev.TraceID,
+						StatusCode:     inc.StatusCode,
+						UpstreamModel:  inc.UpstreamModel,
+						AutoIsolated:   shouldIsolate,
+						Reason:         fmt.Sprintf("上游渠道 %s/%s (%s) 代理/链路故障 HTTP %d [%s]: %s", inc.TargetProvider, inc.TargetAuthID, inc.TargetAuthType, inc.StatusCode, inc.Category, inc.ErrorSummary),
+					}
+				} else if isTransientUpstreamError(inc) {
+					// Transient upstream hiccups (5xx/408/stream closed/overloaded/short CPA cooldown auth_unavailable)
+					// are always recorded to dashboard & audit logs, but only alert Feishu when failures persist
+					// (>=5 times spanning >=90s within 5 minutes) for the same node + credential/provider.
+					if sustained, cnt, span := a.recordTransientErrorLocked(ev.NodeID, inc.TargetAuthID, inc.TargetProvider, now); sustained {
+						out.AlertEvent = &alert.Event{
+							Timestamp:      inc.Timestamp,
+							PluginID:       config.PluginDisplayName,
+							NodeID:         ev.NodeID,
+							CallerID:       canonicalID,
+							CallerDisplay:  nonEmpty(meta.Username, ev.CallerDisplay, canonicalID),
+							ClientIP:       ev.ClientIP,
+							DetectedClient: string(ev.DetectedClient),
+							RiskScore:      75,
+							RiskLevel:      config.RiskLevelDegrade,
+							RiskTags:       []string{"upstream_" + inc.Category},
+							Action:         "upstream_error",
+							TargetProvider: inc.TargetProvider,
+							TargetAuthID:   inc.TargetAuthID,
+							TargetAuthType: inc.TargetAuthType,
+							TraceID:        ev.TraceID,
+							StatusCode:     inc.StatusCode,
+							UpstreamModel:  inc.UpstreamModel,
+							AutoIsolated:   shouldIsolate,
+							Reason:         fmt.Sprintf("上游渠道 %s/%s (%s) 持续异常（近 5 分钟已失败 %d 次，持续 %ds，最新 HTTP %d [%s]）: %s", inc.TargetProvider, nonEmpty(inc.TargetAuthID, "-"), nonEmpty(inc.TargetAuthType, "-"), cnt, int(span.Seconds()), inc.StatusCode, inc.Category, inc.ErrorSummary),
+						}
+					}
+				} else {
+					out.AlertEvent = &alert.Event{
+						Timestamp:      inc.Timestamp,
+						PluginID:       config.PluginDisplayName,
+						NodeID:         ev.NodeID,
+						CallerID:       canonicalID,
+						CallerDisplay:  nonEmpty(meta.Username, ev.CallerDisplay, canonicalID),
+						ClientIP:       ev.ClientIP,
+						DetectedClient: string(ev.DetectedClient),
+						RiskScore:      70,
+						RiskLevel:      config.RiskLevelDegrade,
+						RiskTags:       []string{"upstream_" + inc.Category},
+						Action:         "upstream_error",
 						TargetProvider: inc.TargetProvider,
 						TargetAuthID:   inc.TargetAuthID,
 						TargetAuthType: inc.TargetAuthType,
@@ -1207,6 +1263,62 @@ func isProxyOrTransportFailure(errSummary string) bool {
 		}
 	}
 	return false
+}
+
+// isTransientUpstreamError identifies non-proxy transient upstream hiccups (5xx, 408 timeout,
+// mid-stream disconnects, upstream overload, or short CPA cooldown auth_unavailable bursts)
+// that should be recorded to dashboards immediately while debouncing Feishu alerts.
+func isTransientUpstreamError(inc upstream.Incident) bool {
+	if inc.Category == upstream.CategoryServer5xx || inc.StatusCode == 408 {
+		return true
+	}
+	s := strings.ToLower(inc.ErrorSummary)
+	for _, kw := range []string{
+		"auth_unavailable",
+		"upstream stream closed",
+		"stream disconnected",
+		"server_is_overloaded",
+		"overloaded_error",
+		"bad gateway",
+		"gateway time-out",
+		"gateway timeout",
+		"service unavailable",
+		"internal server error",
+		"request timeout",
+		"connection reset by peer",
+		"broken pipe",
+	} {
+		if strings.Contains(s, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+func (a *Analyzer) recordTransientErrorLocked(nodeID, authID, provider string, now time.Time) (sustained bool, count int, span time.Duration) {
+	key := strings.TrimSpace(nodeID) + "|" + nonEmpty(authID, provider, "unknown")
+	if len(a.transientErrWin) >= maxTransientAlertKeys {
+		for k, times := range a.transientErrWin {
+			if len(times) == 0 || now.Sub(times[len(times)-1]) > transientAlertWindow {
+				delete(a.transientErrWin, k)
+			}
+		}
+	}
+	win := pruneWindow(a.transientErrWin[key], now, transientAlertWindow)
+	win = append(win, now)
+	if len(win) > maxTransientTimestamps {
+		// Preserve the oldest in-window timestamp so span calculation stays accurate during floods.
+		compacted := make([]time.Time, 0, maxTransientTimestamps)
+		compacted = append(compacted, win[0])
+		compacted = append(compacted, win[len(win)-(maxTransientTimestamps-1):]...)
+		win = compacted
+	}
+	a.transientErrWin[key] = win
+	count = len(win)
+	if count >= 2 {
+		span = win[count-1].Sub(win[0])
+	}
+	return count >= transientAlertMinCount && span >= transientAlertMinSpan, count, span
 }
 
 func nonEmpty(vals ...string) string {

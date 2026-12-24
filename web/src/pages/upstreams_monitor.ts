@@ -42,7 +42,7 @@ function getFilteredIncidents(): UpstreamIncident[] {
   return allIncidents.filter((inc) => {
     if (iCat && inc.category !== iCat) return false;
     if (iQuery) {
-      const hay = `${inc.node_id} ${inc.target_provider || ''} ${inc.target_auth_id || ''} ${inc.caller_id || ''} ${inc.key_mask || ''} ${inc.error_summary || ''} ${inc.upstream_model || ''}`.toLowerCase();
+      const hay = `${inc.node_id} ${inc.target_provider || ''} ${inc.target_auth_id || ''} ${inc.caller_id || ''} ${inc.key_mask || ''} ${inc.error_summary || ''} ${inc.trigger_query || ''} ${inc.upstream_model || ''}`.toLowerCase();
       if (!hay.includes(iQuery)) return false;
     }
     return true;
@@ -481,6 +481,18 @@ function openIncidentDrawer(inc: UpstreamIncident, nav: NavActions): void {
       <pre class="text-detail-pre">${esc(inc.error_summary || '—')}</pre>
     </div>
 
+    ${
+      inc.trigger_query
+        ? `<div class="text-detail-box danger">
+            <div class="text-detail-head">
+              <span>触发内容安全的用户提问（≤500字 · 仅拒答时留证）</span>
+              <button type="button" class="btn btn-sm" id="copyIncQueryBtn">一键复制</button>
+            </div>
+            <pre class="text-detail-pre">${esc(inc.trigger_query)}</pre>
+          </div>`
+        : ''
+    }
+
     <div class="kv-grid" style="margin-bottom:14px;">
       <div class="kv-item"><span>触发用户</span><strong>${esc(who.primary)}${who.secondary ? ` <span class="mono" style="font-size:11.5px;color:var(--text-3);">(${esc(who.secondary)})</span>` : ''}</strong></div>
       <div class="kv-item"><span>CPA 节点</span><strong class="mono">${esc(inc.node_id)}</strong></div>
@@ -511,6 +523,13 @@ function openIncidentDrawer(inc: UpstreamIncident, nav: NavActions): void {
     copyBtn.onclick = async () => {
       const ok = await copyToClipboard(inc.error_summary || '');
       toast(ok ? '已复制完整错误原文' : '复制失败，请手动选中复制', ok ? 'ok' : 'warn');
+    };
+  }
+  const copyQueryBtn = document.getElementById('copyIncQueryBtn');
+  if (copyQueryBtn) {
+    copyQueryBtn.onclick = async () => {
+      const ok = await copyToClipboard(inc.trigger_query || '');
+      toast(ok ? '已复制触发提问内容' : '复制失败，请手动选中复制', ok ? 'ok' : 'warn');
     };
   }
   const goRiskBtn = document.getElementById('incGoRiskBtn');

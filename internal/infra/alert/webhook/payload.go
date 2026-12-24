@@ -114,8 +114,12 @@ func BuildPayload(evt alert.Event) ([]byte, error) {
 			} else if evt.AutoIsolated {
 				isoText = "已触发自动临时隔离并全集群广播"
 			}
+			queryLine := ""
+			if q := formatFeishuTriggerQuery(evt.TriggerQuery, 220); q != "" {
+				queryLine = fmt.Sprintf("\n**触发提问摘录**: %s", q)
+			}
 			md = fmt.Sprintf(
-				"**节点**: `%s`\n**上游凭证**: `%s` (`%s` / `%s`)\n**触发用户**: `%s` (`%s`)\n**客户端与来源 IP**: `%s` · `%s`\n**模型 / HTTP 状态 / TraceID**: `%s` · `HTTP %d` · `%s`\n**自动处置结果**: %s\n**上游报错摘要**: %s\n**时间 (UTC)**: `%s`",
+				"**节点**: `%s`\n**上游凭证**: `%s` (`%s` / `%s`)\n**触发用户**: `%s` (`%s`)\n**客户端与来源 IP**: `%s` · `%s`\n**模型 / HTTP 状态 / TraceID**: `%s` · `HTTP %d` · `%s`\n**自动处置结果**: %s\n**上游报错摘要**: %s%s\n**时间 (UTC)**: `%s`",
 				config.FallbackText(evt.NodeID, "-"),
 				config.FallbackText(evt.TargetAuthID, "-"),
 				config.FallbackText(evt.TargetProvider, "-"),
@@ -129,6 +133,7 @@ func BuildPayload(evt alert.Event) ([]byte, error) {
 				config.FallbackText(evt.TraceID, "-"),
 				isoText,
 				config.FallbackText(evt.Reason, "-"),
+				queryLine,
 				evt.Timestamp.Format(time.RFC3339),
 			)
 		} else if evt.Action == "caller_inspection_alert" {
@@ -237,6 +242,9 @@ func BuildPayload(evt alert.Event) ([]byte, error) {
 	if strings.TrimSpace(evt.AutoBanStatus) != "" {
 		generic["auto_ban_status"] = strings.TrimSpace(evt.AutoBanStatus)
 	}
+	if strings.TrimSpace(evt.TriggerQuery) != "" {
+		generic["trigger_query"] = strings.TrimSpace(evt.TriggerQuery)
+	}
 	if evt.Quota5hPct != nil {
 		generic["quota_5h_pct"] = *evt.Quota5hPct
 	}
@@ -286,4 +294,18 @@ func formatQuotaRemain(d time.Duration) string {
 		return fmt.Sprintf("%dh", hours)
 	}
 	return fmt.Sprintf("%dh%dm", hours, mins)
+}
+
+func formatFeishuTriggerQuery(raw string, maxRunes int) string {
+	s := strings.TrimSpace(strings.ReplaceAll(strings.ReplaceAll(raw, "\r", " "), "\n", " "))
+	if s == "" {
+		return ""
+	}
+	// Neutralize inline code ticks so user text never breaks lark_md card formatting.
+	s = strings.ReplaceAll(s, "`", "'")
+	runes := []rune(s)
+	if len(runes) > maxRunes {
+		s = strings.TrimSpace(string(runes[:maxRunes])) + "..."
+	}
+	return s
 }

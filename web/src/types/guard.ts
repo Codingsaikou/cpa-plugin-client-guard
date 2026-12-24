@@ -291,6 +291,7 @@ export interface UpstreamIncident {
   client_ip?: string;
   detected_client?: string;
   error_summary: string;
+  trigger_query?: string;
   auto_isolated?: boolean;
 }
 
@@ -316,6 +317,7 @@ export interface TelemetryEvent {
   reason?: string;
   status_code?: number;
   error_summary?: string;
+  trigger_query?: string;
 }
 
 export interface AuditEventPage {
