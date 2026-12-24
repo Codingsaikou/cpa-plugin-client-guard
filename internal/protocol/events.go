@@ -67,11 +67,12 @@ type TelemetryEvent struct {
 	LocalRejected   bool   `json:"local_rejected,omitempty"`
 
 	// Passive token billing signals from CPA UsagePlugin.
-	InputTokens    int64 `json:"input_tokens,omitempty"`
-	OutputTokens   int64 `json:"output_tokens,omitempty"`
-	CacheRead      int64 `json:"cache_read,omitempty"`
-	CacheCreation  int64 `json:"cache_creation,omitempty"`
-	CacheInclusive bool  `json:"cache_inclusive,omitempty"` // true when InputTokens already includes CacheRead (e.g. OpenAI/Codex cached_tokens)
+	InputTokens    int64             `json:"input_tokens,omitempty"`
+	OutputTokens   int64             `json:"output_tokens,omitempty"`
+	CacheRead      int64             `json:"cache_read,omitempty"`
+	CacheCreation  int64             `json:"cache_creation,omitempty"`
+	CacheInclusive bool              `json:"cache_inclusive,omitempty"` // true when InputTokens already includes CacheRead (e.g. OpenAI/Codex cached_tokens)
+	Quota          *QuotaObservation `json:"quota,omitempty"`           // passive 5h/7d official OAuth quota parsed from upstream response headers
 }
 
 // IngestResponse acknowledges a batch of telemetry events from an agent.

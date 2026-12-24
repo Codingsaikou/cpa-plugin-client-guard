@@ -28,6 +28,7 @@ const (
 // HostGateway is the minimal CPA host callback contract needed by the thin agent.
 type HostGateway interface {
 	GetAuthRuntime(authIndex string) (*pluginapi.HostAuthFileEntry, error)
+	ListAuthFiles() ([]pluginapi.HostAuthFileEntry, error)
 	Log(callbackID, level, message string, fields map[string]any)
 }
 
@@ -88,6 +89,7 @@ type Engine struct {
 	snap         atomic.Pointer[CompiledSnapshot]
 	leases       *OAuthLeasePool
 	modelLimiter *ModelLimiter
+	quotaTracker *OAuthQuotaTracker
 
 	shipperMu sync.Mutex
 	shipper   *Shipper
@@ -97,6 +99,13 @@ type Engine struct {
 
 	authMu    sync.RWMutex
 	authCache map[string]cachedAuthMeta
+
+	authListMu  sync.RWMutex
+	authList    []pluginapi.HostAuthFileEntry
+	authListExp time.Time
+
+	quotaAuditMu   sync.Mutex
+	quotaAuditLast map[string]time.Time
 
 	totalRequests  atomic.Int64
 	totalBlocked   atomic.Int64
@@ -110,13 +119,15 @@ func NewEngine(host HostGateway, nowFunc func() time.Time) *Engine {
 	}
 	now := nowFunc()
 	e := &Engine{
-		startedAt:    now,
-		nowFunc:      nowFunc,
-		host:         host,
-		leases:       NewOAuthLeasePool(nowFunc),
-		modelLimiter: NewModelLimiter(nowFunc),
-		reqCache:     make(map[string]*pendingReq),
-		authCache:    make(map[string]cachedAuthMeta),
+		startedAt:      now,
+		nowFunc:        nowFunc,
+		host:           host,
+		leases:         NewOAuthLeasePool(nowFunc),
+		modelLimiter:   NewModelLimiter(nowFunc),
+		quotaTracker:   NewOAuthQuotaTracker(),
+		reqCache:       make(map[string]*pendingReq),
+		authCache:      make(map[string]cachedAuthMeta),
+		quotaAuditLast: make(map[string]time.Time),
 	}
 	e.pluginID.Store(config.PluginDisplayName)
 	defCfg := DefaultAgentConfig()
@@ -405,6 +416,48 @@ func (e *Engine) EvaluateAfterAuth(req InterceptRequest) InterceptOutcome {
 		}
 	}
 
+	// 2.5. Account-level passive official OAuth quota protection (5h / 7d).
+	// Warnings are strictly alert-only on control-plane and never alter traffic.
+	// Protection switches to a healthy backup credential on multi-account nodes; on single-account
+	// nodes (no healthy backup), BlockSingleOnProtect explicitly controls alert-only vs 429 pause.
+	if isOAuth && authID != "" && snap.Raw.OAuthQuotaGuard.Enabled {
+		qDec := e.quotaTracker.CheckProtection(authID, snap.Raw.OAuthQuotaGuard, now)
+		if qDec.Protected {
+			hasBackup := e.hasHealthyBackupAuth(provider, authID, snap.Raw.OAuthQuotaGuard, now)
+			if mode == config.GlobalModeEnforce {
+				if hasBackup {
+					reason := fmt.Sprintf("%s; switching to backup credential", qDec.Reason)
+					e.totalFallbacks.Add(1)
+					e.enqueueEvent(e.buildTelemetryEvent(protocol.EventKindRequest, req.RequestID, req.TraceID, st, config.ActionFallback, reason, false))
+					return InterceptOutcome{
+						Terminate:      true,
+						TerminateScope: "credential",
+						StatusCode:     http.StatusTooManyRequests,
+						ResponseHeader: quotaRateLimitHeaders(qDec.RetryAfterSeconds),
+						ResponseBody:   policy.BuildRateLimitResponseBody(req.SourceFormat, snap.Raw.ErrorDetailMode, reason),
+					}
+				}
+				if snap.Raw.OAuthQuotaGuard.BlockSingleOnProtect {
+					reason := fmt.Sprintf("%s; paused on single-account node until reset", qDec.Reason)
+					st.localRejected = true
+					e.totalBlocked.Add(1)
+					e.enqueueEvent(e.buildTelemetryEvent(protocol.EventKindBlock, req.RequestID, req.TraceID, st, config.ActionRateLimit, reason, true))
+					return InterceptOutcome{
+						Terminate:      true,
+						StatusCode:     http.StatusTooManyRequests,
+						ResponseHeader: quotaRateLimitHeaders(qDec.RetryAfterSeconds),
+						ResponseBody:   policy.BuildRateLimitResponseBody(req.SourceFormat, snap.Raw.ErrorDetailMode, reason),
+					}
+				}
+			} else if hasBackup || snap.Raw.OAuthQuotaGuard.BlockSingleOnProtect {
+				if e.shouldEmitQuotaAudit(authID, now) {
+					e.totalAudited.Add(1)
+					e.enqueueEvent(e.buildTelemetryEvent(protocol.EventKindRequest, req.RequestID, req.TraceID, st, config.ActionAudit, "audit(quota_protect): "+qDec.Reason, false))
+				}
+			}
+		}
+	}
+
 	// 3. Generic per-model concurrency & RPM/RPH gates (per_caller / per_oauth_auth / per_node).
 	ttl := time.Duration(snap.Raw.OAuthLeaseTTLSeconds) * time.Second
 	if ttl <= 0 {
@@ -545,32 +598,71 @@ func (e *Engine) HandleRequestComplete(req CompletionRequest) {
 	e.enqueueEvent(ev)
 }
 
-// HandleUsageRecord ships passive token accounting to the control plane for anti-distillation scoring.
+// HandleUsageRecord ships passive token accounting and official 5h/7d OAuth quota headers
+// extracted from upstream response headers (zero extra upstream requests).
 func (e *Engine) HandleUsageRecord(rec pluginapi.UsageRecord) {
 	if !e.CurrentConfig().Enabled {
 		return
 	}
+	now := e.nowFunc()
+	obs := protocol.ParseQuotaHeaders(rec.ResponseHeaders, now)
+
 	cacheRead := rec.Detail.CacheReadTokens
 	cacheInclusive := false
 	if cacheRead == 0 && rec.Detail.CachedTokens > 0 {
 		cacheRead = rec.Detail.CachedTokens
 		cacheInclusive = true
 	}
-	if rec.Detail.InputTokens <= 0 && rec.Detail.OutputTokens <= 0 && cacheRead <= 0 {
+	hasTokens := rec.Detail.InputTokens > 0 || rec.Detail.OutputTokens > 0 || cacheRead > 0
+	if !hasTokens && obs == nil {
 		return
 	}
+
+	provider := config.CanonicalProviderKey(rec.Provider)
+	authID := strings.TrimSpace(rec.AuthID)
+	authType := normalizeAuthType(rec.AuthType, "")
+	if st := e.getPending(rec.RequestID); st != nil {
+		if provider == "" {
+			provider = st.targetProvider
+		}
+		if authID == "" {
+			authID = st.targetAuthID
+		}
+		if strings.TrimSpace(rec.AuthType) == "" && st.targetAuthType != "" {
+			authType = st.targetAuthType
+		}
+	}
+	if authID != "" && strings.TrimSpace(rec.AuthType) == "" {
+		inferredProvider, inferredType := identity.InferAuthFromID(authID)
+		if provider == "" && inferredProvider != "" {
+			provider = config.CanonicalProviderKey(inferredProvider)
+		}
+		if inferredType != "" {
+			authType = inferredType
+		}
+	}
+
+	if obs != nil && authID != "" {
+		e.quotaTracker.Record(authID, *obs, now)
+	}
+
 	cfg := e.CurrentConfig()
 	e.enqueueEvent(protocol.TelemetryEvent{
 		Kind:           protocol.EventKindUsage,
 		NodeID:         cfg.NodeID,
-		Timestamp:      e.nowFunc().UTC(),
+		Timestamp:      now.UTC(),
 		RequestID:      rec.RequestID,
 		TraceID:        rec.TraceID,
+		TargetProvider: provider,
+		TargetAuthID:   authID,
+		TargetAuthType: authType,
+		UpstreamModel:  rec.Model,
 		InputTokens:    rec.Detail.InputTokens,
 		OutputTokens:   rec.Detail.OutputTokens,
 		CacheRead:      cacheRead,
 		CacheCreation:  rec.Detail.CacheCreationTokens,
 		CacheInclusive: cacheInclusive,
+		Quota:          obs,
 	})
 }
 
@@ -855,6 +947,75 @@ func metadataString(m map[string]any, key string) string {
 func jsonHeaders() http.Header {
 	h := make(http.Header, 1)
 	h.Set("Content-Type", "application/json; charset=utf-8")
+	return h
+}
+
+func (e *Engine) hasHealthyBackupAuth(provider, excludeAuthID string, cfg protocol.OAuthQuotaGuardConfig, now time.Time) bool {
+	if e.host == nil || provider == "" {
+		return false
+	}
+	e.authListMu.RLock()
+	files := e.authList
+	fresh := now.Before(e.authListExp)
+	e.authListMu.RUnlock()
+
+	if !fresh {
+		listed, errList := e.host.ListAuthFiles()
+		if errList != nil {
+			return false
+		}
+		e.authListMu.Lock()
+		e.authList = listed
+		e.authListExp = now.Add(authMetaCacheTTL)
+		e.authListMu.Unlock()
+		files = listed
+	}
+
+	for _, f := range files {
+		if f.Disabled || f.Unavailable {
+			continue
+		}
+		p := config.CanonicalProviderKey(f.Provider)
+		if p == "" {
+			p = config.CanonicalProviderKey(f.Type)
+		}
+		if p != provider {
+			continue
+		}
+		cid := strings.TrimSpace(f.ID)
+		if cid == "" {
+			cid = strings.TrimSpace(f.Name)
+		}
+		if cid == "" || cid == excludeAuthID {
+			continue
+		}
+		if !e.quotaTracker.IsProtected(cid, cfg, now) {
+			return true
+		}
+	}
+	return false
+}
+
+func (e *Engine) shouldEmitQuotaAudit(authID string, now time.Time) bool {
+	e.quotaAuditMu.Lock()
+	defer e.quotaAuditMu.Unlock()
+	if prev, ok := e.quotaAuditLast[authID]; ok && now.Sub(prev) < time.Minute {
+		return false
+	}
+	if len(e.quotaAuditLast) > 1024 {
+		e.quotaAuditLast = make(map[string]time.Time, 64)
+	}
+	e.quotaAuditLast[authID] = now
+	return true
+}
+
+func quotaRateLimitHeaders(retryAfterSec int) http.Header {
+	h := make(http.Header, 2)
+	h.Set("Content-Type", "application/json; charset=utf-8")
+	if retryAfterSec <= 0 {
+		retryAfterSec = 60
+	}
+	h.Set("Retry-After", fmt.Sprintf("%d", retryAfterSec))
 	return h
 }
 

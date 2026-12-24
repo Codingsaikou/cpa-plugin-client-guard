@@ -118,6 +118,7 @@ type Analyzer struct {
 	dcCIDRs        []*net.IPNet
 	whitelist      map[string]struct{}
 	overlapSeconds int
+	quotaGuardCfg  protocol.OAuthQuotaGuardConfig
 	upMonitor      *upstream.Monitor
 }
 
@@ -154,6 +155,7 @@ func (a *Analyzer) RefreshPolicy(pol protocol.PolicyConfig) {
 	a.dcCIDRs = cidrs
 	a.whitelist = wl
 	a.overlapSeconds = overlapSec
+	a.quotaGuardCfg = protocol.NormalizeOAuthQuotaGuard(pol.OAuthQuotaGuard)
 	a.mu.Unlock()
 }
 
@@ -164,6 +166,7 @@ type IngestOutcome struct {
 	AutoDisableNewAPIUserID int64
 	Incident                *upstream.Incident
 	AlertEvent              *alert.Event
+	QuotaAlertEvent         *alert.Event
 	ChangedCallerID         string
 }
 
@@ -248,9 +251,12 @@ func (a *Analyzer) ProcessEvent(ev protocol.TelemetryEvent, pol protocol.PolicyC
 		}
 
 	case protocol.EventKindUsage:
-		a.recordAuthHealthRequestLocked(ev, canonicalID, nonEmpty(meta.Username, ev.CallerDisplay, canonicalID), now)
+		if ev.Quota != nil {
+			out.QuotaAlertEvent = a.recordAuthHealthQuotaLocked(ev, pol, now)
+		}
 
-		if canonicalID != "anonymous" && !isWhitelisted {
+		hasTokens := ev.InputTokens > 0 || ev.OutputTokens > 0 || ev.CacheRead > 0
+		if hasTokens && canonicalID != "anonymous" && !isWhitelisted {
 			p := a.getOrCreateProfileLocked(canonicalID, ev, meta, enriched, now)
 			// CPA v8.0.80 populates both CachedTokens and CacheReadTokens for Codex/Gemini,
 			// while OpenAI/Codex/Gemini input_tokens already includes cached_tokens.

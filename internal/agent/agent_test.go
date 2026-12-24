@@ -28,6 +28,16 @@ func (h *stubHost) GetAuthRuntime(authIndex string) (*pluginapi.HostAuthFileEntr
 	return &pluginapi.HostAuthFileEntry{ID: authIndex, Provider: "claude", AccountType: "oauth"}, nil
 }
 
+func (h *stubHost) ListAuthFiles() ([]pluginapi.HostAuthFileEntry, error) {
+	out := make([]pluginapi.HostAuthFileEntry, 0, len(h.auths))
+	for _, e := range h.auths {
+		if e != nil {
+			out = append(out, *e)
+		}
+	}
+	return out, nil
+}
+
 func (h *stubHost) Log(_, _, _ string, _ map[string]any) {}
 
 func validClaudeHeaders(callerFP string) http.Header {

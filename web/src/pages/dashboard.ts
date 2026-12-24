@@ -27,6 +27,10 @@ export function renderDashboard(container: HTMLElement, nav: NavActions): void {
 
   const enabledModelRules = (pol?.model_rate_limits || []).filter((r) => r.enabled).length;
   const oauthCap = pol?.oauth_auth_max_concurrency ?? 0;
+  const qg = pol?.oauth_quota_guard;
+  const quotaSummary = qg?.enabled
+    ? `5h ${qg.warn_5h_percent}%/${qg.protect_5h_percent}% · ${qg.block_single_on_protect ? '单号429保号' : '单号仅报警'}`
+    : '未开启';
   const cfAutoBanOn = Boolean(pol?.upstream_monitor?.content_filter_auto_ban_enabled);
   const alertOn = Boolean(pol?.alerting?.enabled && pol?.alerting?.webhook_url);
   const overrideCnt = Object.keys(pol?.node_modes || {}).length;
@@ -51,6 +55,8 @@ export function renderDashboard(container: HTMLElement, nav: NavActions): void {
         <span>已启用 <strong>${enabledModelRules}</strong> 条模型限流</span>
         <span>·</span>
         <span>单号并发上限 <strong>${oauthCap > 0 ? oauthCap : '不限'}</strong></span>
+        <span>·</span>
+        <span>水位监控 <strong style="color:${qg?.enabled ? 'var(--ok)' : 'var(--text-3)'};">${esc(quotaSummary)}</strong></span>
         <span>·</span>
         <span>红线拒答自动封禁 <strong style="color:${cfAutoBanOn ? 'var(--ok)' : 'var(--text-3)'};">${cfAutoBanOn ? '已开启' : '未开启'}</strong></span>
         ${overrideCnt > 0 ? `<span>·</span><span><strong>${overrideCnt}</strong> 台节点单独设了模式</span>` : ''}

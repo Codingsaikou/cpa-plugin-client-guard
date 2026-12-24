@@ -1,5 +1,5 @@
-import type { OAuthAuthHealthView, UpstreamIncident } from '../types/guard';
-import { esc } from './dom';
+import type { OAuthAuthHealthView, PolicyConfig, UpstreamIncident } from '../types/guard';
+import { esc, fmtResetRemain } from './dom';
 
 const RISK_TAG_LABELS: Record<string, string> = {
   multi_ip_sharing: '多地同时拼车',
@@ -106,6 +106,60 @@ export function decisionSourceLabel(source?: string): string {
   }
 }
 
+export function renderQuotaBars(h: OAuthAuthHealthView, pol?: PolicyConfig | null): string {
+  const has5h = typeof h.quota_5h_pct === 'number';
+  const has7d = typeof h.quota_7d_pct === 'number';
+  if (!has5h && !has7d) {
+    return '<span style="color:var(--text-3);font-size:12px;">暂无响应头</span>';
+  }
+  const qCfg = pol?.oauth_quota_guard;
+  const warn5h = qCfg?.warn_5h_percent ?? 70;
+  const prot5h = qCfg?.protect_5h_percent ?? 85;
+  const warn7d = qCfg?.warn_7d_percent ?? 80;
+  const prot7d = qCfg?.protect_7d_percent ?? 90;
+  const warnBurn = qCfg?.warn_1h_burn_percent ?? 35;
+
+  const toneFor = (pct: number, warn: number, prot: number): string => {
+    if (prot > 0 && pct >= prot) return 'q-protect';
+    if (warn > 0 && pct >= warn) return 'q-warn';
+    return 'q-ok';
+  };
+
+  const rows: string[] = [];
+  if (has5h) {
+    const pct = Math.max(0, Math.min(100, h.quota_5h_pct!));
+    const tone = toneFor(pct, warn5h, prot5h);
+    rows.push(`<div class="quota-bar-row">
+      <span class="quota-bar-label">5h</span>
+      <div class="quota-bar-track"><div class="quota-bar-fill ${tone}" style="width:${pct.toFixed(0)}%;"></div></div>
+      <span class="quota-bar-pct" style="color:${tone === 'q-protect' ? 'var(--danger)' : tone === 'q-warn' ? 'var(--warn)' : 'var(--text)'};">${pct.toFixed(0)}%</span>
+    </div>`);
+  }
+  if (has7d) {
+    const pct = Math.max(0, Math.min(100, h.quota_7d_pct!));
+    const tone = toneFor(pct, warn7d, prot7d);
+    rows.push(`<div class="quota-bar-row">
+      <span class="quota-bar-label">7d</span>
+      <div class="quota-bar-track"><div class="quota-bar-fill ${tone}" style="width:${pct.toFixed(0)}%;"></div></div>
+      <span class="quota-bar-pct" style="color:${tone === 'q-protect' ? 'var(--danger)' : tone === 'q-warn' ? 'var(--warn)' : 'var(--text)'};">${pct.toFixed(0)}%</span>
+    </div>`);
+  }
+
+  const metaParts: string[] = [];
+  const rem5h = fmtResetRemain(h.quota_5h_reset_at);
+  if (rem5h) metaParts.push(`<span class="mono">${esc(rem5h)}</span>`);
+  if (typeof h.quota_1h_burn_pct === 'number' && h.quota_1h_burn_pct > 0) {
+    const hot = warnBurn > 0 && h.quota_1h_burn_pct >= warnBurn;
+    metaParts.push(
+      `<span class="mono" style="${hot ? 'color:var(--warn);font-weight:700;' : ''}">+${h.quota_1h_burn_pct.toFixed(0)}%/h</span>`,
+    );
+  }
+  if (metaParts.length > 0) {
+    rows.push(`<div class="quota-meta-line">${metaParts.join(' · ')}</div>`);
+  }
+  return `<div class="quota-bars">${rows.join('')}</div>`;
+}
+
 export function renderHealthSignalPills(h: OAuthAuthHealthView): string {
   const pills: string[] = [];
   if (h.poison_count_24h > 0) {
@@ -113,6 +167,23 @@ export function renderHealthSignalPills(h: OAuthAuthHealthView): string {
   }
   if (h.content_filter_24h > 0) {
     pills.push(`<span class="badge badge-danger">内容安全 ×${h.content_filter_24h}</span>`);
+  }
+  if (h.quota_level === 'protect') {
+    const label =
+      typeof h.quota_5h_pct === 'number'
+        ? `5h 保护线 ${h.quota_5h_pct.toFixed(0)}%`
+        : typeof h.quota_7d_pct === 'number'
+          ? `7d 保护线 ${h.quota_7d_pct.toFixed(0)}%`
+          : '触及水位保护线';
+    pills.push(`<span class="badge badge-danger">${esc(label)}</span>`);
+  } else if (h.quota_level === 'warn') {
+    const label =
+      typeof h.quota_5h_pct === 'number'
+        ? `5h 预警 ${h.quota_5h_pct.toFixed(0)}%`
+        : typeof h.quota_7d_pct === 'number'
+          ? `7d 预警 ${h.quota_7d_pct.toFixed(0)}%`
+          : '官方水位预警';
+    pills.push(`<span class="badge badge-warn">${esc(label)}</span>`);
   }
   if (h.rate_limit_429_24h > 0) {
     pills.push(`<span class="badge badge-warn">官方429 ×${h.rate_limit_429_24h}</span>`);
@@ -214,6 +285,20 @@ export function diagnoseAuthHealth(h: OAuthAuthHealthView): DiagnosisAdvice {
       tone: 'warn',
       title: '排查建议：最近异常为出口代理线路波动，非账号本身故障',
       body: '如果持续出现代理握手或认证报错，请检查该 CPA 节点配置的 SOCKS5 / HTTP 出口代理线路是否到期或限并发。',
+    };
+  }
+  if (h.quota_level === 'protect') {
+    return {
+      tone: 'danger',
+      title: '保号提醒：该凭证已触及官方水位保护线',
+      body: `${h.quota_alert_reason || '官方 5h/7d 订阅额度接近上限'}。多号节点会自动切换备用号，单号节点严格按「流量护栏」中的保护开关执行；可查看下方近 1h 活跃用户分布决定是否分流。`,
+    };
+  }
+  if (h.quota_level === 'warn') {
+    return {
+      tone: 'warn',
+      title: '水位预警：该凭证额度消耗较快（仅预警，未限流）',
+      body: `${h.quota_alert_reason || '官方 5h/7d 水位或近 1h 燃速已达预警线'}。系统不会在预警线偷偷压并发，可查看下方近 1h 活跃用户，必要时在 NewAPI 分流或收紧对应用户的单人 RPH 上限。`,
     };
   }
   if (h.health_status === 'overloaded' || h.rate_limit_429_24h > 0 || h.cap_hits_24h >= 5) {

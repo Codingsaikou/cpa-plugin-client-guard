@@ -43,6 +43,25 @@ export function fmtDateTime(iso?: string): string {
   return d.toLocaleString('zh-CN', { hour12: false });
 }
 
+export function fmtResetRemain(iso?: string): string {
+  if (!iso) return '';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '';
+  const diffMs = d.getTime() - Date.now();
+  if (diffMs <= 0) return '即将重置';
+  const totalMin = Math.floor(diffMs / 60000);
+  if (totalMin < 1) return '<1m重置';
+  if (totalMin < 60) return `${totalMin}m重置`;
+  const hours = Math.floor(totalMin / 60);
+  const mins = totalMin % 60;
+  if (hours >= 24) {
+    const days = Math.floor(hours / 24);
+    const remH = hours % 24;
+    return remH > 0 ? `${days}d${remH}h重置` : `${days}d重置`;
+  }
+  return mins > 0 ? `${hours}h${mins}m重置` : `${hours}h重置`;
+}
+
 export function formatCallerDisplay(display?: string, callerId?: string): { primary: string; secondary: string } {
   const disp = (display || '').trim();
   const cid = (callerId || '').trim();

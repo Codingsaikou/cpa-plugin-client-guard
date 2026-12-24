@@ -8,33 +8,40 @@ import (
 
 // Event represents an asynchronous risk or upstream-poison notification payload.
 type Event struct {
-	WebhookURL     string
-	Timestamp      time.Time
-	PluginID       string
-	NodeID         string
-	CallerID       string
-	CallerDisplay  string
-	ClientIP       string
-	RiskScore      int
-	RiskLevel      string
-	Action         string
-	RiskTags       []string
-	Reason         string
-	InFlight       int
-	RPM            int
-	ActiveSubnets  int
-	DeviceIDs24h   int
-	CacheHitRatio  float64
-	SingleTurnRate float64
-	TargetProvider string
-	TargetAuthID   string
-	TargetAuthType string
-	TraceID        string
-	StatusCode     int
-	DetectedClient string
-	UpstreamModel  string
-	AutoIsolated   bool
-	AutoBanStatus  string
+	WebhookURL         string
+	Timestamp          time.Time
+	PluginID           string
+	NodeID             string
+	CallerID           string
+	CallerDisplay      string
+	ClientIP           string
+	RiskScore          int
+	RiskLevel          string
+	Action             string
+	RiskTags           []string
+	Reason             string
+	InFlight           int
+	RPM                int
+	ActiveSubnets      int
+	DeviceIDs24h       int
+	CacheHitRatio      float64
+	SingleTurnRate     float64
+	TargetProvider     string
+	TargetAuthID       string
+	TargetAuthType     string
+	TraceID            string
+	StatusCode         int
+	DetectedClient     string
+	UpstreamModel      string
+	AutoIsolated       bool
+	AutoBanStatus      string
+	Quota5hPct         *float64
+	Quota5hResetAt     *time.Time
+	Quota7dPct         *float64
+	Quota7dResetAt     *time.Time
+	Quota1hBurnPct     *float64
+	TopCallersSummary  string
+	QuotaActionSummary string
 }
 
 // Notifier defines the outbound domain port for delivering alerts.

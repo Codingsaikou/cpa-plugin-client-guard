@@ -1,19 +1,31 @@
 import { closeDrawer, openDrawer } from '../components/drawer';
 import { toast } from '../components/toast';
 import { markDirty, state } from '../store/state';
-import type { GlobalMode, LimitScope, ModelRateLimitRule, UpstreamGuardRule } from '../types/guard';
+import type { GlobalMode, LimitScope, ModelRateLimitRule, OAuthQuotaGuardConfig, UpstreamGuardRule } from '../types/guard';
 import { esc } from '../utils/dom';
 
 const CLIENT_OPTIONS = ['claude-code', 'codex', 'gemini-cli', 'generic'];
 
+function ensureQuotaGuard(raw?: OAuthQuotaGuardConfig): OAuthQuotaGuardConfig {
+  return {
+    enabled: raw?.enabled ?? true,
+    warn_5h_percent: raw?.warn_5h_percent ?? 70,
+    warn_7d_percent: raw?.warn_7d_percent ?? 80,
+    warn_1h_burn_percent: raw?.warn_1h_burn_percent ?? 35,
+    protect_5h_percent: raw?.protect_5h_percent ?? 85,
+    protect_7d_percent: raw?.protect_7d_percent ?? 90,
+    block_single_on_protect: raw?.block_single_on_protect ?? false,
+  };
+}
+
 function scopeLabel(scope: LimitScope | string): string {
   switch (scope) {
     case 'per_caller':
-      return '单用户防独占';
+      return '人维度 · 单用户限流';
     case 'per_node':
-      return '单节点总量';
+      return '节点维度 · 单节点总量';
     default:
-      return '单 OAuth 账号';
+      return '账号维度 · 单 OAuth 号';
   }
 }
 
@@ -47,6 +59,8 @@ export function renderPolicyTraffic(
   const modelLimits = pol.model_rate_limits || [];
   const rules = pol.upstream_rules || {};
   const ruleEntries = Object.entries(rules).sort((a, b) => a[0].localeCompare(b[0]));
+  const qg = ensureQuotaGuard(pol.oauth_quota_guard);
+  pol.oauth_quota_guard = qg;
 
   container.innerHTML = `
     <div class="policy-action-bar ${state.dirty ? 'dirty' : ''}">
@@ -120,8 +134,75 @@ export function renderPolicyTraffic(
     <div class="card">
       <div class="card-head">
         <div>
-          <h3 class="card-title">按模型并发与速率闸门</h3>
-          <p class="card-desc">支持通配符匹配（如 <code>claude-fable-5*</code>、<code>claude-opus-*</code>、<code>*</code>），在撞官方 429 前主动温和削峰，防止单个稀缺模型拖垮整张订阅号。</p>
+          <h3 class="card-title">账号维度 · OAuth 官方水位监控与保护（5h / 7d）</h3>
+          <p class="card-desc">直接从上游响应头被动读取 Claude / Codex 官方真实百分比（0 额外请求，自动适配 Pro / 5x / 20x）。预警线只报警不动流量，保护线负责保号底线。</p>
+        </div>
+        <label class="switch">
+          <input id="qgEnabled" type="checkbox" ${qg.enabled ? 'checked' : ''} />
+          <span class="switch-track"></span>
+          <span>${qg.enabled ? '已开启监控' : '已关闭'}</span>
+        </label>
+      </div>
+      <div class="card-body" style="${qg.enabled ? '' : 'opacity:0.55;'}">
+        <div class="quota-tier-grid">
+          <div class="quota-tier-box tier-warn">
+            <div>
+              <div class="quota-tier-title">预警线（仅飞书告警 + 看板标黄）</div>
+              <p class="quota-tier-desc">触发时发飞书通知并附带近 1h 活跃 Top 用户，<strong>绝不压并发、绝不静默限流</strong>。</p>
+            </div>
+            <div class="form-row-3">
+              <div class="field">
+                <label>5h 水位预警 (%)</label>
+                <input id="qgWarn5h" type="number" min="0" max="100" value="${qg.warn_5h_percent}" />
+                <div class="hint">推荐 70，填 0 关闭</div>
+              </div>
+              <div class="field">
+                <label>7d 水位预警 (%)</label>
+                <input id="qgWarn7d" type="number" min="0" max="100" value="${qg.warn_7d_percent}" />
+                <div class="hint">推荐 80，填 0 关闭</div>
+              </div>
+              <div class="field">
+                <label>1h 骤增预警 (+%/h)</label>
+                <input id="qgWarnBurn" type="number" min="0" max="100" value="${qg.warn_1h_burn_percent}" />
+                <div class="hint">抓快速抽干，推荐 35</div>
+              </div>
+            </div>
+          </div>
+
+          <div class="quota-tier-box tier-protect">
+            <div>
+              <div class="quota-tier-title">保护线（保号底线，防撞官方 100% 红线）</div>
+              <p class="quota-tier-desc">多号节点有健康备用号时自动切换备用号；无备用号（单号节点）严格按下方开关执行，过重置时间自动恢复。</p>
+            </div>
+            <div class="form-row-2">
+              <div class="field">
+                <label>5h 保护线 (%)</label>
+                <input id="qgProt5h" type="number" min="0" max="100" value="${qg.protect_5h_percent}" />
+                <div class="hint">推荐 85，填 0 仅告警</div>
+              </div>
+              <div class="field">
+                <label>7d 保护线 (%)</label>
+                <input id="qgProt7d" type="number" min="0" max="100" value="${qg.protect_7d_percent}" />
+                <div class="hint">推荐 90，填 0 仅告警</div>
+              </div>
+            </div>
+            <div class="field">
+              <label>无备用号（单号节点）触及保护线时</label>
+              <select id="qgBlockSingle">
+                <option value="false"${!qg.block_single_on_protect ? ' selected' : ''}>仅发飞书告警，不拦截请求（默认 · 稳妥观察）</option>
+                <option value="true"${qg.block_single_on_protect ? ' selected' : ''}>本地返回 429 暂停该号至重置（保号优先）</option>
+              </select>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-head">
+        <div>
+          <h3 class="card-title">人维度 & 账号维度 · 按模型并发与速率闸门</h3>
+          <p class="card-desc">人维度（<code>单用户限流</code>）管住个人节奏、超了只拦本人不连坐；账号维度（<code>单 OAuth 号</code>）管住整张号瞬时与每小时总速率。</p>
         </div>
         <div style="display:flex;gap:8px;flex-wrap:wrap;">
           <button type="button" class="btn btn-sm" id="presetFableAuthBtn">+ 预设：Fable 单号防 429</button>
@@ -287,6 +368,44 @@ export function renderPolicyTraffic(
       onRerender();
     };
   }
+
+  // Official 5h/7d OAuth quota guard bindings
+  const clampPct = (v: string): number => Math.max(0, Math.min(100, Number(v) || 0));
+  (container.querySelector('#qgEnabled') as HTMLInputElement).onchange = (e) => {
+    qg.enabled = (e.target as HTMLInputElement).checked;
+    markDirty();
+    onRerender();
+  };
+  (container.querySelector('#qgWarn5h') as HTMLInputElement).onchange = (e) => {
+    qg.warn_5h_percent = clampPct((e.target as HTMLInputElement).value);
+    markDirty();
+    onRerender();
+  };
+  (container.querySelector('#qgWarn7d') as HTMLInputElement).onchange = (e) => {
+    qg.warn_7d_percent = clampPct((e.target as HTMLInputElement).value);
+    markDirty();
+    onRerender();
+  };
+  (container.querySelector('#qgWarnBurn') as HTMLInputElement).onchange = (e) => {
+    qg.warn_1h_burn_percent = clampPct((e.target as HTMLInputElement).value);
+    markDirty();
+    onRerender();
+  };
+  (container.querySelector('#qgProt5h') as HTMLInputElement).onchange = (e) => {
+    qg.protect_5h_percent = clampPct((e.target as HTMLInputElement).value);
+    markDirty();
+    onRerender();
+  };
+  (container.querySelector('#qgProt7d') as HTMLInputElement).onchange = (e) => {
+    qg.protect_7d_percent = clampPct((e.target as HTMLInputElement).value);
+    markDirty();
+    onRerender();
+  };
+  (container.querySelector('#qgBlockSingle') as HTMLSelectElement).onchange = (e) => {
+    qg.block_single_on_protect = (e.target as HTMLSelectElement).value === 'true';
+    markDirty();
+    onRerender();
+  };
 
   // OAuth concurrency & detection bindings
   (container.querySelector('#upOAuthMax') as HTMLInputElement).onchange = (e) => {

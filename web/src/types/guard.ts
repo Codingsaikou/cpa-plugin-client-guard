@@ -132,6 +132,22 @@ export interface ModelRateLimitRule {
   fallback_on_exceed: boolean;
 }
 
+export interface OAuthQuotaGuardConfig {
+  enabled: boolean;
+  warn_5h_percent: number;
+  warn_7d_percent: number;
+  warn_1h_burn_percent: number;
+  protect_5h_percent: number;
+  protect_7d_percent: number;
+  block_single_on_protect: boolean;
+}
+
+export interface AuthCallerUsage1h {
+  caller_id: string;
+  display: string;
+  reqs_1h: number;
+}
+
 export interface OAuthAuthHealthView {
   node_id: string;
   provider: string;
@@ -142,6 +158,7 @@ export interface OAuthAuthHealthView {
   reqs_24h: number;
   active_callers_24h: number;
   caller_names?: string[];
+  top_callers_1h?: AuthCallerUsage1h[];
   cap_hits_24h: number;
   rate_limit_429_24h: number;
   error_5xx_24h: number;
@@ -150,6 +167,17 @@ export interface OAuthAuthHealthView {
   last_error?: string;
   last_error_at?: string;
   last_seen: string;
+  quota_source?: string;
+  quota_5h_pct?: number;
+  quota_5h_reset_at?: string;
+  quota_5h_status?: string;
+  quota_7d_pct?: number;
+  quota_7d_reset_at?: string;
+  quota_7d_status?: string;
+  quota_1h_burn_pct?: number;
+  quota_updated_at?: string;
+  quota_level?: 'normal' | 'warn' | 'protect';
+  quota_alert_reason?: string;
 }
 
 export interface CustomClientRule {
@@ -175,6 +203,7 @@ export interface PolicyConfig {
   oauth_auth_max_concurrency: number;
   oauth_lease_ttl_seconds: number;
   oauth_concurrency_fallback: boolean;
+  oauth_quota_guard?: OAuthQuotaGuardConfig;
   model_rate_limits?: ModelRateLimitRule[];
   caller_id_headers?: string[];
   trusted_ip_headers?: string[];

@@ -1,10 +1,14 @@
 package controlplane
 
 import (
+	"fmt"
+	"math"
 	"sort"
 	"strings"
 	"time"
 
+	"github.com/Codingsaikou/cpa-plugin-client-guard/internal/domain/alert"
+	"github.com/Codingsaikou/cpa-plugin-client-guard/internal/domain/config"
 	"github.com/Codingsaikou/cpa-plugin-client-guard/internal/domain/upstream"
 	"github.com/Codingsaikou/cpa-plugin-client-guard/internal/protocol"
 )
@@ -14,28 +18,58 @@ const (
 	AuthHealthCrowded    = "crowded"
 	AuthHealthOverloaded = "overloaded"
 	AuthHealthPoisoned   = "poisoned"
+
+	quotaHistoryRetention = 65 * time.Minute
+	quotaHistoryMaxPoints = 200
 )
 
-// OAuthAuthHealthView summarizes 24h crowding, rate-limit, error, and poison pressure
+// AuthCallerUsage1h summarizes one caller's 1-hour request volume on a specific OAuth credential.
+type AuthCallerUsage1h struct {
+	CallerID string `json:"caller_id"`
+	Display  string `json:"display"`
+	Reqs1h   int    `json:"reqs_1h"`
+}
+
+// OAuthAuthHealthView summarizes 24h crowding, official 5h/7d quota, rate-limit, error, and poison pressure
 // for one upstream OAuth credential on one CPA node.
 type OAuthAuthHealthView struct {
-	NodeID           string     `json:"node_id"`
-	Provider         string     `json:"provider"`
-	AuthID           string     `json:"auth_id"`
-	HealthStatus     string     `json:"health_status"` // healthy | crowded | overloaded | poisoned
-	Reqs1m           int        `json:"reqs_1m"`
-	Reqs1h           int        `json:"reqs_1h"`
-	Reqs24h          int        `json:"reqs_24h"`
-	ActiveCallers24h int        `json:"active_callers_24h"`
-	CallerNames      []string   `json:"caller_names,omitempty"`
-	CapHits24h       int        `json:"cap_hits_24h"`
-	RateLimit42924h  int        `json:"rate_limit_429_24h"`
-	Error5xx24h      int        `json:"error_5xx_24h"`
-	ContentFilter24h int        `json:"content_filter_24h"`
-	PoisonCount24h   int        `json:"poison_count_24h"`
-	LastError        string     `json:"last_error,omitempty"`
-	LastErrorAt      *time.Time `json:"last_error_at,omitempty"`
-	LastSeen         time.Time  `json:"last_seen"`
+	NodeID           string              `json:"node_id"`
+	Provider         string              `json:"provider"`
+	AuthID           string              `json:"auth_id"`
+	HealthStatus     string              `json:"health_status"` // healthy | crowded | overloaded | poisoned
+	Reqs1m           int                 `json:"reqs_1m"`
+	Reqs1h           int                 `json:"reqs_1h"`
+	Reqs24h          int                 `json:"reqs_24h"`
+	ActiveCallers24h int                 `json:"active_callers_24h"`
+	CallerNames      []string            `json:"caller_names,omitempty"`
+	TopCallers1h     []AuthCallerUsage1h `json:"top_callers_1h,omitempty"`
+	CapHits24h       int                 `json:"cap_hits_24h"`
+	RateLimit42924h  int                 `json:"rate_limit_429_24h"`
+	Error5xx24h      int                 `json:"error_5xx_24h"`
+	ContentFilter24h int                 `json:"content_filter_24h"`
+	PoisonCount24h   int                 `json:"poison_count_24h"`
+	LastError        string              `json:"last_error,omitempty"`
+	LastErrorAt      *time.Time          `json:"last_error_at,omitempty"`
+	LastSeen         time.Time           `json:"last_seen"`
+
+	// Passive official subscription quota telemetry parsed from upstream response headers (0 extra calls).
+	QuotaSource      string     `json:"quota_source,omitempty"`
+	Quota5hPct       *float64   `json:"quota_5h_pct,omitempty"`
+	Quota5hResetAt   *time.Time `json:"quota_5h_reset_at,omitempty"`
+	Quota5hStatus    string     `json:"quota_5h_status,omitempty"`
+	Quota7dPct       *float64   `json:"quota_7d_pct,omitempty"`
+	Quota7dResetAt   *time.Time `json:"quota_7d_reset_at,omitempty"`
+	Quota7dStatus    string     `json:"quota_7d_status,omitempty"`
+	Quota1hBurnPct   *float64   `json:"quota_1h_burn_pct,omitempty"`
+	QuotaUpdatedAt   *time.Time `json:"quota_updated_at,omitempty"`
+	QuotaLevel       string     `json:"quota_level,omitempty"` // normal | warn | protect
+	QuotaAlertReason string     `json:"quota_alert_reason,omitempty"`
+}
+
+type quota5hPoint struct {
+	ts        time.Time
+	pct       float64
+	resetUnix int64
 }
 
 type oauthAuthHealthState struct {
@@ -43,7 +77,7 @@ type oauthAuthHealthState struct {
 	provider      string
 	authID        string
 	reqTimes      []time.Time
-	callers       map[string]authCallerSeen
+	callers       map[string]*authCallerSeen
 	capHits       []time.Time
 	rateLimit429  []time.Time
 	error5xx      []time.Time
@@ -52,11 +86,26 @@ type oauthAuthHealthState struct {
 	lastError     string
 	lastErrorAt   time.Time
 	lastSeen      time.Time
+
+	quotaSource      string
+	quota5hHas       bool
+	quota5hPct       float64
+	quota5hResetAt   *time.Time
+	quota5hStatus    string
+	quota5hUpdatedAt time.Time
+	quota7dHas       bool
+	quota7dPct       float64
+	quota7dResetAt   *time.Time
+	quota7dStatus    string
+	quota7dUpdatedAt time.Time
+	quotaUpdatedAt   time.Time
+	quota5hHistory   []quota5hPoint
 }
 
 type authCallerSeen struct {
-	display  string
-	lastSeen time.Time
+	display    string
+	lastSeen   time.Time
+	reqTimes1h []time.Time
 }
 
 func isOAuthAuthRef(authID, authType string) bool {
@@ -86,7 +135,7 @@ func (a *Analyzer) getOrCreateAuthHealthLocked(nodeID, provider, authID string, 
 			nodeID:   nodeID,
 			provider: provider,
 			authID:   authID,
-			callers:  make(map[string]authCallerSeen),
+			callers:  make(map[string]*authCallerSeen),
 		}
 		a.authHealth[key] = st
 	}
@@ -112,16 +161,320 @@ func (a *Analyzer) recordAuthHealthRequestLocked(ev protocol.TelemetryEvent, can
 		}
 	}
 	if canonicalID != "" && canonicalID != "anonymous" {
-		st.callers[canonicalID] = authCallerSeen{
-			display:  nonEmpty(display, canonicalID),
-			lastSeen: now,
+		c := st.callers[canonicalID]
+		if c == nil {
+			c = &authCallerSeen{}
+			st.callers[canonicalID] = c
+		}
+		c.display = nonEmpty(display, canonicalID)
+		c.lastSeen = now
+		c.reqTimes1h = append(c.reqTimes1h, now)
+		if len(c.reqTimes1h) > 2000 {
+			c.reqTimes1h = pruneWindow(c.reqTimes1h, now, time.Hour)
+			if len(c.reqTimes1h) > 2000 {
+				c.reqTimes1h = c.reqTimes1h[len(c.reqTimes1h)-2000:]
+			}
 		}
 	}
 	if strings.Contains(ev.Reason, "oauth_cap") || strings.Contains(ev.Reason, "model_limit") ||
+		strings.Contains(ev.Reason, "quota_protect") || strings.Contains(ev.Reason, "quota ") ||
 		strings.Contains(ev.Reason, "concurrency saturated") || strings.Contains(ev.Reason, "concurrency limit") ||
 		strings.Contains(ev.Reason, "RPM limit") || strings.Contains(ev.Reason, "RPH limit") {
 		st.capHits = append(st.capHits, now)
 	}
+}
+
+// recordAuthHealthQuotaLocked merges passive 5h/7d official quota observations from Usage events
+// and emits a Feishu alert when warning or protection lines are crossed.
+func (a *Analyzer) recordAuthHealthQuotaLocked(ev protocol.TelemetryEvent, pol protocol.PolicyConfig, now time.Time) *alert.Event {
+	if ev.Quota == nil || !isOAuthAuthRef(ev.TargetAuthID, ev.TargetAuthType) {
+		return nil
+	}
+	obs := ev.Quota
+	if !obs.Has5h && !obs.Has7d {
+		return nil
+	}
+	st := a.getOrCreateAuthHealthLocked(ev.NodeID, ev.TargetProvider, ev.TargetAuthID, now)
+	if obs.Source != "" {
+		st.quotaSource = obs.Source
+	}
+	if obs.Has5h {
+		st.quota5hHas = true
+		st.quota5hPct = obs.Used5hPct
+		st.quota5hStatus = obs.Status5h
+		var resetUnix int64
+		if obs.Reset5hAt != nil {
+			cp := obs.Reset5hAt.UTC()
+			st.quota5hResetAt = &cp
+			resetUnix = cp.Unix()
+		}
+		st.quota5hUpdatedAt = now
+		st.appendQuota5hHistory(now, obs.Used5hPct, resetUnix)
+	}
+	if obs.Has7d {
+		st.quota7dHas = true
+		st.quota7dPct = obs.Used7dPct
+		st.quota7dStatus = obs.Status7d
+		if obs.Reset7dAt != nil {
+			cp := obs.Reset7dAt.UTC()
+			st.quota7dResetAt = &cp
+		}
+		st.quota7dUpdatedAt = now
+	}
+	st.quotaUpdatedAt = now
+
+	qCfg := pol.OAuthQuotaGuard
+	if !qCfg.Enabled {
+		return nil
+	}
+
+	eval := evaluateAuthQuota(st, qCfg, now)
+	if eval.level != protocol.QuotaLevelWarn && eval.level != protocol.QuotaLevelProtect {
+		return nil
+	}
+
+	topCallers := computeTopCallers1h(st.callers, now, 3)
+	topSummary := formatTopCallersSummary(topCallers)
+
+	action := "upstream_quota_warn"
+	riskLevel := config.RiskLevelWarn
+	actionSummary := "仅发飞书报警与看板标黄，未对流量限流或压并发"
+	if eval.level == protocol.QuotaLevelProtect {
+		action = "upstream_quota_protect"
+		riskLevel = config.RiskLevelDegrade
+		if qCfg.BlockSingleOnProtect {
+			riskLevel = config.RiskLevelBlock
+			actionSummary = "多号节点自动切备用号；单号节点已开启「返回 429 暂停至重置」保号开关"
+		} else {
+			actionSummary = "多号节点自动切备用号；单号节点当前为「仅报警不拦截」"
+		}
+	}
+
+	return &alert.Event{
+		Timestamp:          now.UTC(),
+		PluginID:           config.PluginDisplayName,
+		NodeID:             st.nodeID,
+		CallerID:           "auth:" + st.authID,
+		CallerDisplay:      st.authID,
+		RiskLevel:          riskLevel,
+		RiskTags:           eval.tags,
+		Action:             action,
+		TargetProvider:     nonEmpty(st.provider, obs.Source),
+		TargetAuthID:       st.authID,
+		TargetAuthType:     "oauth",
+		Reason:             eval.reason,
+		Quota5hPct:         eval.pct5h,
+		Quota5hResetAt:     eval.reset5h,
+		Quota7dPct:         eval.pct7d,
+		Quota7dResetAt:     eval.reset7d,
+		Quota1hBurnPct:     eval.burn1h,
+		TopCallersSummary:  topSummary,
+		QuotaActionSummary: actionSummary,
+	}
+}
+
+func (st *oauthAuthHealthState) appendQuota5hHistory(now time.Time, pct float64, resetUnix int64) {
+	// Prune older than 65 minutes.
+	cutoff := now.Add(-quotaHistoryRetention)
+	cut := 0
+	for cut < len(st.quota5hHistory) && st.quota5hHistory[cut].ts.Before(cutoff) {
+		cut++
+	}
+	if cut > 0 {
+		st.quota5hHistory = append([]quota5hPoint(nil), st.quota5hHistory[cut:]...)
+	}
+
+	if n := len(st.quota5hHistory); n > 0 {
+		last := st.quota5hHistory[n-1]
+		resetShifted := last.resetUnix > 0 && resetUnix > 0 && absInt64(resetUnix-last.resetUnix) > 120
+		if !resetShifted && now.Sub(last.ts) < 30*time.Second && math.Abs(pct-last.pct) < 0.5 {
+			return
+		}
+	}
+
+	st.quota5hHistory = append(st.quota5hHistory, quota5hPoint{
+		ts:        now,
+		pct:       pct,
+		resetUnix: resetUnix,
+	})
+	if len(st.quota5hHistory) > quotaHistoryMaxPoints {
+		st.quota5hHistory = st.quota5hHistory[len(st.quota5hHistory)-quotaHistoryMaxPoints:]
+	}
+}
+
+type quotaEvalResult struct {
+	level   string
+	reason  string
+	tags    []string
+	pct5h   *float64
+	reset5h *time.Time
+	pct7d   *float64
+	reset7d *time.Time
+	burn1h  *float64
+}
+
+func evaluateAuthQuota(st *oauthAuthHealthState, cfg protocol.OAuthQuotaGuardConfig, now time.Time) quotaEvalResult {
+	res := quotaEvalResult{level: protocol.QuotaLevelNormal}
+
+	// Effective 5h percentage (auto-resets to 0% once reset timestamp has passed).
+	if st.quota5hHas && !st.quota5hUpdatedAt.IsZero() && now.Sub(st.quota5hUpdatedAt) <= 12*time.Hour {
+		p := st.quota5hPct
+		if st.quota5hResetAt != nil && now.After(st.quota5hResetAt.Add(5*time.Second)) && st.quota5hUpdatedAt.Before(*st.quota5hResetAt) {
+			p = 0
+		} else if st.quota5hResetAt != nil {
+			cp := *st.quota5hResetAt
+			res.reset5h = &cp
+		}
+		res.pct5h = &p
+	}
+
+	// Effective 7d percentage (auto-resets to 0% once reset timestamp has passed).
+	if st.quota7dHas && !st.quota7dUpdatedAt.IsZero() && now.Sub(st.quota7dUpdatedAt) <= 48*time.Hour {
+		p := st.quota7dPct
+		if st.quota7dResetAt != nil && now.After(st.quota7dResetAt.Add(5*time.Second)) && st.quota7dUpdatedAt.Before(*st.quota7dResetAt) {
+			p = 0
+		} else if st.quota7dResetAt != nil {
+			cp := *st.quota7dResetAt
+			res.reset7d = &cp
+		}
+		res.pct7d = &p
+	}
+
+	// 1h burn rate on 5h quota (percentage points gained over the last 60 minutes in the current window).
+	if res.pct5h != nil && *res.pct5h > 0 {
+		if burn, ok := computeQuota1hBurn(st.quota5hHistory, now); ok {
+			res.burn1h = &burn
+		}
+	}
+
+	if !cfg.Enabled {
+		return res
+	}
+
+	var protectReasons []string
+	var warnReasons []string
+
+	if res.pct5h != nil {
+		if cfg.Protect5hPercent > 0 && *res.pct5h >= float64(cfg.Protect5hPercent) {
+			protectReasons = append(protectReasons, fmt.Sprintf("5h 官方水位达 %.1f%%（保护线 %d%%）", *res.pct5h, cfg.Protect5hPercent))
+			res.tags = append(res.tags, "quota_5h_protect")
+		} else if cfg.Warn5hPercent > 0 && *res.pct5h >= float64(cfg.Warn5hPercent) {
+			warnReasons = append(warnReasons, fmt.Sprintf("5h 官方水位达 %.1f%%（预警线 %d%%）", *res.pct5h, cfg.Warn5hPercent))
+			res.tags = append(res.tags, "quota_5h_warn")
+		}
+	}
+
+	if res.pct7d != nil {
+		if cfg.Protect7dPercent > 0 && *res.pct7d >= float64(cfg.Protect7dPercent) {
+			protectReasons = append(protectReasons, fmt.Sprintf("7d 官方水位达 %.1f%%（保护线 %d%%）", *res.pct7d, cfg.Protect7dPercent))
+			res.tags = append(res.tags, "quota_7d_protect")
+		} else if cfg.Warn7dPercent > 0 && *res.pct7d >= float64(cfg.Warn7dPercent) {
+			warnReasons = append(warnReasons, fmt.Sprintf("7d 官方水位达 %.1f%%（预警线 %d%%）", *res.pct7d, cfg.Warn7dPercent))
+			res.tags = append(res.tags, "quota_7d_warn")
+		}
+	}
+
+	if res.burn1h != nil && cfg.Warn1hBurnPercent > 0 && *res.burn1h >= float64(cfg.Warn1hBurnPercent) {
+		warnReasons = append(warnReasons, fmt.Sprintf("近 1 小时 5h 水位骤增 +%.1f%%（预警线 +%d%%/h）", *res.burn1h, cfg.Warn1hBurnPercent))
+		res.tags = append(res.tags, "quota_1h_burn_warn")
+	}
+
+	if len(protectReasons) > 0 {
+		res.level = protocol.QuotaLevelProtect
+		res.reason = strings.Join(append(protectReasons, warnReasons...), "；")
+	} else if len(warnReasons) > 0 {
+		res.level = protocol.QuotaLevelWarn
+		res.reason = strings.Join(warnReasons, "；")
+	}
+	return res
+}
+
+func computeQuota1hBurn(history []quota5hPoint, now time.Time) (float64, bool) {
+	cutoff := now.Add(-time.Hour)
+	var win []quota5hPoint
+	for _, pt := range history {
+		if !pt.ts.Before(cutoff) {
+			win = append(win, pt)
+		}
+	}
+	if len(win) < 2 {
+		return 0, false
+	}
+
+	latest := win[len(win)-1]
+	minPct := latest.pct
+	spanCount := 0
+	for i := len(win) - 2; i >= 0; i-- {
+		pt := win[i]
+		// Stop walking across a 5h window reset boundary.
+		if latest.resetUnix > 0 && pt.resetUnix > 0 && absInt64(latest.resetUnix-pt.resetUnix) > 120 {
+			break
+		}
+		if pt.pct-win[i+1].pct >= 15 {
+			break
+		}
+		if pt.pct < minPct {
+			minPct = pt.pct
+		}
+		spanCount++
+	}
+	if spanCount == 0 {
+		return 0, false
+	}
+	delta := latest.pct - minPct
+	if delta < 0 {
+		delta = 0
+	}
+	return math.Round(delta*10) / 10, true
+}
+
+func computeTopCallers1h(callers map[string]*authCallerSeen, now time.Time, maxN int) []AuthCallerUsage1h {
+	if len(callers) == 0 {
+		return nil
+	}
+	out := make([]AuthCallerUsage1h, 0, len(callers))
+	for cid, info := range callers {
+		if info == nil {
+			continue
+		}
+		cnt := countTimestampsWithin(info.reqTimes1h, now, time.Hour)
+		if cnt <= 0 {
+			continue
+		}
+		out = append(out, AuthCallerUsage1h{
+			CallerID: cid,
+			Display:  nonEmpty(info.display, cid),
+			Reqs1h:   cnt,
+		})
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Reqs1h != out[j].Reqs1h {
+			return out[i].Reqs1h > out[j].Reqs1h
+		}
+		return out[i].Display < out[j].Display
+	})
+	if maxN > 0 && len(out) > maxN {
+		out = out[:maxN]
+	}
+	return out
+}
+
+func formatTopCallersSummary(list []AuthCallerUsage1h) string {
+	if len(list) == 0 {
+		return "暂无近 1h 用户分布"
+	}
+	parts := make([]string, 0, len(list))
+	for _, item := range list {
+		parts = append(parts, fmt.Sprintf("%s (%d次)", item.Display, item.Reqs1h))
+	}
+	return strings.Join(parts, "、")
+}
+
+func absInt64(v int64) int64 {
+	if v < 0 {
+		return -v
+	}
+	return v
 }
 
 func (a *Analyzer) recordAuthHealthIncidentLocked(nodeID, provider, authID, authType, category, errSummary string, now time.Time) {
@@ -167,7 +520,7 @@ func (a *Analyzer) HydrateAuthHealthFromIncidents(incidents []upstream.Incident)
 		if inc.CallerID != "" && inc.CallerID != "anonymous" && isOAuthAuthRef(inc.TargetAuthID, inc.TargetAuthType) {
 			st := a.getOrCreateAuthHealthLocked(inc.NodeID, inc.TargetProvider, inc.TargetAuthID, inc.Timestamp)
 			if existing, exists := st.callers[inc.CallerID]; !exists || inc.Timestamp.After(existing.lastSeen) {
-				st.callers[inc.CallerID] = authCallerSeen{
+				st.callers[inc.CallerID] = &authCallerSeen{
 					display:  nonEmpty(inc.KeyMask, inc.CallerID),
 					lastSeen: inc.Timestamp,
 				}
@@ -176,12 +529,13 @@ func (a *Analyzer) HydrateAuthHealthFromIncidents(incidents []upstream.Incident)
 	}
 }
 
-// ListAuthHealthViews returns sorted 24h OAuth credential health & crowding summaries.
+// ListAuthHealthViews returns sorted 24h OAuth credential health, official 5h/7d quota, and crowding summaries.
 func (a *Analyzer) ListAuthHealthViews() []OAuthAuthHealthView {
 	now := a.nowFunc()
 	a.mu.Lock()
 	defer a.mu.Unlock()
 
+	qCfg := a.quotaGuardCfg
 	views := make([]OAuthAuthHealthView, 0, len(a.authHealth))
 	for key, st := range a.authHealth {
 		st.reqTimes = pruneWindow(st.reqTimes, now, 24*time.Hour)
@@ -193,15 +547,16 @@ func (a *Analyzer) ListAuthHealthViews() []OAuthAuthHealthView {
 
 		callerNames := make([]string, 0, len(st.callers))
 		for cid, info := range st.callers {
-			if now.Sub(info.lastSeen) > 24*time.Hour {
+			if info == nil || now.Sub(info.lastSeen) > 24*time.Hour {
 				delete(st.callers, cid)
 				continue
 			}
+			info.reqTimes1h = pruneWindow(info.reqTimes1h, now, time.Hour)
 			callerNames = append(callerNames, info.display)
 		}
 		sort.Strings(callerNames)
 
-		if len(st.reqTimes) == 0 && len(st.rateLimit429) == 0 && len(st.error5xx) == 0 && len(st.poisonHits) == 0 && len(st.contentFilter) == 0 {
+		if len(st.reqTimes) == 0 && len(st.rateLimit429) == 0 && len(st.error5xx) == 0 && len(st.poisonHits) == 0 && len(st.contentFilter) == 0 && st.quotaUpdatedAt.IsZero() {
 			if now.Sub(st.lastSeen) > 24*time.Hour {
 				delete(a.authHealth, key)
 				continue
@@ -212,14 +567,18 @@ func (a *Analyzer) ListAuthHealthViews() []OAuthAuthHealthView {
 		reqs1h := countTimestampsWithin(st.reqTimes, now, time.Hour)
 		reqs24h := len(st.reqTimes)
 
+		qEval := evaluateAuthQuota(st, qCfg, now)
+
 		status := AuthHealthHealthy
 		switch {
 		case len(st.poisonHits) > 0:
 			status = AuthHealthPoisoned
 		case len(st.rateLimit429) > 0 || len(st.error5xx) >= 3 || len(st.contentFilter) > 0 ||
-			len(st.capHits) >= 5 || (len(callerNames) >= 3 && reqs24h >= 500):
+			len(st.capHits) >= 5 || (len(callerNames) >= 3 && reqs24h >= 500) ||
+			qEval.level == protocol.QuotaLevelProtect:
 			status = AuthHealthOverloaded
-		case len(callerNames) >= 3 || reqs1h >= 120 || len(st.capHits) > 0:
+		case len(callerNames) >= 3 || reqs1h >= 120 || len(st.capHits) > 0 ||
+			qEval.level == protocol.QuotaLevelWarn:
 			status = AuthHealthCrowded
 		}
 
@@ -232,6 +591,11 @@ func (a *Analyzer) ListAuthHealthViews() []OAuthAuthHealthView {
 		if errAtPtr != nil {
 			lastErr = st.lastError
 		}
+		var quotaUpdPtr *time.Time
+		if !st.quotaUpdatedAt.IsZero() {
+			t := st.quotaUpdatedAt
+			quotaUpdPtr = &t
+		}
 
 		views = append(views, OAuthAuthHealthView{
 			NodeID:           st.nodeID,
@@ -243,6 +607,7 @@ func (a *Analyzer) ListAuthHealthViews() []OAuthAuthHealthView {
 			Reqs24h:          reqs24h,
 			ActiveCallers24h: len(callerNames),
 			CallerNames:      callerNames,
+			TopCallers1h:     computeTopCallers1h(st.callers, now, 5),
 			CapHits24h:       len(st.capHits),
 			RateLimit42924h:  len(st.rateLimit429),
 			Error5xx24h:      len(st.error5xx),
@@ -251,6 +616,17 @@ func (a *Analyzer) ListAuthHealthViews() []OAuthAuthHealthView {
 			LastError:        lastErr,
 			LastErrorAt:      errAtPtr,
 			LastSeen:         st.lastSeen,
+			QuotaSource:      st.quotaSource,
+			Quota5hPct:       qEval.pct5h,
+			Quota5hResetAt:   qEval.reset5h,
+			Quota5hStatus:    st.quota5hStatus,
+			Quota7dPct:       qEval.pct7d,
+			Quota7dResetAt:   qEval.reset7d,
+			Quota7dStatus:    st.quota7dStatus,
+			Quota1hBurnPct:   qEval.burn1h,
+			QuotaUpdatedAt:   quotaUpdPtr,
+			QuotaLevel:       qEval.level,
+			QuotaAlertReason: qEval.reason,
 		})
 	}
 

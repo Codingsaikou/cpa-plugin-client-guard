@@ -41,6 +41,7 @@ func DefaultFallbackSnapshot(localMode string, now time.Time) *CompiledSnapshot 
 		OAuthAuthMaxConcurrency:  pol.OAuthAuthMaxConcurrency,
 		OAuthLeaseTTLSeconds:     pol.OAuthLeaseTTLSeconds,
 		OAuthConcurrencyFallback: pol.OAuthConcurrencyFallback,
+		OAuthQuotaGuard:          pol.OAuthQuotaGuard,
 		CallerIDHeaders:          pol.CallerIDHeaders,
 		TrustedIPHeaders:         pol.TrustedIPHeaders,
 		WhitelistCallers:         pol.WhitelistCallers,

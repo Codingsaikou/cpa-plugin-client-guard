@@ -49,6 +49,47 @@ func BuildPayload(evt alert.Event) ([]byte, error) {
 				config.FallbackText(evt.Reason, "-"),
 				evt.Timestamp.Format(time.RFC3339),
 			)
+		} else if evt.Action == "upstream_quota_warn" || evt.Action == "upstream_quota_protect" {
+			if evt.Action == "upstream_quota_protect" {
+				templateColor = "red"
+				titlePrefix = "OAuth 账号触及官方水位保护线"
+			} else {
+				templateColor = "yellow"
+				titlePrefix = "OAuth 账号官方水位预警（仅报警，未限流）"
+			}
+			quotaParts := make([]string, 0, 3)
+			if evt.Quota5hPct != nil {
+				part := fmt.Sprintf("5h: `%.1f%%`", *evt.Quota5hPct)
+				if evt.Quota5hResetAt != nil && evt.Quota5hResetAt.After(evt.Timestamp) {
+					part += fmt.Sprintf("（约 %s 后重置）", formatQuotaRemain(evt.Quota5hResetAt.Sub(evt.Timestamp)))
+				}
+				quotaParts = append(quotaParts, part)
+			}
+			if evt.Quota7dPct != nil {
+				part := fmt.Sprintf("7d: `%.1f%%`", *evt.Quota7dPct)
+				if evt.Quota7dResetAt != nil && evt.Quota7dResetAt.After(evt.Timestamp) {
+					part += fmt.Sprintf("（约 %s 后重置）", formatQuotaRemain(evt.Quota7dResetAt.Sub(evt.Timestamp)))
+				}
+				quotaParts = append(quotaParts, part)
+			}
+			if evt.Quota1hBurnPct != nil {
+				quotaParts = append(quotaParts, fmt.Sprintf("近 1h 增速: `+%.1f%%/h`", *evt.Quota1hBurnPct))
+			}
+			quotaLine := strings.Join(quotaParts, " · ")
+			if quotaLine == "" {
+				quotaLine = "-"
+			}
+			md = fmt.Sprintf(
+				"**节点**: `%s`\n**上游凭证**: `%s` (`%s`)\n**官方实时水位**: %s\n**触发原因**: %s\n**近 1h 活跃 Top 用户**: %s\n**当前处置**: %s\n**时间 (UTC)**: `%s`",
+				config.FallbackText(evt.NodeID, "-"),
+				config.FallbackText(evt.TargetAuthID, "-"),
+				config.FallbackText(evt.TargetProvider, "-"),
+				quotaLine,
+				config.FallbackText(evt.Reason, "-"),
+				config.FallbackText(evt.TopCallersSummary, "暂无近 1h 用户分布"),
+				config.FallbackText(evt.QuotaActionSummary, "仅告警"),
+				evt.Timestamp.Format(time.RFC3339),
+			)
 		} else if evt.Action == "upstream_poison" || evt.Action == "upstream_poison_isolated" || evt.Action == "upstream_proxy_error" || evt.Action == "upstream_error" || evt.Action == "upstream_content_filter" || evt.Action == "upstream_content_filter_banned" {
 			switch evt.Action {
 			case "upstream_proxy_error":
@@ -196,5 +237,53 @@ func BuildPayload(evt alert.Event) ([]byte, error) {
 	if strings.TrimSpace(evt.AutoBanStatus) != "" {
 		generic["auto_ban_status"] = strings.TrimSpace(evt.AutoBanStatus)
 	}
+	if evt.Quota5hPct != nil {
+		generic["quota_5h_pct"] = *evt.Quota5hPct
+	}
+	if evt.Quota5hResetAt != nil {
+		generic["quota_5h_reset_at"] = evt.Quota5hResetAt.Format(time.RFC3339)
+	}
+	if evt.Quota7dPct != nil {
+		generic["quota_7d_pct"] = *evt.Quota7dPct
+	}
+	if evt.Quota7dResetAt != nil {
+		generic["quota_7d_reset_at"] = evt.Quota7dResetAt.Format(time.RFC3339)
+	}
+	if evt.Quota1hBurnPct != nil {
+		generic["quota_1h_burn_pct"] = *evt.Quota1hBurnPct
+	}
+	if strings.TrimSpace(evt.TopCallersSummary) != "" {
+		generic["top_callers_1h"] = strings.TrimSpace(evt.TopCallersSummary)
+	}
+	if strings.TrimSpace(evt.QuotaActionSummary) != "" {
+		generic["quota_action_summary"] = strings.TrimSpace(evt.QuotaActionSummary)
+	}
 	return json.Marshal(generic)
+}
+
+func formatQuotaRemain(d time.Duration) string {
+	if d <= 0 {
+		return "即将重置"
+	}
+	totalMin := int(d.Minutes())
+	if totalMin < 60 {
+		if totalMin < 1 {
+			return "<1m"
+		}
+		return fmt.Sprintf("%dm", totalMin)
+	}
+	hours := totalMin / 60
+	mins := totalMin % 60
+	if hours >= 24 {
+		days := hours / 24
+		remH := hours % 24
+		if remH == 0 {
+			return fmt.Sprintf("%dd", days)
+		}
+		return fmt.Sprintf("%dd%dh", days, remH)
+	}
+	if mins == 0 {
+		return fmt.Sprintf("%dh", hours)
+	}
+	return fmt.Sprintf("%dh%dm", hours, mins)
 }

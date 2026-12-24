@@ -52,11 +52,12 @@ type PolicyConfig struct {
 	ErrorDetailMode string            `json:"error_detail_mode"`    // detailed | generic
 	RejectStatus    int               `json:"reject_status_code"`
 
-	// 1. Upstream provider OAuth consistency, per-OAuth concurrency, and generic per-model gates.
+	// 1. Upstream provider OAuth consistency, per-OAuth concurrency, quota guard, and generic per-model gates.
 	UpstreamRules            map[string]UpstreamGuardRule `json:"upstream_rules"`
 	OAuthAuthMaxConcurrency  int                          `json:"oauth_auth_max_concurrency"`
 	OAuthLeaseTTLSeconds     int                          `json:"oauth_lease_ttl_seconds"`
 	OAuthConcurrencyFallback bool                         `json:"oauth_concurrency_fallback"`
+	OAuthQuotaGuard          OAuthQuotaGuardConfig        `json:"oauth_quota_guard"`
 	ModelRateLimits          []ModelRateLimitRule         `json:"model_rate_limits,omitempty"`
 
 	// 2. Cluster-wide behavior analytics (evaluated centrally on control-plane).
@@ -107,6 +108,7 @@ type RuntimeSnapshot struct {
 	OAuthAuthMaxConcurrency  int                          `json:"oauth_auth_max_concurrency"`
 	OAuthLeaseTTLSeconds     int                          `json:"oauth_lease_ttl_seconds"`
 	OAuthConcurrencyFallback bool                         `json:"oauth_concurrency_fallback"`
+	OAuthQuotaGuard          OAuthQuotaGuardConfig        `json:"oauth_quota_guard"`
 	ModelRateLimits          []ModelRateLimitRule         `json:"model_rate_limits,omitempty"`
 	CallerIDHeaders          []string                     `json:"caller_id_headers"`
 	TrustedIPHeaders         []string                     `json:"trusted_ip_headers"`
@@ -169,6 +171,7 @@ func DefaultPolicyConfig() PolicyConfig {
 		OAuthAuthMaxConcurrency:  4,
 		OAuthLeaseTTLSeconds:     900,
 		OAuthConcurrencyFallback: true,
+		OAuthQuotaGuard:          DefaultOAuthQuotaGuardConfig(),
 		AntiProxy: config.AntiProxyConfig{
 			Enabled:            true,
 			MaxDeviceIDs24h:    3,

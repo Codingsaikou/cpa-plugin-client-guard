@@ -231,6 +231,7 @@ func (s *Service) rebuildSnapshotLocked() {
 		OAuthAuthMaxConcurrency:  s.policy.OAuthAuthMaxConcurrency,
 		OAuthLeaseTTLSeconds:     s.policy.OAuthLeaseTTLSeconds,
 		OAuthConcurrencyFallback: s.policy.OAuthConcurrencyFallback,
+		OAuthQuotaGuard:          s.policy.OAuthQuotaGuard,
 		ModelRateLimits:          modelLimits,
 		CallerIDHeaders:          s.policy.CallerIDHeaders,
 		TrustedIPHeaders:         s.policy.TrustedIPHeaders,
@@ -316,6 +317,9 @@ func (s *Service) IngestEvents(ctx context.Context, events []protocol.TelemetryE
 		}
 		if out.AlertEvent != nil {
 			s.alerts.Enqueue(pol.Alerting, *out.AlertEvent)
+		}
+		if out.QuotaAlertEvent != nil {
+			s.alerts.Enqueue(pol.Alerting, *out.QuotaAlertEvent)
 		}
 	}
 
@@ -453,6 +457,7 @@ func (s *Service) UpdatePolicy(ctx context.Context, next protocol.PolicyConfig, 
 	if next.UpstreamRules == nil {
 		next.UpstreamRules = map[string]protocol.UpstreamGuardRule{}
 	}
+	next.OAuthQuotaGuard = protocol.NormalizeOAuthQuotaGuard(next.OAuthQuotaGuard)
 	if len(next.ModelRateLimits) > 0 {
 		cleanLimits := make([]protocol.ModelRateLimitRule, 0, len(next.ModelRateLimits))
 		for i, r := range next.ModelRateLimits {

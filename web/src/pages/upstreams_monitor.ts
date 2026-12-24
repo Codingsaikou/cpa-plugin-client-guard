@@ -4,13 +4,14 @@ import { openConfirm } from '../components/modal';
 import { toast } from '../components/toast';
 import { state } from '../store/state';
 import type { NavActions, OAuthAuthHealthView, UpstreamIncident } from '../types/guard';
-import { copyToClipboard, esc, fmtDateTime, formatCallerDisplay } from '../utils/dom';
+import { copyToClipboard, esc, fmtDateTime, fmtResetRemain, formatCallerDisplay } from '../utils/dom';
 import {
   diagnoseAuthHealth,
   diagnoseIncident,
   healthStatusBadge,
   incidentCategoryBadge,
   renderHealthSignalPills,
+  renderQuotaBars,
 } from '../utils/labels';
 
 function shortAuthName(authId?: string): string {
@@ -132,10 +133,11 @@ export function renderUpstreamsMonitor(container: HTMLElement, onRefresh: () => 
           <th>节点</th>
           <th>OAuth 订阅账号</th>
           <th>健康状态</th>
+          <th style="min-width:185px;">官方水位（5h / 7d）</th>
           <th>24h 共用人数</th>
           <th>请求量（1m / 1h / 24h）</th>
           <th style="min-width:160px;">24h 异常信号</th>
-          <th style="min-width:220px;">最近一次异常</th>
+          <th style="min-width:200px;">最近一次异常</th>
           <th></th>
         </tr>
       </thead>
@@ -151,6 +153,7 @@ export function renderUpstreamsMonitor(container: HTMLElement, onRefresh: () => 
                 ${h.provider ? `<div class="caller-sub">${esc(h.provider)}</div>` : ''}
               </td>
               <td>${healthStatusBadge(h.health_status)}</td>
+              <td>${renderQuotaBars(h, state.policy)}</td>
               <td>
                 <strong style="color:${h.active_callers_24h >= 3 ? 'var(--warn)' : 'var(--text)'};">${h.active_callers_24h} 人</strong>
                 ${callerPreview ? `<div class="caller-sub" style="max-width:170px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(callerPreview)}</div>` : ''}
@@ -321,6 +324,34 @@ function openAuthHealthDrawer(
       <div class="advice-title">${esc(advice.title)}</div>
       <div>${esc(advice.body)}</div>
     </div>
+
+    ${
+      typeof h.quota_5h_pct === 'number' || typeof h.quota_7d_pct === 'number'
+        ? `<div class="kv-grid" style="margin-bottom:14px;">
+            <div class="kv-item">
+              <span>5h 官方水位${h.quota_5h_reset_at ? `（${esc(fmtResetRemain(h.quota_5h_reset_at))}）` : ''}</span>
+              <strong class="mono">${typeof h.quota_5h_pct === 'number' ? `${h.quota_5h_pct.toFixed(1)}%` : '—'}${typeof h.quota_1h_burn_pct === 'number' ? ` · 近 1h +${h.quota_1h_burn_pct.toFixed(1)}%` : ''}</strong>
+            </div>
+            <div class="kv-item">
+              <span>7d 官方水位${h.quota_7d_reset_at ? `（${esc(fmtResetRemain(h.quota_7d_reset_at))}）` : ''}</span>
+              <strong class="mono">${typeof h.quota_7d_pct === 'number' ? `${h.quota_7d_pct.toFixed(1)}%` : '—'}</strong>
+            </div>
+            ${h.quota_5h_reset_at ? `<div class="kv-item"><span>5h 重置时间</span><strong class="mono">${esc(fmtDateTime(h.quota_5h_reset_at))}</strong></div>` : ''}
+            ${h.quota_updated_at ? `<div class="kv-item"><span>水位更新时间</span><strong class="mono">${esc(fmtDateTime(h.quota_updated_at))}</strong></div>` : ''}
+          </div>`
+        : ''
+    }
+
+    ${
+      (h.top_callers_1h || []).length > 0
+        ? `<h4 style="margin:0 0 8px;font-size:13px;color:var(--text-2);">近 1h 活跃用户请求分布（Top ${(h.top_callers_1h || []).length}）</h4>
+           <div class="chip-list" style="margin-bottom:16px;">
+             ${(h.top_callers_1h || [])
+               .map((tc) => `<button type="button" class="chip-btn" data-jump-user="${esc(tc.display)}">${esc(tc.display)} <strong>(${tc.reqs_1h}次)</strong> →</button>`)
+               .join('')}
+           </div>`
+        : ''
+    }
 
     ${
       h.last_error
