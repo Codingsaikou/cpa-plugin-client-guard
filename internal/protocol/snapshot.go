@@ -94,8 +94,16 @@ type DecisionEntry struct {
 	Active       bool       `json:"active"`
 }
 
-// RuntimeSnapshot is the tiny JSON bundle polled every 3 seconds by thin CPA agents
-// (with ETag / 304 Not Modified support).
+// ContentFilterAutoBanSnapshot syncs deterministic high-risk content-refusal rules
+// to thin CPA agents for 0ms local pre-banning before the control-plane snapshot roundtrip completes.
+type ContentFilterAutoBanSnapshot struct {
+	Enabled   bool     `json:"enabled"`
+	Keywords  []string `json:"keywords,omitempty"`
+	Threshold int      `json:"threshold,omitempty"`
+}
+
+// RuntimeSnapshot is the tiny JSON bundle polled/pushed to thin CPA agents
+// (with ETag / 304 Not Modified and optional long-poll support).
 type RuntimeSnapshot struct {
 	Revision                 int64                        `json:"revision"`
 	GeneratedAt              time.Time                    `json:"generated_at"`
@@ -109,6 +117,7 @@ type RuntimeSnapshot struct {
 	OAuthLeaseTTLSeconds     int                          `json:"oauth_lease_ttl_seconds"`
 	OAuthConcurrencyFallback bool                         `json:"oauth_concurrency_fallback"`
 	OAuthQuotaGuard          OAuthQuotaGuardConfig        `json:"oauth_quota_guard"`
+	ContentFilterAutoBan     ContentFilterAutoBanSnapshot `json:"content_filter_auto_ban"`
 	ModelRateLimits          []ModelRateLimitRule         `json:"model_rate_limits,omitempty"`
 	CallerIDHeaders          []string                     `json:"caller_id_headers"`
 	TrustedIPHeaders         []string                     `json:"trusted_ip_headers"`

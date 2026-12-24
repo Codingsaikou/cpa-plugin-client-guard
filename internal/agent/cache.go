@@ -11,16 +11,20 @@ import (
 
 // CompiledSnapshot is the immutable, O(1)-lookup runtime state swapped atomically by the background poller.
 type CompiledSnapshot struct {
-	Raw              protocol.RuntimeSnapshot
-	CompiledCfg      *config.CompiledConfig
-	UpstreamRules    map[string]*config.CompiledUpstreamRule
-	Whitelist        map[string]struct{}
-	Banned           map[string]protocol.DecisionEntry
-	Degraded         map[string]protocol.DecisionEntry
-	CallerIDHeaders  []string
-	TrustedIPHeaders []string
-	FromCP           bool
-	LoadedAt         time.Time
+	Raw                         protocol.RuntimeSnapshot
+	CompiledCfg                 *config.CompiledConfig
+	UpstreamRules               map[string]*config.CompiledUpstreamRule
+	Whitelist                   map[string]struct{}
+	Banned                      map[string]protocol.DecisionEntry
+	Degraded                    map[string]protocol.DecisionEntry
+	CallerIDHeaders             []string
+	TrustedIPHeaders            []string
+	ContentFilterAutoBanEnabled bool
+	ContentFilterKeywords       []string
+	ContentFilterKeywordsLower  []string
+	ContentFilterThreshold      int
+	FromCP                      bool
+	LoadedAt                    time.Time
 }
 
 // DefaultFallbackSnapshot constructs a safe local-only snapshot before the first control plane sync succeeds.
@@ -42,13 +46,18 @@ func DefaultFallbackSnapshot(localMode string, now time.Time) *CompiledSnapshot 
 		OAuthLeaseTTLSeconds:     pol.OAuthLeaseTTLSeconds,
 		OAuthConcurrencyFallback: pol.OAuthConcurrencyFallback,
 		OAuthQuotaGuard:          pol.OAuthQuotaGuard,
-		CallerIDHeaders:          pol.CallerIDHeaders,
-		TrustedIPHeaders:         pol.TrustedIPHeaders,
-		WhitelistCallers:         pol.WhitelistCallers,
-		CustomClients:            pol.CustomClients,
-		CustomConflicts:          pol.CustomConflicts,
-		BannedCallers:            map[string]protocol.DecisionEntry{},
-		DegradedCallers:          map[string]protocol.DecisionEntry{},
+		ContentFilterAutoBan: protocol.ContentFilterAutoBanSnapshot{
+			Enabled:   pol.UpstreamMonitor.ContentFilterAutoBanEnabled,
+			Keywords:  append([]string(nil), pol.UpstreamMonitor.ContentFilterAutoBanKeywords...),
+			Threshold: pol.UpstreamMonitor.ContentFilterAutoBanThreshold,
+		},
+		CallerIDHeaders:  pol.CallerIDHeaders,
+		TrustedIPHeaders: pol.TrustedIPHeaders,
+		WhitelistCallers: pol.WhitelistCallers,
+		CustomClients:    pol.CustomClients,
+		CustomConflicts:  pol.CustomConflicts,
+		BannedCallers:    map[string]protocol.DecisionEntry{},
+		DegradedCallers:  map[string]protocol.DecisionEntry{},
 	}
 	return CompileSnapshot(snap, false, now)
 }
@@ -153,6 +162,19 @@ func CompileSnapshot(snap protocol.RuntimeSnapshot, fromCP bool, now time.Time) 
 		ipHdrs = []string{"X-Guard-Real-IP", "CF-Connecting-IP", "X-Real-IP", "X-Forwarded-For"}
 	}
 
+	cfKeywords := make([]string, 0, len(snap.ContentFilterAutoBan.Keywords))
+	cfKeywordsLower := make([]string, 0, len(snap.ContentFilterAutoBan.Keywords))
+	for _, kw := range snap.ContentFilterAutoBan.Keywords {
+		if kw = strings.TrimSpace(kw); kw != "" {
+			cfKeywords = append(cfKeywords, kw)
+			cfKeywordsLower = append(cfKeywordsLower, strings.ToLower(kw))
+		}
+	}
+	cfThreshold := snap.ContentFilterAutoBan.Threshold
+	if cfThreshold <= 0 {
+		cfThreshold = 1
+	}
+
 	return &CompiledSnapshot{
 		Raw: snap,
 		CompiledCfg: &config.CompiledConfig{
@@ -166,14 +188,18 @@ func CompileSnapshot(snap protocol.RuntimeSnapshot, fromCP bool, now time.Time) 
 			UpstreamRules: upRules,
 			CustomClients: compiledCustomClients,
 		},
-		UpstreamRules:    upRules,
-		Whitelist:        wl,
-		Banned:           banned,
-		Degraded:         degraded,
-		CallerIDHeaders:  callerHdrs,
-		TrustedIPHeaders: ipHdrs,
-		FromCP:           fromCP,
-		LoadedAt:         now,
+		UpstreamRules:               upRules,
+		Whitelist:                   wl,
+		Banned:                      banned,
+		Degraded:                    degraded,
+		CallerIDHeaders:             callerHdrs,
+		TrustedIPHeaders:            ipHdrs,
+		ContentFilterAutoBanEnabled: snap.ContentFilterAutoBan.Enabled && len(cfKeywordsLower) > 0,
+		ContentFilterKeywords:       cfKeywords,
+		ContentFilterKeywordsLower:  cfKeywordsLower,
+		ContentFilterThreshold:      cfThreshold,
+		FromCP:                      fromCP,
+		LoadedAt:                    now,
 	}
 }
 

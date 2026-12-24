@@ -50,6 +50,7 @@ func main() {
 		log.Printf("ERROR guard-control-plane server error: %v", errServe)
 	}
 
+	svc.BeginShutdown()
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	if errShutdown := httpServer.Shutdown(shutdownCtx); errShutdown != nil {

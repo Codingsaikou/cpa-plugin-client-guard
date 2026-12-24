@@ -90,6 +90,7 @@ type Engine struct {
 	leases       *OAuthLeasePool
 	modelLimiter *ModelLimiter
 	quotaTracker *OAuthQuotaTracker
+	localPreBan  *LocalPreBanPool
 
 	shipperMu sync.Mutex
 	shipper   *Shipper
@@ -125,6 +126,7 @@ func NewEngine(host HostGateway, nowFunc func() time.Time) *Engine {
 		leases:         NewOAuthLeasePool(nowFunc),
 		modelLimiter:   NewModelLimiter(nowFunc),
 		quotaTracker:   NewOAuthQuotaTracker(),
+		localPreBan:    NewLocalPreBanPool(),
 		reqCache:       make(map[string]*pendingReq),
 		authCache:      make(map[string]cachedAuthMeta),
 		quotaAuditLast: make(map[string]time.Time),
@@ -179,7 +181,7 @@ func (e *Engine) ConfigureFromYAML(rawYAML []byte) error {
 	e.shipperMu.Lock()
 	if e.shipper == nil {
 		if cfg.ControlPlaneURL != "" {
-			sh := NewShipper(cfg, e.applySnapshot, e.buildHeartbeat)
+			sh := NewShipper(cfg, e.applySnapshot, e.buildHeartbeat, e.handleIngestAck, e.nowFunc)
 			e.shipper = sh
 			sh.Start()
 		}
@@ -209,8 +211,14 @@ func (e *Engine) ShipperRef() *Shipper {
 }
 
 func (e *Engine) applySnapshot(snap protocol.RuntimeSnapshot) {
-	compiled := CompileSnapshot(snap, true, e.nowFunc())
+	now := e.nowFunc()
+	compiled := CompileSnapshot(snap, true, now)
 	e.snap.Store(compiled)
+	e.localPreBan.OnSnapshotApplied(compiled, now)
+}
+
+func (e *Engine) handleIngestAck(revision int64, batchSentAt time.Time) {
+	e.localPreBan.OnIngestAck(revision, batchSentAt)
 }
 
 func (e *Engine) buildHeartbeat() protocol.NodeHeartbeat {
@@ -274,10 +282,18 @@ func (e *Engine) EvaluateBeforeAuth(req InterceptRequest) InterceptOutcome {
 		sourceFormat:   req.SourceFormat,
 	}
 
-	// 1. O(1) snapshot blacklist enforcement (cluster-wide isolation synced from control plane).
+	// 1. O(1) blacklist enforcement: cluster snapshot + 0ms local pre-ban bridge.
 	if !whitelisted {
-		if dec, banned := snap.LookupBanned(callerID, now); banned {
-			reason := dec.Reason
+		var reason string
+		banned := false
+		if dec, ok := snap.LookupBanned(callerID, now); ok {
+			banned = true
+			reason = dec.Reason
+		} else if preReason, okPre := e.localPreBan.Lookup(callerID, now); okPre {
+			banned = true
+			reason = preReason
+		}
+		if banned {
 			if reason == "" {
 				reason = "caller isolated by cluster risk control policy"
 			}
@@ -567,10 +583,14 @@ func (e *Engine) HandleRequestComplete(req CompletionRequest) {
 	}
 
 	cfg := e.CurrentConfig()
+	now := e.nowFunc()
+	snap := e.CurrentSnapshot()
+	mode := snap.EffectiveMode(cfg.NodeID)
+
 	ev := protocol.TelemetryEvent{
 		Kind:           protocol.EventKindCompletion,
 		NodeID:         cfg.NodeID,
-		Timestamp:      e.nowFunc().UTC(),
+		Timestamp:      now.UTC(),
 		RequestID:      req.RequestID,
 		TraceID:        req.TraceID,
 		StatusCode:     req.StatusCode,
@@ -579,6 +599,7 @@ func (e *Engine) HandleRequestComplete(req CompletionRequest) {
 		UpstreamModel:  req.Model,
 		RequestedModel: req.RequestedModel,
 	}
+	urgent := req.StatusCode == http.StatusUnauthorized || req.StatusCode == http.StatusForbidden
 	if st != nil {
 		ev.CallerID = st.callerID
 		ev.CallerDisplay = st.callerDisplay
@@ -594,8 +615,26 @@ func (e *Engine) HandleRequestComplete(req CompletionRequest) {
 		if ev.RequestedModel == "" {
 			ev.RequestedModel = st.requestedModel
 		}
+
+		// 0ms local pre-ban bridge on deterministic high-risk content-safety refusals so
+		// immediate client retries (0.5-1.2s later) never hit upstream a second time.
+		if !st.whitelisted && mode != config.GlobalModeBypass {
+			matched, preBanned, kw := e.localPreBan.MatchAndRecord(st.callerID, req.Error, snap, mode == config.GlobalModeEnforce, now)
+			if matched {
+				urgent = true
+			}
+			if preBanned {
+				e.emitHostLog(req.HostCallbackID, "warn", "client-guard pre-banned caller locally on high-risk content refusal", map[string]any{
+					"caller_id": st.callerID, "keyword": kw, "provider": st.targetProvider, "auth_id": st.targetAuthID,
+				})
+			}
+		}
 	}
-	e.enqueueEvent(ev)
+	if urgent {
+		e.enqueueEventUrgent(ev)
+	} else {
+		e.enqueueEvent(ev)
+	}
 }
 
 // HandleUsageRecord ships passive token accounting and official 5h/7d OAuth quota headers
@@ -683,30 +722,31 @@ func (e *Engine) StatusPayload() map[string]any {
 		lastSync, lastSyncErr, lastIngest, lastIngestErr = sh.SyncStatus()
 	}
 	return map[string]any{
-		"mode":               "v3-thin-agent",
-		"version":            config.PluginVersion,
-		"node_id":            cfg.NodeID,
-		"enabled":            cfg.Enabled,
-		"fail_open":          cfg.IsFailOpen(),
-		"global_mode":        snap.Raw.GlobalMode,
-		"effective_mode":     snap.EffectiveMode(cfg.NodeID),
-		"snapshot_revision":  snap.Raw.Revision,
-		"snapshot_from_cp":   snap.FromCP,
-		"control_plane_url":  cfg.ControlPlaneURL,
-		"console_public_url": cfg.ConsolePublicURL,
-		"in_flight_oauth":    e.leases.InFlightTotal(),
-		"banned_entries":     len(snap.Banned),
-		"degraded_entries":   len(snap.Degraded),
-		"total_requests":     e.totalRequests.Load(),
-		"total_blocked":      e.totalBlocked.Load(),
-		"total_fallbacks":    e.totalFallbacks.Load(),
-		"shipped_events":     shipped,
-		"dropped_events":     dropped,
-		"last_sync_at":       lastSync,
-		"last_sync_error":    lastSyncErr,
-		"last_ingest_at":     lastIngest,
-		"last_ingest_error":  lastIngestErr,
-		"uptime_seconds":     int64(e.nowFunc().Sub(e.startedAt).Seconds()),
+		"mode":                     "v3-thin-agent",
+		"version":                  config.PluginVersion,
+		"node_id":                  cfg.NodeID,
+		"enabled":                  cfg.Enabled,
+		"fail_open":                cfg.IsFailOpen(),
+		"global_mode":              snap.Raw.GlobalMode,
+		"effective_mode":           snap.EffectiveMode(cfg.NodeID),
+		"snapshot_revision":        snap.Raw.Revision,
+		"snapshot_from_cp":         snap.FromCP,
+		"control_plane_url":        cfg.ControlPlaneURL,
+		"console_public_url":       cfg.ConsolePublicURL,
+		"in_flight_oauth":          e.leases.InFlightTotal(),
+		"banned_entries":           len(snap.Banned),
+		"local_pre_banned_entries": e.localPreBan.ActiveCount(e.nowFunc()),
+		"degraded_entries":         len(snap.Degraded),
+		"total_requests":           e.totalRequests.Load(),
+		"total_blocked":            e.totalBlocked.Load(),
+		"total_fallbacks":          e.totalFallbacks.Load(),
+		"shipped_events":           shipped,
+		"dropped_events":           dropped,
+		"last_sync_at":             lastSync,
+		"last_sync_error":          lastSyncErr,
+		"last_ingest_at":           lastIngest,
+		"last_ingest_error":        lastIngestErr,
+		"uptime_seconds":           int64(e.nowFunc().Sub(e.startedAt).Seconds()),
 	}
 }
 
@@ -740,6 +780,12 @@ func (e *Engine) RenderMetrics() string {
 func (e *Engine) enqueueEvent(ev protocol.TelemetryEvent) {
 	if sh := e.ShipperRef(); sh != nil {
 		sh.Enqueue(ev)
+	}
+}
+
+func (e *Engine) enqueueEventUrgent(ev protocol.TelemetryEvent) {
+	if sh := e.ShipperRef(); sh != nil {
+		sh.EnqueueUrgent(ev)
 	}
 }
 

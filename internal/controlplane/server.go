@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/Codingsaikou/cpa-plugin-client-guard/internal/protocol"
 	"github.com/MoeForge/moego/json"
@@ -218,25 +219,60 @@ func (s *Server) handleIngestEvents(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, res)
 }
 
+const maxSnapshotLongPollSeconds = 30
+
 func (s *Server) handleRuntimeSnapshot(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
 		return
 	}
-	snap := s.svc.RuntimeSnapshot()
-	etag := fmt.Sprintf(`"rev-%d"`, snap.Revision)
-	w.Header().Set("ETag", etag)
-	if inm := strings.TrimSpace(r.Header.Get("If-None-Match")); inm == etag {
-		w.WriteHeader(http.StatusNotModified)
-		return
+
+	clientRev, hasClientRev := parseClientSnapshotRevision(r)
+	waitSec := 0
+	if rawWait := strings.TrimSpace(r.URL.Query().Get("wait")); rawWait != "" {
+		if parsed, err := strconv.Atoi(rawWait); err == nil && parsed > 0 {
+			if parsed > maxSnapshotLongPollSeconds {
+				parsed = maxSnapshotLongPollSeconds
+			}
+			waitSec = parsed
+		}
 	}
-	if revParam := strings.TrimSpace(r.URL.Query().Get("revision")); revParam != "" {
-		if wantRev, err := strconv.ParseInt(revParam, 10, 64); err == nil && wantRev == snap.Revision {
+
+	snap := s.svc.RuntimeSnapshot()
+	if hasClientRev && clientRev == snap.Revision {
+		if waitSec <= 0 {
+			w.Header().Set("ETag", fmt.Sprintf(`"rev-%d"`, snap.Revision))
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
+		var changed bool
+		snap, changed = s.svc.WaitSnapshotChange(r.Context(), clientRev, time.Duration(waitSec)*time.Second)
+		if !changed || snap.Revision == clientRev {
+			w.Header().Set("ETag", fmt.Sprintf(`"rev-%d"`, snap.Revision))
 			w.WriteHeader(http.StatusNotModified)
 			return
 		}
 	}
+
+	w.Header().Set("ETag", fmt.Sprintf(`"rev-%d"`, snap.Revision))
 	writeJSON(w, http.StatusOK, snap)
+}
+
+func parseClientSnapshotRevision(r *http.Request) (int64, bool) {
+	if revParam := strings.TrimSpace(r.URL.Query().Get("revision")); revParam != "" {
+		if v, err := strconv.ParseInt(revParam, 10, 64); err == nil && v > 0 {
+			return v, true
+		}
+	}
+	if inm := strings.TrimSpace(r.Header.Get("If-None-Match")); inm != "" {
+		inm = strings.Trim(inm, `"`)
+		if strings.HasPrefix(inm, "rev-") {
+			if v, err := strconv.ParseInt(strings.TrimPrefix(inm, "rev-"), 10, 64); err == nil && v > 0 {
+				return v, true
+			}
+		}
+	}
+	return 0, false
 }
 
 func (s *Server) handleHeartbeat(w http.ResponseWriter, r *http.Request) {

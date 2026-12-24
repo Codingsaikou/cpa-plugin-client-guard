@@ -37,9 +37,11 @@ type Service struct {
 	snapshotRev        int64
 	cachedSnap         protocol.RuntimeSnapshot
 	cachedSnapJSON     []byte
+	snapNotifyCh       chan struct{}
 
-	stopCh chan struct{}
-	wg     sync.WaitGroup
+	stopOnce sync.Once
+	stopCh   chan struct{}
+	wg       sync.WaitGroup
 }
 
 func NewService(cfg ServerConfig) (*Service, error) {
@@ -59,6 +61,7 @@ func NewService(cfg ServerConfig) (*Service, error) {
 		nodes:              make(map[string]protocol.NodeStatus),
 		nodeOfflineAlerted: make(map[string]bool),
 		nowFunc:            time.Now,
+		snapNotifyCh:       make(chan struct{}),
 		stopCh:             make(chan struct{}),
 	}
 
@@ -117,12 +120,15 @@ func NewService(cfg ServerConfig) (*Service, error) {
 	return s, nil
 }
 
-func (s *Service) Close() {
-	select {
-	case <-s.stopCh:
-	default:
+// BeginShutdown unblocks all parked snapshot long-poll requests immediately before HTTP server shutdown.
+func (s *Service) BeginShutdown() {
+	s.stopOnce.Do(func() {
 		close(s.stopCh)
-	}
+	})
+}
+
+func (s *Service) Close() {
+	s.BeginShutdown()
 	s.wg.Wait()
 	flushCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	s.flushDirtyProfiles(flushCtx)
@@ -232,16 +238,25 @@ func (s *Service) rebuildSnapshotLocked() {
 		OAuthLeaseTTLSeconds:     s.policy.OAuthLeaseTTLSeconds,
 		OAuthConcurrencyFallback: s.policy.OAuthConcurrencyFallback,
 		OAuthQuotaGuard:          s.policy.OAuthQuotaGuard,
-		ModelRateLimits:          modelLimits,
-		CallerIDHeaders:          s.policy.CallerIDHeaders,
-		TrustedIPHeaders:         s.policy.TrustedIPHeaders,
-		WhitelistCallers:         s.policy.WhitelistCallers,
-		CustomClients:            s.policy.CustomClients,
-		CustomConflicts:          s.policy.CustomConflicts,
-		BannedCallers:            banned,
-		DegradedCallers:          degraded,
+		ContentFilterAutoBan: protocol.ContentFilterAutoBanSnapshot{
+			Enabled:   s.policy.UpstreamMonitor.ContentFilterAutoBanEnabled,
+			Keywords:  append([]string(nil), s.policy.UpstreamMonitor.ContentFilterAutoBanKeywords...),
+			Threshold: s.policy.UpstreamMonitor.ContentFilterAutoBanThreshold,
+		},
+		ModelRateLimits:  modelLimits,
+		CallerIDHeaders:  s.policy.CallerIDHeaders,
+		TrustedIPHeaders: s.policy.TrustedIPHeaders,
+		WhitelistCallers: s.policy.WhitelistCallers,
+		CustomClients:    s.policy.CustomClients,
+		CustomConflicts:  s.policy.CustomConflicts,
+		BannedCallers:    banned,
+		DegradedCallers:  degraded,
 	}
 	s.cachedSnap = snap
+	if s.snapNotifyCh != nil {
+		close(s.snapNotifyCh)
+		s.snapNotifyCh = make(chan struct{})
+	}
 }
 
 // RuntimeSnapshot returns the latest immutable runtime snapshot for thin CPA agents.
@@ -249,6 +264,35 @@ func (s *Service) RuntimeSnapshot() protocol.RuntimeSnapshot {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return s.cachedSnap
+}
+
+// WaitSnapshotChange blocks up to maxWait until the runtime snapshot revision differs from sinceRev,
+// waking all waiting agents immediately when any ban, unban, or policy update is committed.
+func (s *Service) WaitSnapshotChange(ctx context.Context, sinceRev int64, maxWait time.Duration) (protocol.RuntimeSnapshot, bool) {
+	s.mu.RLock()
+	cur := s.cachedSnap
+	ch := s.snapNotifyCh
+	s.mu.RUnlock()
+
+	if cur.Revision != sinceRev {
+		return cur, true
+	}
+	if maxWait <= 0 || ch == nil {
+		return cur, false
+	}
+
+	timer := time.NewTimer(maxWait)
+	defer timer.Stop()
+	select {
+	case <-ch:
+		return s.RuntimeSnapshot(), true
+	case <-s.stopCh:
+		return s.RuntimeSnapshot(), false
+	case <-ctx.Done():
+		return s.RuntimeSnapshot(), false
+	case <-timer.C:
+		return s.RuntimeSnapshot(), false
+	}
 }
 
 // IngestEvents processes a batch of asynchronous telemetry events from a CPA agent.
