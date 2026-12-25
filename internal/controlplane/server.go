@@ -75,6 +75,9 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("/api/v1/admin/decisions", s.withAdminAuth(withGzip(s.handleDecisions)))
 	s.mux.HandleFunc("/api/v1/admin/decisions/action", s.withAdminAuth(withGzip(s.handleDecisionAction)))
 	s.mux.HandleFunc("/api/v1/admin/newapi/user-action", s.withAdminAuth(withGzip(s.handleNewAPIUserAction)))
+	s.mux.HandleFunc("/api/v1/admin/newapi/channels", s.withAdminAuth(withGzip(s.handleNewAPIChannels)))
+	s.mux.HandleFunc("/api/v1/admin/newapi/channels/resume", s.withAdminAuth(withGzip(s.handleNewAPIChannelResume)))
+	s.mux.HandleFunc("/api/v1/admin/channel-pauses", s.withAdminAuth(withGzip(s.handleChannelPauses)))
 	s.mux.HandleFunc("/api/v1/admin/incidents", s.withAdminAuth(withGzip(s.handleIncidents)))
 	s.mux.HandleFunc("/api/v1/admin/auth-health", s.withAdminAuth(withGzip(s.handleAuthHealth)))
 	s.mux.HandleFunc("/api/v1/admin/policy", s.withAdminAuth(withGzip(s.handlePolicy)))
@@ -390,6 +393,52 @@ func (s *Server) handleNewAPIUserAction(w http.ResponseWriter, r *http.Request) 
 	}
 	actor := nonEmpty(r.Header.Get("X-Ops-Admin-User"), "admin")
 	if err := s.svc.ExecuteNewAPIUserAction(r.Context(), req.UserID, req.Action, req.Reason, actor); err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handleNewAPIChannels(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		return
+	}
+	channels, err := s.svc.DiscoverNewAPIChannels(r.Context())
+	if err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"channels": channels,
+		"pauses":   s.svc.ListActiveChannelPauses(),
+	})
+}
+
+func (s *Server) handleChannelPauses(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"pauses": s.svc.ListActiveChannelPauses(),
+	})
+}
+
+func (s *Server) handleNewAPIChannelResume(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		return
+	}
+	var req struct {
+		ChannelID int64 `json:"channel_id"`
+	}
+	if err := decodeJSONBody(r, &req); err != nil || req.ChannelID <= 0 {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "valid channel_id is required"})
+		return
+	}
+	actor := nonEmpty(r.Header.Get("X-Ops-Admin-User"), "admin")
+	if err := s.svc.ManualResumeChannel(r.Context(), req.ChannelID, actor); err != nil {
 		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
 		return
 	}

@@ -28,6 +28,47 @@ type OAuthQuotaGuardConfig struct {
 	BlockSingleOnProtect bool `json:"block_single_on_protect"` // false = alert-only on single-account nodes; true = return 429 until reset
 }
 
+// NewAPIChannelBinding maps one (CPA node, provider) pair to a New API channel ID.
+type NewAPIChannelBinding struct {
+	ChannelID   int64  `json:"channel_id"`
+	ChannelName string `json:"channel_name,omitempty"`
+	NodeID      string `json:"node_id"`
+	Provider    string `json:"provider"` // claude | codex | gemini
+	Enabled     bool   `json:"enabled"`
+}
+
+// NewAPIChannelSyncConfig controls automatic New API channel pause on quota protection
+// and automatic resume after the official quota reset window passes.
+type NewAPIChannelSyncConfig struct {
+	Enabled  bool                   `json:"enabled"`
+	Bindings []NewAPIChannelBinding `json:"bindings,omitempty"`
+}
+
+// NormalizeNewAPIChannelSync cleans and deduplicates channel bindings.
+func NormalizeNewAPIChannelSync(cfg NewAPIChannelSyncConfig) NewAPIChannelSyncConfig {
+	if len(cfg.Bindings) == 0 {
+		cfg.Bindings = nil
+		return cfg
+	}
+	seen := make(map[int64]struct{}, len(cfg.Bindings))
+	clean := make([]NewAPIChannelBinding, 0, len(cfg.Bindings))
+	for _, b := range cfg.Bindings {
+		b.NodeID = strings.TrimSpace(b.NodeID)
+		b.Provider = strings.ToLower(strings.TrimSpace(b.Provider))
+		b.ChannelName = strings.TrimSpace(b.ChannelName)
+		if b.ChannelID <= 0 || b.NodeID == "" || b.Provider == "" {
+			continue
+		}
+		if _, dup := seen[b.ChannelID]; dup {
+			continue
+		}
+		seen[b.ChannelID] = struct{}{}
+		clean = append(clean, b)
+	}
+	cfg.Bindings = clean
+	return cfg
+}
+
 // DefaultOAuthQuotaGuardConfig returns safe defaults: alert-only on single-account nodes,
 // automatic backup credential switching on multi-account nodes.
 func DefaultOAuthQuotaGuardConfig() OAuthQuotaGuardConfig {

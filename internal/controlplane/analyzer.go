@@ -177,6 +177,7 @@ type IngestOutcome struct {
 	Incident                *upstream.Incident
 	AlertEvent              *alert.Event
 	QuotaAlertEvent         *alert.Event
+	QuotaProtect            *QuotaProtectSignal
 	ChangedCallerID         string
 }
 
@@ -262,7 +263,7 @@ func (a *Analyzer) ProcessEvent(ev protocol.TelemetryEvent, pol protocol.PolicyC
 
 	case protocol.EventKindUsage:
 		if ev.Quota != nil {
-			out.QuotaAlertEvent = a.recordAuthHealthQuotaLocked(ev, pol, now)
+			out.QuotaAlertEvent, out.QuotaProtect = a.recordAuthHealthQuotaLocked(ev, pol, now)
 		}
 
 		hasTokens := ev.InputTokens > 0 || ev.OutputTokens > 0 || ev.CacheRead > 0

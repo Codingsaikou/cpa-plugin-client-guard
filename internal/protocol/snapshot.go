@@ -58,6 +58,7 @@ type PolicyConfig struct {
 	OAuthLeaseTTLSeconds     int                          `json:"oauth_lease_ttl_seconds"`
 	OAuthConcurrencyFallback bool                         `json:"oauth_concurrency_fallback"`
 	OAuthQuotaGuard          OAuthQuotaGuardConfig        `json:"oauth_quota_guard"`
+	NewAPIChannelSync        NewAPIChannelSyncConfig      `json:"newapi_channel_sync,omitempty"`
 	ModelRateLimits          []ModelRateLimitRule         `json:"model_rate_limits,omitempty"`
 
 	// 2. Cluster-wide behavior analytics (evaluated centrally on control-plane).

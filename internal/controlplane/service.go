@@ -33,6 +33,8 @@ type Service struct {
 	decisions          map[string]protocol.DecisionEntry
 	nodes              map[string]protocol.NodeStatus
 	nodeOfflineAlerted map[string]bool
+	channelPauses      map[int64]ChannelPauseEntry
+	channelLastResumed map[int64]time.Time
 	nowFunc            func() time.Time
 	snapshotRev        int64
 	cachedSnap         protocol.RuntimeSnapshot
@@ -60,6 +62,8 @@ func NewService(cfg ServerConfig) (*Service, error) {
 		decisions:          make(map[string]protocol.DecisionEntry),
 		nodes:              make(map[string]protocol.NodeStatus),
 		nodeOfflineAlerted: make(map[string]bool),
+		channelPauses:      make(map[int64]ChannelPauseEntry),
+		channelLastResumed: make(map[int64]time.Time),
 		nowFunc:            time.Now,
 		snapNotifyCh:       make(chan struct{}),
 		stopCh:             make(chan struct{}),
@@ -97,6 +101,15 @@ func NewService(cfg ServerConfig) (*Service, error) {
 		for _, d := range decs {
 			if d.Active && (d.ExpiresAt == nil || d.ExpiresAt.After(now)) {
 				s.decisions[d.CallerID] = d
+			}
+		}
+	}
+
+	// Load active persisted New API channel pauses so control-plane restarts never lose scheduled auto-resumes.
+	if pauses, errPause := st.ListChannelPauses(ctx, true); errPause == nil {
+		for _, p := range pauses {
+			if p.Active && p.ChannelID > 0 {
+				s.channelPauses[p.ChannelID] = p
 			}
 		}
 	}
@@ -165,6 +178,7 @@ func (s *Service) startBackgroundLoops() {
 				s.checkNodeLiveness()
 			case <-profileFlushTicker.C:
 				s.flushDirtyProfiles(context.Background())
+				s.checkChannelAutoResumes(context.Background())
 			case <-enrichTicker.C:
 				_ = s.enricher.Refresh(context.Background())
 				s.expireDecisionsAndRebuild()
@@ -362,6 +376,24 @@ func (s *Service) IngestEvents(ctx context.Context, events []protocol.TelemetryE
 		if out.AlertEvent != nil {
 			s.alerts.Enqueue(pol.Alerting, *out.AlertEvent)
 		}
+		if out.QuotaProtect != nil {
+			if pausedSummary := s.maybePauseChannelOnQuota(ctx, pol, *out.QuotaProtect, out.QuotaAlertEvent == nil); pausedSummary != "" && out.QuotaAlertEvent != nil {
+				out.QuotaAlertEvent.QuotaActionSummary = pausedSummary + "；" + out.QuotaAlertEvent.QuotaActionSummary
+			}
+		} else if out.Incident != nil && out.Incident.Category == upstream.CategoryRateLimit &&
+			isAccountQuotaRateLimitError(out.Incident.ErrorSummary) {
+			resetAt, pct5h, pct7d := s.analyzer.LatestQuotaResetForAuth(out.Incident.NodeID, out.Incident.TargetAuthID, s.nowFunc().UTC())
+			s.maybePauseChannelOnQuota(ctx, pol, QuotaProtectSignal{
+				NodeID:     out.Incident.NodeID,
+				Provider:   out.Incident.TargetProvider,
+				AuthID:     out.Incident.TargetAuthID,
+				Reason:     fmt.Sprintf("触发官方账号配额 429 限流: %s", trimReasonSummary(out.Incident.ErrorSummary, 160)),
+				ObservedAt: out.Incident.Timestamp,
+				ResetAt:    resetAt,
+				Pct5h:      pct5h,
+				Pct7d:      pct7d,
+			}, true)
+		}
 		if out.QuotaAlertEvent != nil {
 			s.alerts.Enqueue(pol.Alerting, *out.QuotaAlertEvent)
 		}
@@ -502,6 +534,7 @@ func (s *Service) UpdatePolicy(ctx context.Context, next protocol.PolicyConfig, 
 		next.UpstreamRules = map[string]protocol.UpstreamGuardRule{}
 	}
 	next.OAuthQuotaGuard = protocol.NormalizeOAuthQuotaGuard(next.OAuthQuotaGuard)
+	next.NewAPIChannelSync = protocol.NormalizeNewAPIChannelSync(next.NewAPIChannelSync)
 	if len(next.ModelRateLimits) > 0 {
 		cleanLimits := make([]protocol.ModelRateLimitRule, 0, len(next.ModelRateLimits))
 		for i, r := range next.ModelRateLimits {
@@ -745,9 +778,29 @@ func (s *Service) enrichIncidents(list []upstream.Incident) {
 	}
 }
 
-// ListAuthHealth returns 24h upstream OAuth credential crowding and health summaries across all nodes.
+// ListAuthHealth returns 24h upstream OAuth credential crowding and health summaries across all nodes,
+// enriched with any active automated New API channel pause status.
 func (s *Service) ListAuthHealth() []OAuthAuthHealthView {
-	return s.analyzer.ListAuthHealthViews()
+	views := s.analyzer.ListAuthHealthViews()
+	s.mu.RLock()
+	if len(s.channelPauses) > 0 {
+		for i := range views {
+			for _, p := range s.channelPauses {
+				if !p.Active || p.NodeID != views[i].NodeID {
+					continue
+				}
+				if p.AuthID != "" && p.AuthID == views[i].AuthID || (p.AuthID == "" && strings.EqualFold(p.Provider, views[i].Provider)) {
+					views[i].PausedChannelID = p.ChannelID
+					views[i].PausedChannelName = p.ChannelName
+					rt := p.ResumeAt
+					views[i].PausedResumeAt = &rt
+					break
+				}
+			}
+		}
+	}
+	s.mu.RUnlock()
+	return views
 }
 
 // DismissAuthHealth removes a retired/replaced OAuth credential from the 24h health view and clears its cached incidents.

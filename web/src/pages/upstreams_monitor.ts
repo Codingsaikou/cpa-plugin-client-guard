@@ -326,6 +326,18 @@ function openAuthHealthDrawer(
     </div>
 
     ${
+      h.paused_channel_id
+        ? `<div class="advice-box danger" style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;">
+            <div>
+              <div class="advice-title">New API 渠道已自动暂停：#${h.paused_channel_id} ${esc(h.paused_channel_name || '')}</div>
+              <div>预计自动恢复时间：<strong class="mono">${esc(h.paused_resume_at ? fmtDateTime(h.paused_resume_at) : '—')}</strong>${h.paused_resume_at ? `（${esc(fmtResetRemain(h.paused_resume_at))}）` : ''}</div>
+            </div>
+            <button type="button" class="btn btn-sm btn-primary" id="manualResumeChannelBtn">立即恢复渠道</button>
+          </div>`
+        : ''
+    }
+
+    ${
       typeof h.quota_5h_pct === 'number' || typeof h.quota_7d_pct === 'number'
         ? `<div class="kv-grid" style="margin-bottom:14px;">
             <div class="kv-item">
@@ -434,6 +446,27 @@ function openAuthHealthDrawer(
     copyErrBtn.onclick = async () => {
       const ok = await copyToClipboard(h.last_error || '');
       toast(ok ? '已复制完整异常原文' : '复制失败，请手动选中复制', ok ? 'ok' : 'warn');
+    };
+  }
+  const resumeChBtn = document.getElementById('manualResumeChannelBtn') as HTMLButtonElement | null;
+  if (resumeChBtn && h.paused_channel_id) {
+    const chId = h.paused_channel_id;
+    const chName = h.paused_channel_name || `Channel #${chId}`;
+    resumeChBtn.onclick = () => {
+      openConfirm({
+        title: `确认提前恢复 New API 渠道 #${chId}（${chName}）？`,
+        okText: '确认立即恢复',
+        message: '将立即把该 New API 渠道重新设为启用状态，并清除当前自动暂停计划。请确认该账号额度已恢复或可承接流量。',
+        onConfirm: async () => {
+          await apiRequest('/api/v1/admin/newapi/channels/resume', {
+            method: 'POST',
+            body: { channel_id: chId },
+          });
+          toast(`已恢复 New API 渠道 #${chId}（${chName}）`, 'ok');
+          closeDrawer();
+          await onRefresh();
+        },
+      });
     };
   }
   const copyAuthBtn = document.getElementById('copyAuthIdBtn');

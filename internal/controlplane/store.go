@@ -203,6 +203,17 @@ func (s *Store) initSchema(ctx context.Context) error {
 			`CREATE INDEX IF NOT EXISTS idx_cg_v3_ev_node_ts ON cg_v3_audit_events (node_id, ts DESC, id DESC)`,
 			`CREATE INDEX IF NOT EXISTS idx_cg_v3_ev_action ON cg_v3_audit_events (action, ts DESC)`,
 			`CREATE INDEX IF NOT EXISTS idx_cg_v3_ev_caller ON cg_v3_audit_events (caller_id, ts DESC)`,
+			`CREATE TABLE IF NOT EXISTS cg_channel_pauses (
+				channel_id BIGINT PRIMARY KEY,
+				channel_name VARCHAR(128) NOT NULL DEFAULT '',
+				node_id VARCHAR(64) NOT NULL DEFAULT '',
+				provider VARCHAR(64) NOT NULL DEFAULT '',
+				auth_id VARCHAR(128) NOT NULL DEFAULT '',
+				reason TEXT NOT NULL DEFAULT '',
+				paused_at BIGINT NOT NULL,
+				resume_at BIGINT NOT NULL,
+				active BOOLEAN NOT NULL DEFAULT TRUE
+			)`,
 		}
 	} else {
 		stmts = []string{
@@ -265,6 +276,17 @@ func (s *Store) initSchema(ctx context.Context) error {
 				provider TEXT NOT NULL DEFAULT '',
 				rule TEXT NOT NULL DEFAULT '',
 				raw_json TEXT NOT NULL
+			)`,
+			`CREATE TABLE IF NOT EXISTS cg_channel_pauses (
+				channel_id INTEGER PRIMARY KEY,
+				channel_name TEXT NOT NULL DEFAULT '',
+				node_id TEXT NOT NULL DEFAULT '',
+				provider TEXT NOT NULL DEFAULT '',
+				auth_id TEXT NOT NULL DEFAULT '',
+				reason TEXT NOT NULL DEFAULT '',
+				paused_at INTEGER NOT NULL,
+				resume_at INTEGER NOT NULL,
+				active INTEGER NOT NULL DEFAULT 1
 			)`,
 		}
 	}
@@ -738,6 +760,87 @@ func (s *Store) SaveCallerProfileSnapshot(ctx context.Context, snap CallerProfil
 		snap.CallerID, snap.UserID, snap.Username, string(raw), snap.RiskScore, snap.RiskLevel, snap.LastSeen.UnixMilli(),
 	)
 	return err
+}
+
+// ChannelPauseEntry tracks an automated New API channel pause initiated by Client Guard
+// on quota protection so the channel is reliably resumed after the official reset timestamp
+// even across control-plane restarts.
+type ChannelPauseEntry struct {
+	ChannelID   int64     `json:"channel_id"`
+	ChannelName string    `json:"channel_name,omitempty"`
+	NodeID      string    `json:"node_id"`
+	Provider    string    `json:"provider"`
+	AuthID      string    `json:"auth_id,omitempty"`
+	Reason      string    `json:"reason,omitempty"`
+	PausedAt    time.Time `json:"paused_at"`
+	ResumeAt    time.Time `json:"resume_at"`
+	Active      bool      `json:"active"`
+}
+
+// UpsertChannelPause persists an active or completed automated channel pause record.
+func (s *Store) UpsertChannelPause(ctx context.Context, p ChannelPauseEntry) error {
+	if s == nil || s.db == nil || p.ChannelID <= 0 {
+		return nil
+	}
+	pausedMs := p.PausedAt.UnixMilli()
+	if pausedMs <= 0 {
+		pausedMs = time.Now().UnixMilli()
+	}
+	resumeMs := p.ResumeAt.UnixMilli()
+	q := s.rebind(`INSERT INTO cg_channel_pauses (channel_id, channel_name, node_id, provider, auth_id, reason, paused_at, resume_at, active)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT (channel_id) DO UPDATE SET
+			channel_name = EXCLUDED.channel_name,
+			node_id = EXCLUDED.node_id,
+			provider = EXCLUDED.provider,
+			auth_id = EXCLUDED.auth_id,
+			reason = EXCLUDED.reason,
+			paused_at = EXCLUDED.paused_at,
+			resume_at = EXCLUDED.resume_at,
+			active = EXCLUDED.active`)
+	_, err := s.db.ExecContext(ctx, q,
+		p.ChannelID, p.ChannelName, p.NodeID, p.Provider, p.AuthID, p.Reason, pausedMs, resumeMs, p.Active,
+	)
+	return err
+}
+
+// ListChannelPauses loads active (or all) automated channel pause records.
+func (s *Store) ListChannelPauses(ctx context.Context, activeOnly bool) ([]ChannelPauseEntry, error) {
+	if s == nil || s.db == nil {
+		return nil, nil
+	}
+	q := `SELECT channel_id, channel_name, node_id, provider, auth_id, reason, paused_at, resume_at, active FROM cg_channel_pauses`
+	if activeOnly {
+		if s.driver == "postgres" {
+			q += ` WHERE active = TRUE`
+		} else {
+			q += ` WHERE active = 1`
+		}
+	}
+	q += ` ORDER BY resume_at ASC`
+	rows, errQuery := s.db.QueryContext(ctx, q)
+	if errQuery != nil {
+		return nil, errQuery
+	}
+	defer func() { _ = rows.Close() }()
+
+	out := make([]ChannelPauseEntry, 0, 16)
+	for rows.Next() {
+		var p ChannelPauseEntry
+		var pausedMs, resumeMs int64
+		if errScan := rows.Scan(
+			&p.ChannelID, &p.ChannelName, &p.NodeID, &p.Provider, &p.AuthID, &p.Reason,
+			&pausedMs, &resumeMs, &p.Active,
+		); errScan != nil {
+			continue
+		}
+		p.PausedAt = time.UnixMilli(pausedMs).UTC()
+		if resumeMs > 0 {
+			p.ResumeAt = time.UnixMilli(resumeMs).UTC()
+		}
+		out = append(out, p)
+	}
+	return out, nil
 }
 
 // PruneOldData deletes expired audit events and incidents older than retentionDays.

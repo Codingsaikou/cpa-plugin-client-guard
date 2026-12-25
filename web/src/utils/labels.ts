@@ -75,6 +75,12 @@ export function auditActionBadge(action: string): string {
       return '<span class="badge badge-info">仅记录（观察）</span>';
     case 'degrade':
       return '<span class="badge badge-warn">已禁 OAuth 号</span>';
+    case 'channel_auto_paused':
+      return '<span class="badge badge-danger">渠道已自动暂停</span>';
+    case 'channel_auto_resumed':
+      return '<span class="badge badge-ok">渠道已自动恢复</span>';
+    case 'channel_manual_resumed':
+      return '<span class="badge badge-info">渠道已手动恢复</span>';
     default:
       return `<span class="badge badge-neutral">${esc(action || '记录')}</span>`;
   }
@@ -156,6 +162,12 @@ export function renderQuotaBars(h: OAuthAuthHealthView, pol?: PolicyConfig | nul
   }
   if (metaParts.length > 0) {
     rows.push(`<div class="quota-meta-line">${metaParts.join(' · ')}</div>`);
+  }
+  if (h.paused_channel_id) {
+    const resumeHint = fmtResetRemain(h.paused_resume_at);
+    rows.push(
+      `<div style="margin-top:4px;"><span class="badge badge-danger">已暂停 #${h.paused_channel_id}${resumeHint ? ` · ${esc(resumeHint)}恢复` : ''}</span></div>`,
+    );
   }
   return `<div class="quota-bars">${rows.join('')}</div>`;
 }

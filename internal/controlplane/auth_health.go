@@ -64,6 +64,24 @@ type OAuthAuthHealthView struct {
 	QuotaUpdatedAt   *time.Time `json:"quota_updated_at,omitempty"`
 	QuotaLevel       string     `json:"quota_level,omitempty"` // normal | warn | protect
 	QuotaAlertReason string     `json:"quota_alert_reason,omitempty"`
+
+	// Active automated New API channel pause state (populated when channel sync paused this channel).
+	PausedChannelID   int64      `json:"paused_channel_id,omitempty"`
+	PausedChannelName string     `json:"paused_channel_name,omitempty"`
+	PausedResumeAt    *time.Time `json:"paused_resume_at,omitempty"`
+}
+
+// QuotaProtectSignal notifies the control-plane service that an OAuth credential crossed
+// the official 5h/7d protection threshold and may require pausing its mapped New API channel.
+type QuotaProtectSignal struct {
+	NodeID     string
+	Provider   string
+	AuthID     string
+	Reason     string
+	ObservedAt time.Time
+	ResetAt    *time.Time
+	Pct5h      *float64
+	Pct7d      *float64
 }
 
 type quota5hPoint struct {
@@ -184,15 +202,16 @@ func (a *Analyzer) recordAuthHealthRequestLocked(ev protocol.TelemetryEvent, can
 	}
 }
 
-// recordAuthHealthQuotaLocked merges passive 5h/7d official quota observations from Usage events
-// and emits a Feishu alert when warning or protection lines are crossed.
-func (a *Analyzer) recordAuthHealthQuotaLocked(ev protocol.TelemetryEvent, pol protocol.PolicyConfig, now time.Time) *alert.Event {
+// recordAuthHealthQuotaLocked merges passive 5h/7d official quota observations from Usage events,
+// emits a Feishu alert when warning or protection lines are crossed, and returns a QuotaProtectSignal
+// when the protection threshold is reached.
+func (a *Analyzer) recordAuthHealthQuotaLocked(ev protocol.TelemetryEvent, pol protocol.PolicyConfig, now time.Time) (*alert.Event, *QuotaProtectSignal) {
 	if ev.Quota == nil || !isOAuthAuthRef(ev.TargetAuthID, ev.TargetAuthType) {
-		return nil
+		return nil, nil
 	}
 	obs := ev.Quota
 	if !obs.Has5h && !obs.Has7d {
-		return nil
+		return nil, nil
 	}
 	st := a.getOrCreateAuthHealthLocked(ev.NodeID, ev.TargetProvider, ev.TargetAuthID, now)
 	if obs.Source != "" {
@@ -225,20 +244,22 @@ func (a *Analyzer) recordAuthHealthQuotaLocked(ev protocol.TelemetryEvent, pol p
 
 	qCfg := pol.OAuthQuotaGuard
 	if !qCfg.Enabled {
-		return nil
+		return nil, nil
 	}
 
 	eval := evaluateAuthQuota(st, qCfg, now)
 	if eval.level != protocol.QuotaLevelWarn && eval.level != protocol.QuotaLevelProtect {
-		return nil
+		return nil, nil
 	}
 
 	topCallers := computeTopCallers1h(st.callers, now, 3)
 	topSummary := formatTopCallersSummary(topCallers)
 
+	provider := nonEmpty(st.provider, obs.Source)
 	action := "upstream_quota_warn"
 	riskLevel := config.RiskLevelWarn
 	actionSummary := "仅发飞书报警与看板标黄，未对流量限流或压并发"
+	var protectSig *QuotaProtectSignal
 	if eval.level == protocol.QuotaLevelProtect {
 		action = "upstream_quota_protect"
 		riskLevel = config.RiskLevelDegrade
@@ -248,9 +269,19 @@ func (a *Analyzer) recordAuthHealthQuotaLocked(ev protocol.TelemetryEvent, pol p
 		} else {
 			actionSummary = "多号节点自动切备用号；单号节点当前为「仅报警不拦截」"
 		}
+		protectSig = &QuotaProtectSignal{
+			NodeID:     st.nodeID,
+			Provider:   provider,
+			AuthID:     st.authID,
+			Reason:     eval.reason,
+			ObservedAt: now,
+			ResetAt:    pickProtectResetTime(eval),
+			Pct5h:      eval.pct5h,
+			Pct7d:      eval.pct7d,
+		}
 	}
 
-	return &alert.Event{
+	al := &alert.Event{
 		Timestamp:          now.UTC(),
 		PluginID:           config.PluginDisplayName,
 		NodeID:             st.nodeID,
@@ -259,7 +290,7 @@ func (a *Analyzer) recordAuthHealthQuotaLocked(ev protocol.TelemetryEvent, pol p
 		RiskLevel:          riskLevel,
 		RiskTags:           eval.tags,
 		Action:             action,
-		TargetProvider:     nonEmpty(st.provider, obs.Source),
+		TargetProvider:     provider,
 		TargetAuthID:       st.authID,
 		TargetAuthType:     "oauth",
 		Reason:             eval.reason,
@@ -271,6 +302,32 @@ func (a *Analyzer) recordAuthHealthQuotaLocked(ev protocol.TelemetryEvent, pol p
 		TopCallersSummary:  topSummary,
 		QuotaActionSummary: actionSummary,
 	}
+	return al, protectSig
+}
+
+func pickProtectResetTime(eval quotaEvalResult) *time.Time {
+	var best *time.Time
+	has5hProt := false
+	has7dProt := false
+	for _, tag := range eval.tags {
+		if tag == "quota_5h_protect" {
+			has5hProt = true
+		}
+		if tag == "quota_7d_protect" {
+			has7dProt = true
+		}
+	}
+	if has5hProt && eval.reset5h != nil {
+		cp := eval.reset5h.UTC()
+		best = &cp
+	}
+	if has7dProt && eval.reset7d != nil {
+		cp := eval.reset7d.UTC()
+		if best == nil || cp.After(*best) {
+			best = &cp
+		}
+	}
+	return best
 }
 
 func (st *oauthAuthHealthState) appendQuota5hHistory(now time.Time, pct float64, resetUnix int64) {
@@ -651,6 +708,109 @@ func (a *Analyzer) DismissAuthHealth(nodeID, authID string) bool {
 	_, existed := a.authHealth[key]
 	delete(a.authHealth, key)
 	return existed
+}
+
+// AllActiveAuthsProtected reports whether every active OAuth credential seen in the last 24h
+// for (nodeID, provider) is either protected, poisoned, or equals triggeredAuthID.
+// Single-account nodes always return true; multi-account nodes stay active while a healthy backup exists.
+func (a *Analyzer) AllActiveAuthsProtected(nodeID, provider, triggeredAuthID string, qCfg protocol.OAuthQuotaGuardConfig, now time.Time) bool {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	cutoff := now.Add(-24 * time.Hour)
+	for _, st := range a.authHealth {
+		if st.nodeID != nodeID || !strings.EqualFold(st.provider, provider) {
+			continue
+		}
+		if st.lastSeen.Before(cutoff) {
+			continue
+		}
+		if triggeredAuthID != "" && st.authID == triggeredAuthID {
+			continue
+		}
+		if countTimestampsWithin(st.poisonHits, now, 24*time.Hour) > 0 {
+			continue
+		}
+		if evaluateAuthQuota(st, qCfg, now).level == protocol.QuotaLevelProtect {
+			continue
+		}
+		// At least one healthy backup credential exists on this (node, provider).
+		return false
+	}
+	return true
+}
+
+// LatestQuotaResetForAuth returns the most relevant upcoming official reset time cached for an auth.
+func (a *Analyzer) LatestQuotaResetForAuth(nodeID, authID string, now time.Time) (*time.Time, *float64, *float64) {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	st, ok := a.authHealth[nodeID+"|"+authID]
+	if !ok || st == nil {
+		return nil, nil, nil
+	}
+	eval := evaluateAuthQuota(st, a.quotaGuardCfg, now)
+	var resetAt *time.Time
+	if eval.pct7d != nil && *eval.pct7d >= 95 && eval.reset7d != nil && eval.reset7d.After(now) {
+		cp := eval.reset7d.UTC()
+		resetAt = &cp
+	} else if eval.reset5h != nil && eval.reset5h.After(now) {
+		cp := eval.reset5h.UTC()
+		resetAt = &cp
+	} else if eval.reset7d != nil && eval.reset7d.After(now) {
+		cp := eval.reset7d.UTC()
+		resetAt = &cp
+	}
+	return resetAt, eval.pct5h, eval.pct7d
+}
+
+// HasRecentPoison reports whether (nodeID, authID) recorded any 401/403 poison incident in the last 24h.
+func (a *Analyzer) HasRecentPoison(nodeID, authID string, now time.Time) bool {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	if authID != "" {
+		st, ok := a.authHealth[nodeID+"|"+authID]
+		if !ok || st == nil {
+			return false
+		}
+		return countTimestampsWithin(st.poisonHits, now, 24*time.Hour) > 0
+	}
+	for _, st := range a.authHealth {
+		if st.nodeID == nodeID && countTimestampsWithin(st.poisonHits, now, 24*time.Hour) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// ClearAuthQuotaAfterResume resets stale high-watermark quota state for a resumed channel's auth
+// so the dashboard reflects recovery immediately and stale percentages cannot trigger a re-pause loop.
+func (a *Analyzer) ClearAuthQuotaAfterResume(nodeID, provider, authID string, now time.Time) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	for _, st := range a.authHealth {
+		if st.nodeID != nodeID {
+			continue
+		}
+		if authID != "" && st.authID != authID {
+			continue
+		}
+		if authID == "" && provider != "" && !strings.EqualFold(st.provider, provider) {
+			continue
+		}
+		if st.quota5hResetAt == nil || !now.Before(*st.quota5hResetAt) || authID != "" {
+			st.quota5hPct = 0
+			st.quota5hStatus = "allowed"
+			st.quota5hResetAt = nil
+			st.quota5hUpdatedAt = now
+			st.quota5hHistory = nil
+		}
+		if st.quota7dResetAt != nil && !now.Before(*st.quota7dResetAt) {
+			st.quota7dPct = 0
+			st.quota7dStatus = "allowed"
+			st.quota7dResetAt = nil
+			st.quota7dUpdatedAt = now
+		}
+		st.quotaUpdatedAt = now
+	}
 }
 
 func authHealthSeverity(status string) int {

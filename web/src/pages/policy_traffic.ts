@@ -1,10 +1,27 @@
+import { apiRequest } from '../api/client';
 import { closeDrawer, openDrawer } from '../components/drawer';
 import { toast } from '../components/toast';
 import { markDirty, state } from '../store/state';
-import type { GlobalMode, LimitScope, ModelRateLimitRule, OAuthQuotaGuardConfig, UpstreamGuardRule } from '../types/guard';
+import type {
+  GlobalMode,
+  LimitScope,
+  ModelRateLimitRule,
+  NewAPIChannelBinding,
+  NewAPIChannelInfo,
+  NewAPIChannelSyncConfig,
+  OAuthQuotaGuardConfig,
+  UpstreamGuardRule,
+} from '../types/guard';
 import { esc } from '../utils/dom';
 
 const CLIENT_OPTIONS = ['claude-code', 'codex', 'gemini-cli', 'generic'];
+
+function ensureChannelSync(raw?: NewAPIChannelSyncConfig): NewAPIChannelSyncConfig {
+  return {
+    enabled: raw?.enabled ?? false,
+    bindings: raw?.bindings ? raw.bindings : [],
+  };
+}
 
 function ensureQuotaGuard(raw?: OAuthQuotaGuardConfig): OAuthQuotaGuardConfig {
   return {
@@ -61,6 +78,10 @@ export function renderPolicyTraffic(
   const ruleEntries = Object.entries(rules).sort((a, b) => a[0].localeCompare(b[0]));
   const qg = ensureQuotaGuard(pol.oauth_quota_guard);
   pol.oauth_quota_guard = qg;
+  const chSync = ensureChannelSync(pol.newapi_channel_sync);
+  pol.newapi_channel_sync = chSync;
+  const chBindings = chSync.bindings || [];
+  const newapiReady = Boolean(state.overview?.newapi_configured);
 
   container.innerHTML = `
     <div class="policy-action-bar ${state.dirty ? 'dirty' : ''}">
@@ -194,6 +215,75 @@ export function renderPolicyTraffic(
               </select>
             </div>
           </div>
+        </div>
+
+        <div style="margin-top:16px;padding:14px;border-radius:10px;border:1px solid var(--border);background:var(--surface-subtle);">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:10px;">
+            <div>
+              <div style="font-size:13px;font-weight:600;color:var(--text);">
+                联动 New API 渠道自动启停
+                ${chSync.enabled ? ' <span class="badge badge-ok">已开启</span>' : ' <span class="badge badge-neutral">未开启</span>'}
+              </div>
+              <div style="font-size:12px;color:var(--text-3);margin-top:2px;">
+                触及保护线（或撞官方限额 429）时自动停用对应的 New API 渠道，让新会话立即切到其他渠道；到官方重置时间 +1 分钟自动恢复（绝不误开手动禁用或已封号的渠道）。
+              </div>
+            </div>
+            <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+              <button type="button" class="btn btn-sm" id="syncNewAPIChannelsBtn" ${newapiReady ? '' : 'disabled'}>同步 New API 渠道</button>
+              <label class="switch">
+                <input id="chSyncEnabled" type="checkbox" ${chSync.enabled ? 'checked' : ''} ${newapiReady ? '' : 'disabled'} />
+                <span class="switch-track"></span>
+                <span>${chSync.enabled ? '已开启' : '未开启'}</span>
+              </label>
+            </div>
+          </div>
+          ${
+            !newapiReady
+              ? '<div style="font-size:12px;color:var(--warn);">尚未检测到 <code>CG_NEWAPI_ADMIN_TOKEN</code>，请先在控制面 <code>.env</code> 配置后启用。</div>'
+              : chBindings.length === 0
+                ? '<div style="font-size:12px;color:var(--text-3);">点击右上角「同步 New API 渠道」自动拉取渠道列表，勾选需要自动启停的渠道并保存即可。</div>'
+                : `<div class="table-wrap" style="background:#fff;border-radius:8px;"><table>
+                    <thead>
+                      <tr>
+                        <th style="width:52px;">启用</th>
+                        <th>New API 渠道</th>
+                        <th style="width:170px;">关联 CPA 节点</th>
+                        <th style="width:130px;">渠道类型</th>
+                        <th style="width:68px;"></th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      ${chBindings
+                        .map(
+                          (b, idx) => `<tr>
+                            <td><input type="checkbox" data-chb-en="${idx}" ${b.enabled ? 'checked' : ''} /></td>
+                            <td>
+                              <strong>${esc(b.channel_name || `Channel #${b.channel_id}`)}</strong>
+                              <span class="mono" style="font-size:11.5px;color:var(--text-3);margin-left:6px;">#${b.channel_id}</span>
+                            </td>
+                            <td>
+                              <select data-chb-node="${idx}" style="height:28px;padding:0 6px;font-size:12px;">
+                                <option value="">请选择节点...</option>
+                                ${Array.from(new Set([...knownNodes, b.node_id].filter(Boolean)))
+                                  .sort()
+                                  .map((nid) => `<option value="${esc(nid)}"${b.node_id === nid ? ' selected' : ''}>${esc(nid)}</option>`)
+                                  .join('')}
+                              </select>
+                            </td>
+                            <td>
+                              <select data-chb-prov="${idx}" style="height:28px;padding:0 6px;font-size:12px;">
+                                <option value="claude"${b.provider === 'claude' ? ' selected' : ''}>claude</option>
+                                <option value="codex"${b.provider === 'codex' ? ' selected' : ''}>codex</option>
+                                <option value="gemini"${b.provider === 'gemini' ? ' selected' : ''}>gemini</option>
+                              </select>
+                            </td>
+                            <td><button type="button" class="btn btn-sm btn-ghost" data-chb-del="${idx}">移除</button></td>
+                          </tr>`,
+                        )
+                        .join('')}
+                    </tbody>
+                  </table></div>`
+          }
         </div>
       </div>
     </div>
@@ -406,6 +496,92 @@ export function renderPolicyTraffic(
     markDirty();
     onRerender();
   };
+
+  // New API channel auto-pause/auto-resume bindings
+  const chSyncChk = container.querySelector('#chSyncEnabled') as HTMLInputElement | null;
+  if (chSyncChk) {
+    chSyncChk.onchange = () => {
+      chSync.enabled = chSyncChk.checked;
+      markDirty();
+      onRerender();
+    };
+  }
+  const syncChBtn = container.querySelector('#syncNewAPIChannelsBtn') as HTMLButtonElement | null;
+  if (syncChBtn) {
+    syncChBtn.onclick = async () => {
+      syncChBtn.disabled = true;
+      syncChBtn.textContent = '拉取中...';
+      try {
+        const res = await apiRequest<{ channels: NewAPIChannelInfo[] }>('/api/v1/admin/newapi/channels');
+        const live = res.channels || [];
+        const existingMap = new Map<number, NewAPIChannelBinding>();
+        for (const b of chSync.bindings || []) {
+          existingMap.set(b.channel_id, b);
+        }
+        const merged: NewAPIChannelBinding[] = live.map((c) => {
+          const prev = existingMap.get(c.id);
+          if (prev) {
+            return { ...prev, channel_name: c.name };
+          }
+          return {
+            channel_id: c.id,
+            channel_name: c.name,
+            node_id: c.suggest_node || '',
+            provider: c.provider || 'claude',
+            enabled: c.status === 1 && Boolean(c.suggest_node),
+          };
+        });
+        chSync.bindings = merged;
+        markDirty();
+        onRerender();
+        toast(`已拉取 ${live.length} 条 New API 渠道，核对映射后点击「保存并全集群生效」`, 'ok');
+      } catch (err) {
+        toast(err instanceof Error ? err.message : '拉取 New API 渠道失败', 'err');
+        syncChBtn.disabled = false;
+        syncChBtn.textContent = '同步 New API 渠道';
+      }
+    };
+  }
+  container.querySelectorAll<HTMLInputElement>('[data-chb-en]').forEach((el) => {
+    el.onchange = () => {
+      const idx = Number(el.dataset.chbEn);
+      if (chSync.bindings && chSync.bindings[idx]) {
+        chSync.bindings[idx].enabled = el.checked;
+        markDirty();
+        onRerender();
+      }
+    };
+  });
+  container.querySelectorAll<HTMLSelectElement>('[data-chb-node]').forEach((el) => {
+    el.onchange = () => {
+      const idx = Number(el.dataset.chbNode);
+      if (chSync.bindings && chSync.bindings[idx]) {
+        chSync.bindings[idx].node_id = el.value;
+        markDirty();
+        onRerender();
+      }
+    };
+  });
+  container.querySelectorAll<HTMLSelectElement>('[data-chb-prov]').forEach((el) => {
+    el.onchange = () => {
+      const idx = Number(el.dataset.chbProv);
+      if (chSync.bindings && chSync.bindings[idx]) {
+        chSync.bindings[idx].provider = el.value;
+        markDirty();
+        onRerender();
+      }
+    };
+  });
+  container.querySelectorAll<HTMLButtonElement>('[data-chb-del]').forEach((el) => {
+    el.onclick = () => {
+      const idx = Number(el.dataset.chbDel);
+      if (chSync.bindings && idx >= 0 && idx < chSync.bindings.length) {
+        chSync.bindings.splice(idx, 1);
+        markDirty();
+        onRerender();
+      }
+    };
+  });
 
   // OAuth concurrency & detection bindings
   (container.querySelector('#upOAuthMax') as HTMLInputElement).onchange = (e) => {

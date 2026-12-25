@@ -142,6 +142,42 @@ export interface OAuthQuotaGuardConfig {
   block_single_on_protect: boolean;
 }
 
+export interface NewAPIChannelBinding {
+  channel_id: number;
+  channel_name?: string;
+  node_id: string;
+  provider: string;
+  enabled: boolean;
+}
+
+export interface NewAPIChannelSyncConfig {
+  enabled: boolean;
+  bindings?: NewAPIChannelBinding[];
+}
+
+export interface NewAPIChannelInfo {
+  id: number;
+  name: string;
+  type: number;
+  status: number;
+  group: string;
+  base_url: string;
+  provider?: string;
+  suggest_node?: string;
+}
+
+export interface ChannelPauseEntry {
+  channel_id: number;
+  channel_name?: string;
+  node_id: string;
+  provider: string;
+  auth_id?: string;
+  reason?: string;
+  paused_at: string;
+  resume_at: string;
+  active: boolean;
+}
+
 export interface AuthCallerUsage1h {
   caller_id: string;
   display: string;
@@ -178,6 +214,9 @@ export interface OAuthAuthHealthView {
   quota_updated_at?: string;
   quota_level?: 'normal' | 'warn' | 'protect';
   quota_alert_reason?: string;
+  paused_channel_id?: number;
+  paused_channel_name?: string;
+  paused_resume_at?: string;
 }
 
 export interface CustomClientRule {
@@ -204,6 +243,7 @@ export interface PolicyConfig {
   oauth_lease_ttl_seconds: number;
   oauth_concurrency_fallback: boolean;
   oauth_quota_guard?: OAuthQuotaGuardConfig;
+  newapi_channel_sync?: NewAPIChannelSyncConfig;
   model_rate_limits?: ModelRateLimitRule[];
   caller_id_headers?: string[];
   trusted_ip_headers?: string[];

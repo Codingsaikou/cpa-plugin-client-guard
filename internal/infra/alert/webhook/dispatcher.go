@@ -80,8 +80,9 @@ func (d *Dispatcher) Enqueue(cfg config.AlertingConfig, evt alert.Event) bool {
 	}
 	isUpstreamAlert := strings.HasPrefix(evt.Action, "upstream_")
 	isNodeAlert := evt.Action == "node_offline" || evt.Action == "node_recovered"
+	isChannelSyncAlert := strings.HasPrefix(evt.Action, "newapi_channel_")
 	isInspectionAlert := evt.Action == "caller_inspection_alert"
-	if !isUpstreamAlert && !isNodeAlert && !isInspectionAlert && config.RiskLevelRank(evt.RiskLevel) < config.RiskLevelRank(cfg.MinLevel) {
+	if !isUpstreamAlert && !isNodeAlert && !isChannelSyncAlert && !isInspectionAlert && config.RiskLevelRank(evt.RiskLevel) < config.RiskLevelRank(cfg.MinLevel) {
 		return false
 	}
 	evt.WebhookURL = strings.TrimSpace(cfg.WebhookURL)
@@ -99,6 +100,9 @@ func (d *Dispatcher) Enqueue(cfg config.AlertingConfig, evt alert.Event) bool {
 		if evt.Action == "node_recovered" {
 			cooldown = 15 * time.Second
 		}
+	} else if isChannelSyncAlert {
+		dedupKey = evt.Action + "|" + evt.NodeID + "|" + evt.CallerID
+		cooldown = 60 * time.Second
 	} else if isInspectionAlert {
 		tag := ""
 		if len(evt.RiskTags) > 0 {

@@ -49,6 +49,28 @@ func BuildPayload(evt alert.Event) ([]byte, error) {
 				config.FallbackText(evt.Reason, "-"),
 				evt.Timestamp.Format(time.RFC3339),
 			)
+		} else if evt.Action == "newapi_channel_paused" || evt.Action == "newapi_channel_resumed" || evt.Action == "newapi_channel_resume_blocked" {
+			switch evt.Action {
+			case "newapi_channel_resumed":
+				templateColor = "green"
+				titlePrefix = "New API 渠道已自动恢复启用"
+			case "newapi_channel_resume_blocked":
+				templateColor = "red"
+				titlePrefix = "New API 渠道取消自动恢复（账号失效）"
+			default:
+				templateColor = "red"
+				titlePrefix = "New API 渠道已自动暂停（触及水位保护）"
+			}
+			md = fmt.Sprintf(
+				"**New API 渠道**: `%s`\n**关联节点 / 渠道**: `%s` (`%s`)\n**关联 OAuth 凭证**: `%s`\n**触发说明**: %s\n**自动处置**: %s\n**时间 (UTC)**: `%s`",
+				config.FallbackText(evt.CallerDisplay, "-"),
+				config.FallbackText(evt.NodeID, "-"),
+				config.FallbackText(evt.TargetProvider, "-"),
+				config.FallbackText(evt.TargetAuthID, "-"),
+				config.FallbackText(evt.Reason, "-"),
+				config.FallbackText(evt.QuotaActionSummary, "-"),
+				evt.Timestamp.Format(time.RFC3339),
+			)
 		} else if evt.Action == "upstream_quota_warn" || evt.Action == "upstream_quota_protect" {
 			if evt.Action == "upstream_quota_protect" {
 				templateColor = "red"
