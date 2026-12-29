@@ -182,3 +182,60 @@ func TestComputeQuota1hBurnHandlesWindowReset(t *testing.T) {
 		t.Fatalf("expected burn=37.0 (41 - 4 after reset), got %.1f", burn)
 	}
 }
+
+func TestControlPlanePerNodeQuotaOverride(t *testing.T) {
+	svc := newTestService(t, "")
+	curNow := time.Date(2026, 12, 29, 14, 0, 0, 0, time.UTC)
+	svc.nowFunc = func() time.Time { return curNow }
+	svc.analyzer.nowFunc = func() time.Time { return curNow }
+
+	intPtr := func(v int) *int { return &v }
+	pol, _, _, _ := svc.GetPolicy()
+	pol.GlobalMode = config.GlobalModeEnforce
+	pol.OAuthQuotaGuard = protocol.OAuthQuotaGuardConfig{
+		Enabled:          true,
+		Warn5hPercent:    85,
+		Protect5hPercent: 90,
+		NodeOverrides: map[string]protocol.OAuthQuotaNodeOverride{
+			"cpa-c": {Warn5hPercent: intPtr(70), Protect5hPercent: intPtr(80)}, // tighter
+			"cpa-a": {Warn5hPercent: intPtr(95), Protect5hPercent: intPtr(98)}, // looser
+		},
+	}
+	if _, err := svc.UpdatePolicy(context.Background(), pol, "tester"); err != nil {
+		t.Fatalf("UpdatePolicy failed: %v", err)
+	}
+
+	reset5h := curNow.Add(2 * time.Hour)
+	// Report 92% on cpa-a (looser override 98%) and 83% on cpa-c (tighter override 80%).
+	svc.IngestEvents(context.Background(), []protocol.TelemetryEvent{
+		{
+			Kind: protocol.EventKindUsage, NodeID: "cpa-a", Timestamp: curNow, RequestID: "ua-1",
+			TargetProvider: "claude", TargetAuthID: "claude-a.json", TargetAuthType: "oauth",
+			Quota: &protocol.QuotaObservation{Source: "claude", Has5h: true, Used5hPct: 92.0, Reset5hAt: &reset5h},
+		},
+		{
+			Kind: protocol.EventKindUsage, NodeID: "cpa-c", Timestamp: curNow, RequestID: "uc-1",
+			TargetProvider: "claude", TargetAuthID: "claude-c.json", TargetAuthType: "oauth",
+			Quota: &protocol.QuotaObservation{Source: "claude", Has5h: true, Used5hPct: 83.0, Reset5hAt: &reset5h},
+		},
+	})
+
+	views := svc.ListAuthHealth()
+	byNode := make(map[string]OAuthAuthHealthView, len(views))
+	for _, v := range views {
+		byNode[v.NodeID] = v
+	}
+
+	if got := byNode["cpa-a"].QuotaLevel; got != protocol.QuotaLevelNormal {
+		t.Fatalf("cpa-a at 92%% must stay normal under looser override (warn 95%% / protect 98%%), got %s", got)
+	}
+	if got := byNode["cpa-c"].QuotaLevel; got != protocol.QuotaLevelProtect {
+		t.Fatalf("cpa-c at 83%% must reach protect under tighter override (protect 80%%), got %s", got)
+	}
+	if !svc.analyzer.AllActiveAuthsProtected("cpa-c", "claude", "", pol.OAuthQuotaGuard, curNow) {
+		t.Fatalf("expected cpa-c active auth to be protected under 80%% override")
+	}
+	if svc.analyzer.AllActiveAuthsProtected("cpa-a", "claude", "other.json", pol.OAuthQuotaGuard, curNow) {
+		t.Fatalf("expected cpa-a at 92%% to remain healthy backup under 98%% override")
+	}
+}

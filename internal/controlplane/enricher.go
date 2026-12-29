@@ -36,6 +36,7 @@ type AppUserEnricher struct {
 	byTokenFP   map[string]UserMeta
 	fpsByUserID map[int64][]string
 	byUserID    map[int64]UserMeta
+	version     uint64
 	lastSyncAt  time.Time
 	lastError   string
 }
@@ -149,6 +150,9 @@ func (e *AppUserEnricher) Refresh(ctx context.Context) error {
 	}
 
 	e.mu.Lock()
+	if tokenUserMappingsChanged(e.byTokenFP, nextByFP) {
+		e.version++
+	}
 	e.byTokenFP = nextByFP
 	e.fpsByUserID = nextFPsByUser
 	e.byUserID = nextByUser
@@ -156,6 +160,29 @@ func (e *AppUserEnricher) Refresh(ctx context.Context) error {
 	e.lastError = ""
 	e.mu.Unlock()
 	return nil
+}
+
+// MappingVersion returns a monotonic counter incremented whenever token->user mappings change.
+func (e *AppUserEnricher) MappingVersion() uint64 {
+	if e == nil {
+		return 0
+	}
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	return e.version
+}
+
+func tokenUserMappingsChanged(prev, next map[string]UserMeta) bool {
+	if len(prev) != len(next) {
+		return true
+	}
+	for fp, m := range next {
+		old, ok := prev[fp]
+		if !ok || old.UserID != m.UserID {
+			return true
+		}
+	}
+	return false
 }
 
 // SeedForTest injects synthetic user mappings in unit tests without requiring PostgreSQL.
@@ -173,6 +200,7 @@ func (e *AppUserEnricher) SeedForTest(metas []UserMeta) {
 			}
 		}
 	}
+	e.version++
 	e.lastSyncAt = time.Now()
 }
 

@@ -128,7 +128,7 @@ func BuildPayload(evt alert.Event) ([]byte, error) {
 				titlePrefix = "上游渠道异常告警"
 			default:
 				templateColor = "red"
-				titlePrefix = "上游 OAuth 异常/投毒溯源告警"
+				titlePrefix = "上游 OAuth 账号失效/异常溯源告警"
 			}
 			isoText := "仅告警（未自动封禁）"
 			if strings.TrimSpace(evt.AutoBanStatus) != "" {

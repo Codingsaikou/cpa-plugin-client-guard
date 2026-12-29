@@ -38,7 +38,6 @@ type Service struct {
 	nowFunc            func() time.Time
 	snapshotRev        int64
 	cachedSnap         protocol.RuntimeSnapshot
-	cachedSnapJSON     []byte
 	snapNotifyCh       chan struct{}
 
 	stopOnce sync.Once
@@ -180,8 +179,9 @@ func (s *Service) startBackgroundLoops() {
 				s.flushDirtyProfiles(context.Background())
 				s.checkChannelAutoResumes(context.Background())
 			case <-enrichTicker.C:
+				prevVer := s.enricher.MappingVersion()
 				_ = s.enricher.Refresh(context.Background())
-				s.expireDecisionsAndRebuild()
+				s.expireDecisionsAndRebuild(s.enricher.MappingVersion() != prevVer)
 			case <-pruneTicker.C:
 				s.mu.RLock()
 				ret := s.policy.RetentionDays
@@ -192,7 +192,7 @@ func (s *Service) startBackgroundLoops() {
 	}()
 }
 
-func (s *Service) expireDecisionsAndRebuild() {
+func (s *Service) expireDecisionsAndRebuild(mappingChanged bool) {
 	now := time.Now()
 	changed := false
 	s.mu.Lock()
@@ -204,7 +204,7 @@ func (s *Service) expireDecisionsAndRebuild() {
 			changed = true
 		}
 	}
-	if changed {
+	if changed || (mappingChanged && (len(s.decisions) > 0 || len(s.policy.WhitelistCallers) > 0)) {
 		s.rebuildSnapshotLocked()
 	}
 	s.mu.Unlock()
@@ -237,7 +237,25 @@ func (s *Service) rebuildSnapshotLocked() {
 		nodeModes[k] = v
 	}
 
-	modelLimits := append([]protocol.ModelRateLimitRule(nil), s.policy.ModelRateLimits...)
+	var expandedWhitelist []string
+	if len(s.policy.WhitelistCallers) > 0 {
+		seenWL := make(map[string]struct{}, len(s.policy.WhitelistCallers)*2)
+		expandedWhitelist = make([]string, 0, len(s.policy.WhitelistCallers)*2)
+		for _, rawWL := range s.policy.WhitelistCallers {
+			rawWL = strings.TrimSpace(rawWL)
+			if rawWL == "" {
+				continue
+			}
+			for _, k := range s.enricher.ExpandDecisionKeys(rawWL) {
+				if _, dup := seenWL[k]; !dup {
+					seenWL[k] = struct{}{}
+					expandedWhitelist = append(expandedWhitelist, k)
+				}
+			}
+		}
+	}
+
+	modelLimits := protocol.CloneModelRateLimitRules(s.policy.ModelRateLimits)
 
 	snap := protocol.RuntimeSnapshot{
 		Revision:                 s.snapshotRev,
@@ -251,7 +269,7 @@ func (s *Service) rebuildSnapshotLocked() {
 		OAuthAuthMaxConcurrency:  s.policy.OAuthAuthMaxConcurrency,
 		OAuthLeaseTTLSeconds:     s.policy.OAuthLeaseTTLSeconds,
 		OAuthConcurrencyFallback: s.policy.OAuthConcurrencyFallback,
-		OAuthQuotaGuard:          s.policy.OAuthQuotaGuard,
+		OAuthQuotaGuard:          protocol.CloneOAuthQuotaGuard(s.policy.OAuthQuotaGuard),
 		ContentFilterAutoBan: protocol.ContentFilterAutoBanSnapshot{
 			Enabled:   s.policy.UpstreamMonitor.ContentFilterAutoBanEnabled,
 			Keywords:  append([]string(nil), s.policy.UpstreamMonitor.ContentFilterAutoBanKeywords...),
@@ -260,7 +278,7 @@ func (s *Service) rebuildSnapshotLocked() {
 		ModelRateLimits:  modelLimits,
 		CallerIDHeaders:  s.policy.CallerIDHeaders,
 		TrustedIPHeaders: s.policy.TrustedIPHeaders,
-		WhitelistCallers: s.policy.WhitelistCallers,
+		WhitelistCallers: expandedWhitelist,
 		CustomClients:    s.policy.CustomClients,
 		CustomConflicts:  s.policy.CustomConflicts,
 		BannedCallers:    banned,
@@ -376,9 +394,11 @@ func (s *Service) IngestEvents(ctx context.Context, events []protocol.TelemetryE
 		if out.AlertEvent != nil {
 			s.alerts.Enqueue(pol.Alerting, *out.AlertEvent)
 		}
+		var channelPausedSummary string
 		if out.QuotaProtect != nil {
-			if pausedSummary := s.maybePauseChannelOnQuota(ctx, pol, *out.QuotaProtect, out.QuotaAlertEvent == nil); pausedSummary != "" && out.QuotaAlertEvent != nil {
-				out.QuotaAlertEvent.QuotaActionSummary = pausedSummary + "；" + out.QuotaAlertEvent.QuotaActionSummary
+			channelPausedSummary = s.maybePauseChannelOnQuota(ctx, pol, *out.QuotaProtect, out.QuotaAlertEvent == nil)
+			if channelPausedSummary != "" && out.QuotaAlertEvent != nil {
+				out.QuotaAlertEvent.QuotaActionSummary = channelPausedSummary + "；" + out.QuotaAlertEvent.QuotaActionSummary
 			}
 		} else if out.Incident != nil && out.Incident.Category == upstream.CategoryRateLimit &&
 			isAccountQuotaRateLimitError(out.Incident.ErrorSummary) {
@@ -395,7 +415,26 @@ func (s *Service) IngestEvents(ctx context.Context, events []protocol.TelemetryE
 			}, true)
 		}
 		if out.QuotaAlertEvent != nil {
-			s.alerts.Enqueue(pol.Alerting, *out.QuotaAlertEvent)
+			if !s.alerts.Enqueue(pol.Alerting, *out.QuotaAlertEvent) && channelPausedSummary != "" && out.QuotaProtect != nil {
+				// Quota protect alerts share a 30m cooldown; if that suppressed the combined card,
+				// still deliver a dedicated channel-paused alert (60s cooldown) so admins are never blind.
+				s.alerts.Enqueue(pol.Alerting, alert.Event{
+					Timestamp:          out.QuotaAlertEvent.Timestamp,
+					PluginID:           config.PluginDisplayName,
+					NodeID:             out.QuotaProtect.NodeID,
+					CallerID:           "node:" + out.QuotaProtect.NodeID + ":" + out.QuotaProtect.Provider,
+					CallerDisplay:      out.QuotaProtect.NodeID + " (" + out.QuotaProtect.Provider + ")",
+					RiskLevel:          config.RiskLevelBlock,
+					Action:             "newapi_channel_paused",
+					TargetProvider:     out.QuotaProtect.Provider,
+					TargetAuthID:       out.QuotaProtect.AuthID,
+					TargetAuthType:     "oauth",
+					Quota5hPct:         out.QuotaProtect.Pct5h,
+					Quota7dPct:         out.QuotaProtect.Pct7d,
+					Reason:             out.QuotaProtect.Reason,
+					QuotaActionSummary: channelPausedSummary,
+				})
+			}
 		}
 	}
 
@@ -566,6 +605,7 @@ func (s *Service) UpdatePolicy(ctx context.Context, next protocol.PolicyConfig, 
 			if r.MaxRPH < 0 {
 				r.MaxRPH = 0
 			}
+			r.Nodes = protocol.NormalizeModelRateLimitNodes(r.Nodes)
 			cleanLimits = append(cleanLimits, r)
 		}
 		next.ModelRateLimits = cleanLimits

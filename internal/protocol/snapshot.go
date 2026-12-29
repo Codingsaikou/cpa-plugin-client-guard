@@ -22,17 +22,87 @@ const (
 )
 
 // ModelRateLimitRule defines a generic wildcard model concurrency & RPM/RPH gate.
-// Evaluated per scope: the first matching enabled rule wins within each scope.
+// Evaluated per scope: a matching enabled node-specific rule overrides any global rule
+// within the same scope (first match wins within each tier).
 type ModelRateLimitRule struct {
-	ID               string `json:"id,omitempty"`
-	Name             string `json:"name,omitempty"`
-	ModelPattern     string `json:"model_pattern"` // comma-separated glob patterns, e.g. "claude-fable-5*,claude-opus-*" or "*"
-	Scope            string `json:"scope"`         // per_oauth_auth | per_caller | per_node
-	Enabled          bool   `json:"enabled"`
-	MaxConcurrency   int    `json:"max_concurrency"`    // 0 = unlimited
-	MaxRPM           int    `json:"max_rpm"`            // 0 = unlimited (60s sliding window)
-	MaxRPH           int    `json:"max_rph"`            // 0 = unlimited (60m sliding window)
-	FallbackOnExceed bool   `json:"fallback_on_exceed"` // for per_oauth_auth: true -> credential fallback, false -> 429
+	ID               string   `json:"id,omitempty"`
+	Name             string   `json:"name,omitempty"`
+	ModelPattern     string   `json:"model_pattern"`   // comma-separated glob patterns, e.g. "claude-fable-5*,claude-opus-*" or "*"
+	Scope            string   `json:"scope"`           // per_oauth_auth | per_caller | per_node
+	Nodes            []string `json:"nodes,omitempty"` // empty = all nodes (global default); non-empty = override only on listed CPA nodes
+	Enabled          bool     `json:"enabled"`
+	MaxConcurrency   int      `json:"max_concurrency"`    // 0 = unlimited
+	MaxRPM           int      `json:"max_rpm"`            // 0 = unlimited (60s sliding window)
+	MaxRPH           int      `json:"max_rph"`            // 0 = unlimited (60m sliding window)
+	FallbackOnExceed bool     `json:"fallback_on_exceed"` // for per_oauth_auth: true -> credential fallback, false -> 429
+}
+
+// IsNodeSpecific reports whether this rule targets specific CPA nodes instead of all nodes.
+func (r ModelRateLimitRule) IsNodeSpecific() bool {
+	for _, n := range r.Nodes {
+		if strings.TrimSpace(n) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+// AppliesToNode reports whether this rule applies to nodeID.
+// Global rules (empty Nodes) apply to all nodes; node-specific rules match case-insensitively.
+func (r ModelRateLimitRule) AppliesToNode(nodeID string) bool {
+	if !r.IsNodeSpecific() {
+		return true
+	}
+	target := strings.TrimSpace(nodeID)
+	if target == "" {
+		return false
+	}
+	for _, n := range r.Nodes {
+		if strings.EqualFold(strings.TrimSpace(n), target) {
+			return true
+		}
+	}
+	return false
+}
+
+// NormalizeModelRateLimitNodes trims and deduplicates node IDs while preserving order.
+func NormalizeModelRateLimitNodes(nodes []string) []string {
+	if len(nodes) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(nodes))
+	out := make([]string, 0, len(nodes))
+	for _, raw := range nodes {
+		n := strings.TrimSpace(raw)
+		if n == "" {
+			continue
+		}
+		key := strings.ToLower(n)
+		if _, dup := seen[key]; dup {
+			continue
+		}
+		seen[key] = struct{}{}
+		out = append(out, n)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+// CloneModelRateLimitRules returns a deep copy of rules so snapshot readers cannot alias mutable slices.
+func CloneModelRateLimitRules(rules []ModelRateLimitRule) []ModelRateLimitRule {
+	if len(rules) == 0 {
+		return nil
+	}
+	out := make([]ModelRateLimitRule, len(rules))
+	for i, r := range rules {
+		if len(r.Nodes) > 0 {
+			r.Nodes = append([]string(nil), r.Nodes...)
+		}
+		out[i] = r
+	}
+	return out
 }
 
 // UpstreamGuardRule defines the simplified v3 upstream provider consistency rule.

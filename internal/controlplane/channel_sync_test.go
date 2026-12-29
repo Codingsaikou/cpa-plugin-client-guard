@@ -169,7 +169,7 @@ func TestNewAPIChannelAutoPauseRestartPersistenceAndAutoResume(t *testing.T) {
 
 	// Register live CPA nodes and test DiscoverNewAPIChannels auto-suggestion.
 	for _, nid := range []string{"cpa-a", "cpa-c", "cpa-d"} {
-		svc.RecordHeartbeat(protocol.NodeHeartbeat{NodeID: nid, AgentVersion: "3.7.0", GlobalMode: "enforce"})
+		svc.RecordHeartbeat(protocol.NodeHeartbeat{NodeID: nid, AgentVersion: "3.8.0", GlobalMode: "enforce"})
 	}
 	discovered, err := svc.DiscoverNewAPIChannels(context.Background())
 	if err != nil || len(discovered) != 4 {
@@ -388,5 +388,135 @@ func TestMultiAccountNodeDoesNotPauseChannelWhileBackupHealthy(t *testing.T) {
 	}
 	if mock.statusOf(10) != 1 || len(svc.ListActiveChannelPauses()) != 0 {
 		t.Fatalf("expected manual resume to enable #10 and clear pause, status=%d pauses=%d", mock.statusOf(10), len(svc.ListActiveChannelPauses()))
+	}
+}
+
+func TestWhitelistUserExpansionAndChannelPauseAlertBypassesQuotaCooldown(t *testing.T) {
+	mock := newMockNewAPIServer(t, []mockNewAPIChannel{
+		{ID: 5, Name: "Anthropic-E", Type: 14, Status: 1, Group: "channel-e", BaseURL: "http://100.76.242.1:8322"},
+	})
+	svc, err := NewService(ServerConfig{
+		ListenAddr:       ":0",
+		SQLitePath:       filepath.Join(t.TempDir(), "wl-alert.db"),
+		AgentToken:       "ag",
+		AdminToken:       "ad",
+		NewAPIBaseURL:    mock.ts.URL,
+		NewAPIAdminToken: "nap_test_secret",
+		NewAPIAdminUser:  "1",
+	})
+	if err != nil {
+		t.Fatalf("NewService failed: %v", err)
+	}
+	defer svc.Close()
+
+	base := time.Date(2026, 12, 29, 16, 0, 0, 0, time.UTC)
+	cur := base
+	svc.nowFunc = func() time.Time { return cur }
+	svc.analyzer.nowFunc = func() time.Time { return cur }
+
+	// Seed user:42 with one token fingerprint.
+	fp1 := TokenFingerprint("sk-whitelist-user-key-1")
+	svc.enricher.SeedForTest([]UserMeta{
+		{TokenFP: fp1, TokenID: 1, TokenName: "k1", UserID: 42, Username: "vip_tester"},
+	})
+
+	alertCh := make(chan string, 8)
+	svc.SetAlertSendOverrideForTest(func(_ context.Context, _ string, payload []byte) (int, error) {
+		alertCh <- string(payload)
+		return http.StatusOK, nil
+	})
+
+	pol, _, _, _ := svc.GetPolicy()
+	pol.GlobalMode = config.GlobalModeEnforce
+	pol.WhitelistCallers = []string{"user:42"}
+	pol.Alerting.Enabled = true
+	pol.Alerting.WebhookURL = "https://open.feishu.cn/open-apis/bot/v2/hook/test-pause"
+	pol.OAuthQuotaGuard.Enabled = true
+	pol.OAuthQuotaGuard.Protect5hPercent = 95
+	// Channel sync initially disabled so first 96% hit puts upstream_quota_protect into 30m cooldown.
+	pol.NewAPIChannelSync = protocol.NewAPIChannelSyncConfig{
+		Enabled: false,
+		Bindings: []protocol.NewAPIChannelBinding{
+			{ChannelID: 5, ChannelName: "Anthropic-E", NodeID: "cpa-e", Provider: "claude", Enabled: true},
+		},
+	}
+	if _, err := svc.UpdatePolicy(context.Background(), pol, "tester"); err != nil {
+		t.Fatalf("UpdatePolicy failed: %v", err)
+	}
+
+	// 1. Verify RuntimeSnapshot expands "user:42" to its token fingerprint keys for thin CPA agents,
+	//    while stored PolicyConfig keeps clean ["user:42"].
+	snap := svc.RuntimeSnapshot()
+	foundExpanded := false
+	for _, w := range snap.WhitelistCallers {
+		if w == "hdr:"+fp1 {
+			foundExpanded = true
+			break
+		}
+	}
+	if !foundExpanded {
+		t.Fatalf("expected RuntimeSnapshot.WhitelistCallers to include hdr:%s, got %v", fp1, snap.WhitelistCallers)
+	}
+	storedPol, _, _, _ := svc.GetPolicy()
+	if len(storedPol.WhitelistCallers) != 1 || storedPol.WhitelistCallers[0] != "user:42" {
+		t.Fatalf("stored PolicyConfig.WhitelistCallers should stay untouched, got %v", storedPol.WhitelistCallers)
+	}
+
+	// Verify adding a 2nd token for user:42 and calling expireDecisionsAndRebuild(true) expands the new token!
+	fp2 := TokenFingerprint("sk-whitelist-user-key-2")
+	svc.enricher.SeedForTest([]UserMeta{
+		{TokenFP: fp2, TokenID: 2, TokenName: "k2", UserID: 42, Username: "vip_tester"},
+	})
+	svc.expireDecisionsAndRebuild(true)
+	foundExpanded2 := false
+	for _, w := range svc.RuntimeSnapshot().WhitelistCallers {
+		if w == "hdr:"+fp2 {
+			foundExpanded2 = true
+			break
+		}
+	}
+	if !foundExpanded2 {
+		t.Fatalf("expected snapshot rebuild on token refresh to include new key hdr:%s", fp2)
+	}
+
+	// 2. Hit 96% -> sends upstream_quota_protect alert (starts 30m cooldown on that key).
+	resetAt := base.Add(2 * time.Hour)
+	svc.IngestEvents(context.Background(), []protocol.TelemetryEvent{
+		{
+			Kind: protocol.EventKindUsage, NodeID: "cpa-e", Timestamp: cur, RequestID: "qe-1",
+			TargetProvider: "claude", TargetAuthID: "claude-e.json", TargetAuthType: "oauth",
+			Quota: &protocol.QuotaObservation{Source: "claude", Has5h: true, Used5hPct: 96, Reset5hAt: &resetAt},
+		},
+	})
+	select {
+	case <-alertCh:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("expected initial upstream_quota_protect alert")
+	}
+
+	// 3. 2 minutes later (still inside 30m quota cooldown), enable channel sync and report 97% ->
+	//    channel #5 pauses AND a dedicated channel-paused Feishu alert MUST be delivered!
+	cur = cur.Add(2 * time.Minute)
+	pol.NewAPIChannelSync.Enabled = true
+	if _, err := svc.UpdatePolicy(context.Background(), pol, "tester"); err != nil {
+		t.Fatalf("UpdatePolicy enable sync failed: %v", err)
+	}
+	svc.IngestEvents(context.Background(), []protocol.TelemetryEvent{
+		{
+			Kind: protocol.EventKindUsage, NodeID: "cpa-e", Timestamp: cur, RequestID: "qe-2",
+			TargetProvider: "claude", TargetAuthID: "claude-e.json", TargetAuthType: "oauth",
+			Quota: &protocol.QuotaObservation{Source: "claude", Has5h: true, Used5hPct: 97, Reset5hAt: &resetAt},
+		},
+	})
+	if mock.statusOf(5) != 2 {
+		t.Fatalf("expected channel #5 paused, got status=%d", mock.statusOf(5))
+	}
+	select {
+	case card := <-alertCh:
+		if !strings.Contains(card, "Anthropic-E") || !strings.Contains(card, "自动暂停") {
+			t.Fatalf("expected dedicated channel-paused Feishu card, got: %s", card)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("channel-paused Feishu notification was swallowed by 30m quota cooldown!")
 	}
 }

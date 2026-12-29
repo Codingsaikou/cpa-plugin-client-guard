@@ -14,18 +14,33 @@ const (
 	QuotaLevelProtect = "protect"
 )
 
+// OAuthQuotaNodeOverride overrides global OAuth quota guard thresholds and/or
+// outer per-OAuth concurrency cap for one specific CPA node (channel).
+// Any nil field inherits the global default; an explicit 0 disables that limit for this node.
+type OAuthQuotaNodeOverride struct {
+	Enabled              *bool `json:"enabled,omitempty"`
+	Warn5hPercent        *int  `json:"warn_5h_percent,omitempty"`
+	Warn7dPercent        *int  `json:"warn_7d_percent,omitempty"`
+	Warn1hBurnPercent    *int  `json:"warn_1h_burn_percent,omitempty"`
+	Protect5hPercent     *int  `json:"protect_5h_percent,omitempty"`
+	Protect7dPercent     *int  `json:"protect_7d_percent,omitempty"`
+	BlockSingleOnProtect *bool `json:"block_single_on_protect,omitempty"`
+	MaxConcurrency       *int  `json:"max_concurrency,omitempty"` // overrides global OAuthAuthMaxConcurrency for this node (0 = unlimited)
+}
+
 // OAuthQuotaGuardConfig configures passive 5h/7d official OAuth quota monitoring and protection.
 // Warnings are strictly alert-only (dashboard highlight + Feishu alert, never throttling).
 // Protection triggers automatic backup credential fallback on multi-account nodes, and obeys
 // BlockSingleOnProtect explicitly when no healthy backup credential exists on the node.
 type OAuthQuotaGuardConfig struct {
-	Enabled              bool `json:"enabled"`
-	Warn5hPercent        int  `json:"warn_5h_percent"`         // 0 = disabled, default 70
-	Warn7dPercent        int  `json:"warn_7d_percent"`         // 0 = disabled, default 80
-	Warn1hBurnPercent    int  `json:"warn_1h_burn_percent"`    // 0 = disabled, default 35 (+35% in 1h)
-	Protect5hPercent     int  `json:"protect_5h_percent"`      // 0 = disabled, default 85
-	Protect7dPercent     int  `json:"protect_7d_percent"`      // 0 = disabled, default 90
-	BlockSingleOnProtect bool `json:"block_single_on_protect"` // false = alert-only on single-account nodes; true = return 429 until reset
+	Enabled              bool                              `json:"enabled"`
+	Warn5hPercent        int                               `json:"warn_5h_percent"`         // 0 = disabled, default 70
+	Warn7dPercent        int                               `json:"warn_7d_percent"`         // 0 = disabled, default 80
+	Warn1hBurnPercent    int                               `json:"warn_1h_burn_percent"`    // 0 = disabled, default 35 (+35% in 1h)
+	Protect5hPercent     int                               `json:"protect_5h_percent"`      // 0 = disabled, default 85
+	Protect7dPercent     int                               `json:"protect_7d_percent"`      // 0 = disabled, default 90
+	BlockSingleOnProtect bool                              `json:"block_single_on_protect"` // false = alert-only on single-account nodes; true = return 429 until reset
+	NodeOverrides        map[string]OAuthQuotaNodeOverride `json:"node_overrides,omitempty"`
 }
 
 // NewAPIChannelBinding maps one (CPA node, provider) pair to a New API channel ID.
@@ -83,14 +98,171 @@ func DefaultOAuthQuotaGuardConfig() OAuthQuotaGuardConfig {
 	}
 }
 
-// NormalizeOAuthQuotaGuard clamps percentage thresholds into [0, 100].
+// NormalizeOAuthQuotaGuard clamps percentage thresholds into [0, 100] and cleans per-node overrides.
 func NormalizeOAuthQuotaGuard(cfg OAuthQuotaGuardConfig) OAuthQuotaGuardConfig {
 	cfg.Warn5hPercent = clampPercent(cfg.Warn5hPercent)
 	cfg.Warn7dPercent = clampPercent(cfg.Warn7dPercent)
 	cfg.Warn1hBurnPercent = clampPercent(cfg.Warn1hBurnPercent)
 	cfg.Protect5hPercent = clampPercent(cfg.Protect5hPercent)
 	cfg.Protect7dPercent = clampPercent(cfg.Protect7dPercent)
+	if len(cfg.NodeOverrides) == 0 {
+		cfg.NodeOverrides = nil
+		return cfg
+	}
+	clean := make(map[string]OAuthQuotaNodeOverride, len(cfg.NodeOverrides))
+	for rawNodeID, rawOv := range cfg.NodeOverrides {
+		nid := strings.TrimSpace(rawNodeID)
+		if nid == "" {
+			continue
+		}
+		ov := cloneAndNormalizeNodeOverride(rawOv)
+		if ov.IsEmpty() {
+			continue
+		}
+		clean[nid] = ov
+	}
+	if len(clean) == 0 {
+		cfg.NodeOverrides = nil
+	} else {
+		cfg.NodeOverrides = clean
+	}
 	return cfg
+}
+
+// CloneOAuthQuotaGuard deep-copies OAuthQuotaGuardConfig including per-node override pointers.
+func CloneOAuthQuotaGuard(cfg OAuthQuotaGuardConfig) OAuthQuotaGuardConfig {
+	return NormalizeOAuthQuotaGuard(cfg)
+}
+
+// IsEmpty reports whether no override fields are explicitly set.
+func (o OAuthQuotaNodeOverride) IsEmpty() bool {
+	return o.Enabled == nil &&
+		o.Warn5hPercent == nil &&
+		o.Warn7dPercent == nil &&
+		o.Warn1hBurnPercent == nil &&
+		o.Protect5hPercent == nil &&
+		o.Protect7dPercent == nil &&
+		o.BlockSingleOnProtect == nil &&
+		o.MaxConcurrency == nil
+}
+
+func cloneAndNormalizeNodeOverride(raw OAuthQuotaNodeOverride) OAuthQuotaNodeOverride {
+	var out OAuthQuotaNodeOverride
+	if raw.Enabled != nil {
+		v := *raw.Enabled
+		out.Enabled = &v
+	}
+	if raw.Warn5hPercent != nil {
+		v := clampPercent(*raw.Warn5hPercent)
+		out.Warn5hPercent = &v
+	}
+	if raw.Warn7dPercent != nil {
+		v := clampPercent(*raw.Warn7dPercent)
+		out.Warn7dPercent = &v
+	}
+	if raw.Warn1hBurnPercent != nil {
+		v := clampPercent(*raw.Warn1hBurnPercent)
+		out.Warn1hBurnPercent = &v
+	}
+	if raw.Protect5hPercent != nil {
+		v := clampPercent(*raw.Protect5hPercent)
+		out.Protect5hPercent = &v
+	}
+	if raw.Protect7dPercent != nil {
+		v := clampPercent(*raw.Protect7dPercent)
+		out.Protect7dPercent = &v
+	}
+	if raw.BlockSingleOnProtect != nil {
+		v := *raw.BlockSingleOnProtect
+		out.BlockSingleOnProtect = &v
+	}
+	if raw.MaxConcurrency != nil {
+		v := *raw.MaxConcurrency
+		if v < 0 {
+			v = 0
+		}
+		out.MaxConcurrency = &v
+	}
+	return out
+}
+
+func (c OAuthQuotaGuardConfig) lookupNodeOverride(nodeID string) (OAuthQuotaNodeOverride, bool) {
+	nid := strings.TrimSpace(nodeID)
+	if nid == "" || len(c.NodeOverrides) == 0 {
+		return OAuthQuotaNodeOverride{}, false
+	}
+	if ov, ok := c.NodeOverrides[nid]; ok {
+		return ov, true
+	}
+	for k, ov := range c.NodeOverrides {
+		if strings.EqualFold(strings.TrimSpace(k), nid) {
+			return ov, true
+		}
+	}
+	return OAuthQuotaNodeOverride{}, false
+}
+
+// EffectiveForNode resolves the effective 5h/7d quota guard configuration for nodeID,
+// applying any per-node override on top of global defaults (replacing rather than stacking).
+func (c OAuthQuotaGuardConfig) EffectiveForNode(nodeID string) OAuthQuotaGuardConfig {
+	eff := OAuthQuotaGuardConfig{
+		Enabled:              c.Enabled,
+		Warn5hPercent:        clampPercent(c.Warn5hPercent),
+		Warn7dPercent:        clampPercent(c.Warn7dPercent),
+		Warn1hBurnPercent:    clampPercent(c.Warn1hBurnPercent),
+		Protect5hPercent:     clampPercent(c.Protect5hPercent),
+		Protect7dPercent:     clampPercent(c.Protect7dPercent),
+		BlockSingleOnProtect: c.BlockSingleOnProtect,
+	}
+	ov, ok := c.lookupNodeOverride(nodeID)
+	if !ok {
+		return eff
+	}
+	if ov.Enabled != nil {
+		eff.Enabled = *ov.Enabled
+	}
+	if ov.Warn5hPercent != nil {
+		eff.Warn5hPercent = clampPercent(*ov.Warn5hPercent)
+	}
+	if ov.Warn7dPercent != nil {
+		eff.Warn7dPercent = clampPercent(*ov.Warn7dPercent)
+	}
+	if ov.Warn1hBurnPercent != nil {
+		eff.Warn1hBurnPercent = clampPercent(*ov.Warn1hBurnPercent)
+	}
+	if ov.Protect5hPercent != nil {
+		eff.Protect5hPercent = clampPercent(*ov.Protect5hPercent)
+	}
+	if ov.Protect7dPercent != nil {
+		eff.Protect7dPercent = clampPercent(*ov.Protect7dPercent)
+	}
+	if ov.BlockSingleOnProtect != nil {
+		eff.BlockSingleOnProtect = *ov.BlockSingleOnProtect
+	}
+	return eff
+}
+
+// HasNodeMaxConcurrencyOverride reports whether nodeID explicitly configured an outer max_concurrency override.
+func (c OAuthQuotaGuardConfig) HasNodeMaxConcurrencyOverride(nodeID string) bool {
+	ov, ok := c.lookupNodeOverride(nodeID)
+	return ok && ov.MaxConcurrency != nil
+}
+
+// EffectiveMaxConcurrencyForNode resolves the outer per-OAuth concurrency cap for nodeID.
+// When the node specifies an explicit MaxConcurrency override (including 0 = unlimited),
+// it replaces globalMax directly regardless of whether quota monitoring is enabled.
+func (c OAuthQuotaGuardConfig) EffectiveMaxConcurrencyForNode(nodeID string, globalMax int) int {
+	if globalMax < 0 {
+		globalMax = 0
+	}
+	ov, ok := c.lookupNodeOverride(nodeID)
+	if !ok || ov.MaxConcurrency == nil {
+		return globalMax
+	}
+	if *ov.MaxConcurrency < 0 {
+		return 0
+	}
+	return *ov.MaxConcurrency
 }
 
 func clampPercent(v int) int {

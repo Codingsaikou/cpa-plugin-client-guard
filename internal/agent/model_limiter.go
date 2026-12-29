@@ -14,24 +14,32 @@ type modelLeaseEntry struct {
 	expiresAt time.Time
 }
 
+type modelHitRecord struct {
+	bucketKeys []string
+	ts         time.Time
+}
+
 // ModelLimitDecision summarizes the outcome of evaluating model_rate_limits for one request.
 type ModelLimitDecision struct {
-	Exceeded          bool
-	Fallback          bool
-	RetryAfterSeconds int
-	RuleName          string
-	Reason            string
+	Exceeded                bool
+	Fallback                bool
+	RetryAfterSeconds       int
+	RuleName                string
+	Reason                  string
+	NodeOAuthConcurrencyCap int  // >0 when a matching node-specific per_oauth_auth rule explicitly sets max_concurrency
+	NodeOAuthExempt         bool // true when a matching node-specific per_oauth_auth rule explicitly sets 0/0/0 (exempt)
 }
 
 // ModelLimiter enforces generic wildcard model concurrency, RPM, and RPH gates in O(1) memory
 // across per_oauth_auth, per_caller, and per_node scopes inside the CPA agent.
 type ModelLimiter struct {
-	mu           sync.Mutex
-	nowFunc      func() time.Time
-	leasesByReq  map[string][]modelLeaseEntry
-	inFlight     map[string]int
-	hits         map[string][]time.Time
-	lastReapTime time.Time
+	mu            sync.Mutex
+	nowFunc       func() time.Time
+	leasesByReq   map[string][]modelLeaseEntry
+	lastHitsByReq map[string]modelHitRecord
+	inFlight      map[string]int
+	hits          map[string][]time.Time
+	lastReapTime  time.Time
 }
 
 func NewModelLimiter(nowFunc func() time.Time) *ModelLimiter {
@@ -39,10 +47,11 @@ func NewModelLimiter(nowFunc func() time.Time) *ModelLimiter {
 		nowFunc = time.Now
 	}
 	return &ModelLimiter{
-		nowFunc:     nowFunc,
-		leasesByReq: make(map[string][]modelLeaseEntry),
-		inFlight:    make(map[string]int),
-		hits:        make(map[string][]time.Time),
+		nowFunc:       nowFunc,
+		leasesByReq:   make(map[string][]modelLeaseEntry),
+		lastHitsByReq: make(map[string]modelHitRecord),
+		inFlight:      make(map[string]int),
+		hits:          make(map[string][]time.Time),
 	}
 }
 
@@ -73,60 +82,96 @@ func (l *ModelLimiter) EvaluateAndAcquire(
 
 	seenScope := make(map[string]bool, 3)
 	matched := make([]matchedTarget, 0, 3)
+	nodeOAuthConcCap := 0
+	nodeOAuthExempt := false
 
-	for i, r := range rules {
-		if !r.Enabled {
-			continue
-		}
-		if r.MaxConcurrency <= 0 && r.MaxRPM <= 0 && r.MaxRPH <= 0 {
-			continue
-		}
-		scope := normalizeLimitScope(r.Scope)
-		if seenScope[scope] {
-			continue
-		}
-		if !MatchModelPattern(r.ModelPattern, model) {
-			continue
-		}
+	// Deterministic 4-tier priority per scope:
+	//  1. Node-specific + specific model pattern
+	//  2. Node-specific + catch-all "*"
+	//  3. Global + specific model pattern
+	//  4. Global + catch-all "*"
+	// Node-specific rules replace (never stack with) global rules in the same scope.
+	for _, wantNodeSpecific := range []bool{true, false} {
+		for _, wantCatchAll := range []bool{false, true} {
+			for i, r := range rules {
+				if !r.Enabled {
+					continue
+				}
+				isNodeRule := r.IsNodeSpecific()
+				if isNodeRule != wantNodeSpecific {
+					continue
+				}
+				if isNodeRule && !r.AppliesToNode(nodeID) {
+					continue
+				}
+				if isCatchAllModelPattern(r.ModelPattern) != wantCatchAll {
+					continue
+				}
+				scope := normalizeLimitScope(r.Scope)
+				if seenScope[scope] {
+					continue
+				}
+				if !MatchModelPattern(r.ModelPattern, model) {
+					continue
+				}
 
-		var subject string
-		switch scope {
-		case protocol.LimitScopePerOAuthAuth:
-			if !isOAuth || authID == "" {
-				continue
-			}
-			subject = authID
-		case protocol.LimitScopePerCaller:
-			if whitelisted || callerID == "" {
-				continue
-			}
-			subject = callerID
-		case protocol.LimitScopePerNode:
-			subject = nodeID
-			if subject == "" {
-				subject = "node"
-			}
-		}
+				var subject string
+				switch scope {
+				case protocol.LimitScopePerOAuthAuth:
+					if !isOAuth || authID == "" {
+						continue
+					}
+					subject = authID
+				case protocol.LimitScopePerCaller:
+					if whitelisted || callerID == "" {
+						continue
+					}
+					subject = callerID
+				case protocol.LimitScopePerNode:
+					subject = nodeID
+					if subject == "" {
+						subject = "node"
+					}
+				}
 
-		seenScope[scope] = true
-		ruleKey := strings.TrimSpace(r.ID)
-		if ruleKey == "" {
-			ruleKey = fmt.Sprintf("#%d:%s", i, strings.ToLower(strings.TrimSpace(r.ModelPattern)))
+				if r.MaxConcurrency <= 0 && r.MaxRPM <= 0 && r.MaxRPH <= 0 {
+					if isNodeRule {
+						// Explicit 0/0/0 node-specific rule exempts this node from any global rule in the same scope.
+						seenScope[scope] = true
+						if scope == protocol.LimitScopePerOAuthAuth {
+							nodeOAuthExempt = true
+						}
+					}
+					continue
+				}
+
+				seenScope[scope] = true
+				if isNodeRule && scope == protocol.LimitScopePerOAuthAuth && r.MaxConcurrency > 0 {
+					nodeOAuthConcCap = r.MaxConcurrency
+				}
+				ruleKey := strings.TrimSpace(r.ID)
+				if ruleKey == "" {
+					ruleKey = fmt.Sprintf("#%d:%s", i, strings.ToLower(strings.TrimSpace(r.ModelPattern)))
+				}
+				label := strings.TrimSpace(r.Name)
+				if label == "" {
+					label = fmt.Sprintf("%s (%s)", strings.TrimSpace(r.ModelPattern), scope)
+				}
+				matched = append(matched, matchedTarget{
+					rule:      r,
+					bucketKey: ruleKey + "|" + scope + "|" + subject,
+					label:     label,
+					subject:   subject,
+				})
+			}
 		}
-		label := strings.TrimSpace(r.Name)
-		if label == "" {
-			label = fmt.Sprintf("%s (%s)", strings.TrimSpace(r.ModelPattern), scope)
-		}
-		matched = append(matched, matchedTarget{
-			rule:      r,
-			bucketKey: ruleKey + "|" + scope + "|" + subject,
-			label:     label,
-			subject:   subject,
-		})
 	}
 
 	if len(matched) == 0 {
-		return ModelLimitDecision{}
+		return ModelLimitDecision{
+			NodeOAuthConcurrencyCap: nodeOAuthConcCap,
+			NodeOAuthExempt:         nodeOAuthExempt,
+		}
 	}
 
 	now := l.nowFunc()
@@ -198,15 +243,21 @@ func (l *ModelLimiter) EvaluateAndAcquire(
 		}
 	}
 
+	exceededDecision.NodeOAuthConcurrencyCap = nodeOAuthConcCap
+	exceededDecision.NodeOAuthExempt = nodeOAuthExempt
 	if exceededDecision.Exceeded && enforce {
 		return exceededDecision
 	}
 
 	// Commit hits and concurrency leases (in allow path OR audit observation path).
 	var leases []modelLeaseEntry
+	var hitBuckets []string
 	for _, m := range matched {
 		if m.rule.MaxRPM > 0 || m.rule.MaxRPH > 0 {
 			l.hits[m.bucketKey] = append(l.hits[m.bucketKey], now)
+			if reqID != "" {
+				hitBuckets = append(hitBuckets, m.bucketKey)
+			}
 		}
 		if m.rule.MaxConcurrency > 0 {
 			l.inFlight[m.bucketKey]++
@@ -218,8 +269,13 @@ func (l *ModelLimiter) EvaluateAndAcquire(
 			}
 		}
 	}
-	if reqID != "" && len(leases) > 0 {
-		l.leasesByReq[reqID] = leases
+	if reqID != "" {
+		if len(leases) > 0 {
+			l.leasesByReq[reqID] = leases
+		}
+		if len(hitBuckets) > 0 {
+			l.lastHitsByReq[reqID] = modelHitRecord{bucketKeys: hitBuckets, ts: now}
+		}
 	}
 	return exceededDecision
 }
@@ -231,7 +287,38 @@ func (l *ModelLimiter) Release(reqID string) {
 	}
 	l.mu.Lock()
 	l.releaseReqLocked(reqID)
+	delete(l.lastHitsByReq, reqID)
 	l.mu.Unlock()
+}
+
+// Rollback releases concurrency leases AND reverts RPM/RPH hits recorded for reqID
+// when a downstream gate (such as the outer OAuth concurrency cap) rejects the request.
+func (l *ModelLimiter) Rollback(reqID string) {
+	if l == nil || reqID == "" {
+		return
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.releaseReqLocked(reqID)
+	rec, ok := l.lastHitsByReq[reqID]
+	if !ok {
+		return
+	}
+	delete(l.lastHitsByReq, reqID)
+	for _, bk := range rec.bucketKeys {
+		ts := l.hits[bk]
+		for i := len(ts) - 1; i >= 0; i-- {
+			if ts[i].Equal(rec.ts) {
+				ts = append(ts[:i], ts[i+1:]...)
+				break
+			}
+		}
+		if len(ts) == 0 {
+			delete(l.hits, bk)
+		} else {
+			l.hits[bk] = ts
+		}
+	}
 }
 
 func (l *ModelLimiter) releaseReqLocked(reqID string) {
@@ -261,6 +348,14 @@ func (l *ModelLimiter) reapExpiredLocked(now time.Time) {
 		}
 		if expired {
 			l.releaseReqLocked(reqID)
+		}
+	}
+	if len(l.lastHitsByReq) > 4096 {
+		cutoff := now.Add(-15 * time.Minute)
+		for rid, rec := range l.lastHitsByReq {
+			if rec.ts.Before(cutoff) {
+				delete(l.lastHitsByReq, rid)
+			}
 		}
 	}
 	if len(l.hits) > 4096 {
@@ -309,6 +404,21 @@ func countSince(items []time.Time, since time.Time) int {
 		cnt++
 	}
 	return cnt
+}
+
+func isCatchAllModelPattern(patternList string) bool {
+	hasAny := false
+	for _, raw := range strings.Split(patternList, ",") {
+		p := strings.TrimSpace(raw)
+		if p == "" {
+			continue
+		}
+		hasAny = true
+		if p != "*" {
+			return false
+		}
+	}
+	return hasAny
 }
 
 // MatchModelPattern matches model against a comma-separated list of case-insensitive glob patterns (* and ?).

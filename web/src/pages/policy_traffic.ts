@@ -10,6 +10,7 @@ import type {
   NewAPIChannelInfo,
   NewAPIChannelSyncConfig,
   OAuthQuotaGuardConfig,
+  OAuthQuotaNodeOverride,
   UpstreamGuardRule,
 } from '../types/guard';
 import { esc } from '../utils/dom';
@@ -32,7 +33,42 @@ function ensureQuotaGuard(raw?: OAuthQuotaGuardConfig): OAuthQuotaGuardConfig {
     protect_5h_percent: raw?.protect_5h_percent ?? 85,
     protect_7d_percent: raw?.protect_7d_percent ?? 90,
     block_single_on_protect: raw?.block_single_on_protect ?? false,
+    node_overrides: raw?.node_overrides ? { ...raw.node_overrides } : {},
   };
+}
+
+function buildNodeChannelNames(bindings: NewAPIChannelBinding[]): Map<string, string[]> {
+  const m = new Map<string, string[]>();
+  for (const b of bindings) {
+    const nid = (b.node_id || '').trim();
+    const cname = (b.channel_name || '').trim();
+    if (!nid || !cname) continue;
+    const arr = m.get(nid) || [];
+    if (!arr.includes(cname)) arr.push(cname);
+    m.set(nid, arr);
+  }
+  return m;
+}
+
+function formatNodeLabel(nodeId: string, channelNames: Map<string, string[]>): string {
+  const names = channelNames.get(nodeId);
+  if (!names || names.length === 0) return nodeId;
+  return `${nodeId} · ${names.join(' / ')}`;
+}
+
+function fmtOptPctPair(warn?: number, prot?: number): string {
+  if (warn === undefined && prot === undefined) {
+    return '<span style="color:var(--text-3);">跟随全局</span>';
+  }
+  const wStr = warn === undefined ? '全局' : warn === 0 ? '关闭' : `${warn}%`;
+  const pStr = prot === undefined ? '全局' : prot === 0 ? '关闭' : `${prot}%`;
+  return `<span class="mono">${wStr} / ${pStr}</span>`;
+}
+
+function fmtOptSinglePct(v?: number, prefix = ''): string {
+  if (v === undefined) return '<span style="color:var(--text-3);">跟随全局</span>';
+  if (v === 0) return '<span class="mono">关闭</span>';
+  return `<span class="mono">${prefix}${v}%</span>`;
 }
 
 function scopeLabel(scope: LimitScope | string): string {
@@ -64,24 +100,30 @@ export function renderPolicyTraffic(
     { val: 'bypass', title: '全局紧急旁路', desc: '一键放行全部流量，仅保留心跳监控，用于极端故障应急演练或排查。' },
   ];
 
-  const knownNodes = Array.from(
-    new Set([
-      ...(state.overview?.nodes || []).map((n) => n.node_id),
-      ...Object.keys(pol.node_modes || {}),
-    ]),
-  ).sort();
-  const nodeModes = pol.node_modes || {};
-  const overrideCount = Object.keys(nodeModes).length;
-
   const modelLimits = pol.model_rate_limits || [];
   const rules = pol.upstream_rules || {};
   const ruleEntries = Object.entries(rules).sort((a, b) => a[0].localeCompare(b[0]));
   const qg = ensureQuotaGuard(pol.oauth_quota_guard);
   pol.oauth_quota_guard = qg;
+  const qgNodeOverrides = qg.node_overrides || {};
+  const qgOverrideEntries = Object.entries(qgNodeOverrides).sort((a, b) => a[0].localeCompare(b[0]));
   const chSync = ensureChannelSync(pol.newapi_channel_sync);
   pol.newapi_channel_sync = chSync;
   const chBindings = chSync.bindings || [];
+  const channelNamesByNode = buildNodeChannelNames(chBindings);
   const newapiReady = Boolean(state.overview?.newapi_configured);
+
+  const knownNodes = Array.from(
+    new Set([
+      ...(state.overview?.nodes || []).map((n) => n.node_id),
+      ...Object.keys(pol.node_modes || {}),
+      ...Object.keys(qgNodeOverrides),
+      ...chBindings.map((b) => b.node_id),
+      ...modelLimits.flatMap((r) => r.nodes || []),
+    ].filter(Boolean)),
+  ).sort();
+  const nodeModes = pol.node_modes || {};
+  const overrideCount = Object.keys(nodeModes).length;
 
   container.innerHTML = `
     <div class="policy-action-bar ${state.dirty ? 'dirty' : ''}">
@@ -218,6 +260,74 @@ export function renderPolicyTraffic(
         </div>
 
         <div style="margin-top:16px;padding:14px;border-radius:10px;border:1px solid var(--border);background:var(--surface-subtle);">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;${qgOverrideEntries.length > 0 ? 'margin-bottom:10px;' : ''}">
+            <div>
+              <div style="font-size:13px;font-weight:600;color:var(--text);">
+                分渠道专属覆盖（水位线 & 单账号总并发）
+                ${qgOverrideEntries.length > 0 ? ` <span class="badge badge-info">已覆盖 ${qgOverrideEntries.length} 个</span>` : ''}
+              </div>
+              <div style="font-size:12px;color:var(--text-3);margin-top:2px;">
+                未添加的渠道全部跟随全局；添加后按专属值直接替换全局（可设更严、更松，或填 0 关闭）。
+              </div>
+            </div>
+            <button type="button" class="btn btn-sm" id="addNodeQuotaOverrideBtn">+ 添加渠道覆盖</button>
+          </div>
+          ${
+            qgOverrideEntries.length === 0
+              ? ''
+              : `<div class="table-wrap" style="background:#fff;border-radius:8px;"><table>
+                  <thead>
+                    <tr>
+                      <th>渠道 / 节点</th>
+                      <th>5h 预警 / 保护</th>
+                      <th>7d 预警 / 保护</th>
+                      <th>1h 骤增</th>
+                      <th>单号保护动作</th>
+                      <th>单账号总并发</th>
+                      <th>操作</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    ${qgOverrideEntries
+                      .map(([nid, ov]) => {
+                        const chNames = channelNamesByNode.get(nid);
+                        const chHint = chNames && chNames.length > 0 ? `<div style="font-size:11.5px;color:var(--text-3);">${esc(chNames.join(' / '))}</div>` : '';
+                        const disabledBadge = ov.enabled === false ? ' <span class="badge badge-neutral">监控已关</span>' : ov.enabled === true ? ' <span class="badge badge-ok">强制开启</span>' : '';
+                        const blockLabel =
+                          ov.block_single_on_protect === undefined
+                            ? '<span style="color:var(--text-3);">跟随全局</span>'
+                            : ov.block_single_on_protect
+                              ? '<span class="badge badge-warn">429 暂停</span>'
+                              : '<span class="badge badge-neutral">仅告警</span>';
+                        const concLabel =
+                          ov.max_concurrency === undefined
+                            ? '<span style="color:var(--text-3);">跟随全局</span>'
+                            : ov.max_concurrency === 0
+                              ? '<span class="badge badge-ok">不限</span>'
+                              : `<span class="mono" style="font-weight:600;">${ov.max_concurrency}</span>`;
+                        return `<tr>
+                          <td>
+                            <strong class="mono">${esc(nid)}</strong>${disabledBadge}
+                            ${chHint}
+                          </td>
+                          <td>${fmtOptPctPair(ov.warn_5h_percent, ov.protect_5h_percent)}</td>
+                          <td>${fmtOptPctPair(ov.warn_7d_percent, ov.protect_7d_percent)}</td>
+                          <td>${fmtOptSinglePct(ov.warn_1h_burn_percent, '+')}</td>
+                          <td>${blockLabel}</td>
+                          <td>${concLabel}</td>
+                          <td>
+                            <button type="button" class="btn btn-sm" data-edit-qgov="${esc(nid)}">编辑</button>
+                            <button type="button" class="btn btn-sm btn-ghost" data-del-qgov="${esc(nid)}">移除</button>
+                          </td>
+                        </tr>`;
+                      })
+                      .join('')}
+                  </tbody>
+                </table></div>`
+          }
+        </div>
+
+        <div style="margin-top:16px;padding:14px;border-radius:10px;border:1px solid var(--border);background:var(--surface-subtle);">
           <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:10px;">
             <div>
               <div style="font-size:13px;font-weight:600;color:var(--text);">
@@ -292,38 +402,49 @@ export function renderPolicyTraffic(
       <div class="card-head">
         <div>
           <h3 class="card-title">人维度 & 账号维度 · 按模型并发与速率闸门</h3>
-          <p class="card-desc">人维度（<code>单用户限流</code>）管住个人节奏、超了只拦本人不连坐；账号维度（<code>单 OAuth 号</code>）管住整张号瞬时与每小时总速率。</p>
+          <p class="card-desc">人维度（<code>单用户限流</code>）管单人节奏、账号维度（<code>单 OAuth 号</code>）管整张号速率；指定渠道的规则直接覆盖全局同维度规则（不会叠加）。</p>
         </div>
-        <div style="display:flex;gap:8px;flex-wrap:wrap;">
-          <button type="button" class="btn btn-sm" id="presetFableAuthBtn">+ 预设：Fable 单号防 429</button>
-          <button type="button" class="btn btn-sm" id="presetFableCallerBtn">+ 预设：Fable 单人防独占</button>
-          <button type="button" class="btn btn-sm" id="presetOpusAuthBtn">+ 预设：Opus 防洪兜底</button>
-          <button type="button" class="btn btn-sm btn-primary" id="addModelLimitBtn">+ 新增规则</button>
-        </div>
+        <button type="button" class="btn btn-sm btn-primary" id="addModelLimitBtn">+ 新增规则</button>
       </div>
       <div class="table-wrap"><table>
         <thead>
-          <tr><th>规则名称</th><th>匹配模型</th><th>生效维度</th><th>并发 / 每分钟 / 每小时</th><th>超限处理</th><th>状态</th><th>操作</th></tr>
+          <tr><th>规则名称</th><th>匹配模型</th><th>适用渠道</th><th>生效维度</th><th>并发 / 每分钟 / 每小时</th><th>超限处理</th><th>状态</th><th>操作</th></tr>
         </thead>
         <tbody>
           ${
             modelLimits.length === 0
-              ? '<tr><td colspan="7" style="text-align:center;color:var(--text-3);padding:20px;">暂未配置按模型限流规则（可点击右上角一键添加推荐预设）</td></tr>'
+              ? '<tr><td colspan="8" style="text-align:center;color:var(--text-3);padding:20px;">暂未配置按模型限流规则，点击右上角「+ 新增规则」添加</td></tr>'
               : modelLimits
-                  .map(
-                    (r, idx) => `<tr>
+                  .map((r, idx) => {
+                    const ruleNodes = (r.nodes || []).filter(Boolean);
+                    const nodesCell =
+                      ruleNodes.length === 0
+                        ? '<span class="badge badge-neutral">全部渠道</span>'
+                        : `<div style="display:flex;flex-wrap:wrap;gap:4px;">${ruleNodes
+                            .map((nid) => {
+                              const full = formatNodeLabel(nid, channelNamesByNode);
+                              const text = ruleNodes.length === 1 ? full : nid;
+                              return `<span class="badge badge-info" title="${esc(full)}">${esc(text)}</span>`;
+                            })
+                            .join('')}</div>`;
+                    const isExempt = ruleNodes.length > 0 && !r.max_concurrency && !r.max_rpm && !r.max_rph;
+                    const limitCell = isExempt
+                      ? '<span class="badge badge-ok">豁免不限</span>'
+                      : `<span class="mono">${r.max_concurrency || '不限'} / ${r.max_rpm || '不限'} / ${r.max_rph || '不限'}</span>`;
+                    return `<tr>
                       <td><strong>${esc(r.name || r.id || `规则 #${idx + 1}`)}</strong></td>
                       <td class="mono">${esc(r.model_pattern)}</td>
+                      <td>${nodesCell}</td>
                       <td><span class="badge ${r.scope === 'per_oauth_auth' ? 'badge-info' : r.scope === 'per_caller' ? 'badge-warn' : 'badge-neutral'}">${scopeLabel(r.scope)}</span></td>
-                      <td class="mono">${r.max_concurrency || '不限'} / ${r.max_rpm || '不限'} / ${r.max_rph || '不限'}</td>
-                      <td>${r.scope === 'per_oauth_auth' && r.fallback_on_exceed ? '<span class="badge badge-info">优先切备用号</span>' : '<span class="badge badge-warn">返回 429 削峰</span>'}</td>
+                      <td>${limitCell}</td>
+                      <td>${isExempt ? '<span style="color:var(--text-3);">—</span>' : r.scope === 'per_oauth_auth' && r.fallback_on_exceed ? '<span class="badge badge-info">优先切备用号</span>' : '<span class="badge badge-warn">返回 429 削峰</span>'}</td>
                       <td><span class="badge ${r.enabled ? 'badge-ok' : 'badge-neutral'}">${r.enabled ? '已启用' : '已停用'}</span></td>
                       <td>
                         <button type="button" class="btn btn-sm" data-edit-mrl="${idx}">编辑</button>
                         <button type="button" class="btn btn-sm btn-ghost" data-del-mrl="${idx}">删除</button>
                       </td>
-                    </tr>`,
-                  )
+                    </tr>`;
+                  })
                   .join('')
           }
         </tbody>
@@ -334,7 +455,7 @@ export function renderPolicyTraffic(
       <div class="card-head">
         <div>
           <h3 class="card-title">单账号总并发上限（全局保底）</h3>
-          <p class="card-desc">不区分模型的外层硬并发上限；多人共用单渠道建议设 6～8，避免正常并行工具调用撞 429。</p>
+          <p class="card-desc">不区分模型的外层硬并发上限；如需对特定渠道放宽、收紧或关闭，可在上方「分渠道专属覆盖」中单独设置。</p>
         </div>
       </div>
       <div class="form-row-2">
@@ -615,70 +736,51 @@ export function renderPolicyTraffic(
     onRerender();
   };
 
-  // Model rate limits presets & CRUD
-  const addPreset = (rule: ModelRateLimitRule): void => {
-    pol.model_rate_limits = pol.model_rate_limits || [];
-    pol.model_rate_limits.push(rule);
-    markDirty();
-    onRerender();
-    toast(`已暂存「${rule.name}」到草稿，点击「保存并全集群生效」后广播`, 'ok');
-  };
-  (container.querySelector('#presetFableAuthBtn') as HTMLButtonElement).onclick = () =>
-    addPreset({
-      id: 'fable-oauth-' + Date.now().toString(36),
-      name: '稀缺模型单号防 429 保护',
-      model_pattern: 'claude-fable-5*',
-      scope: 'per_oauth_auth',
-      enabled: true,
-      max_concurrency: 4,
-      max_rpm: 15,
-      max_rph: 200,
-      fallback_on_exceed: true,
-    });
-  (container.querySelector('#presetFableCallerBtn') as HTMLButtonElement).onclick = () =>
-    addPreset({
-      id: 'fable-caller-' + Date.now().toString(36),
-      name: '稀缺模型单人防独占',
-      model_pattern: 'claude-fable-5*',
-      scope: 'per_caller',
-      enabled: true,
-      max_concurrency: 3,
-      max_rpm: 10,
-      max_rph: 80,
-      fallback_on_exceed: false,
-    });
-  (container.querySelector('#presetOpusAuthBtn') as HTMLButtonElement).onclick = () =>
-    addPreset({
-      id: 'opus-oauth-' + Date.now().toString(36),
-      name: '主力 Opus 防洪兜底',
-      model_pattern: 'claude-opus-*',
-      scope: 'per_oauth_auth',
-      enabled: true,
-      max_concurrency: 6,
-      max_rpm: 35,
-      max_rph: 600,
-      fallback_on_exceed: true,
-    });
+  // Per-channel quota & outer concurrency overrides CRUD
+  (container.querySelector('#addNodeQuotaOverrideBtn') as HTMLButtonElement).onclick = () =>
+    openNodeQuotaOverrideDrawer('', {}, knownNodes, channelNamesByNode, onRerender);
+  container.querySelectorAll<HTMLButtonElement>('[data-edit-qgov]').forEach((btn) => {
+    btn.onclick = () => {
+      const nid = btn.dataset.editQgov || '';
+      const ov = qgNodeOverrides[nid];
+      if (nid && ov) openNodeQuotaOverrideDrawer(nid, ov, knownNodes, channelNamesByNode, onRerender);
+    };
+  });
+  container.querySelectorAll<HTMLButtonElement>('[data-del-qgov]').forEach((btn) => {
+    btn.onclick = () => {
+      const nid = btn.dataset.delQgov || '';
+      if (nid && qg.node_overrides) {
+        delete qg.node_overrides[nid];
+        markDirty();
+        onRerender();
+      }
+    };
+  });
+
+  // Model rate limits CRUD
   (container.querySelector('#addModelLimitBtn') as HTMLButtonElement).onclick = () =>
     openModelLimitDrawer(
       -1,
       {
         name: '',
-        model_pattern: 'claude-fable-5*',
+        model_pattern: 'claude-opus-*',
         scope: 'per_oauth_auth',
+        nodes: [],
         enabled: true,
         max_concurrency: 4,
         max_rpm: 15,
         max_rph: 200,
-        fallback_on_exceed: true,
+        fallback_on_exceed: false,
       },
+      knownNodes,
+      channelNamesByNode,
       onRerender,
     );
   container.querySelectorAll<HTMLButtonElement>('[data-edit-mrl]').forEach((btn) => {
     btn.onclick = () => {
       const idx = Number(btn.dataset.editMrl);
       const r = (pol.model_rate_limits || [])[idx];
-      if (r) openModelLimitDrawer(idx, r, onRerender);
+      if (r) openModelLimitDrawer(idx, r, knownNodes, channelNamesByNode, onRerender);
     };
   });
   container.querySelectorAll<HTMLButtonElement>('[data-del-mrl]').forEach((btn) => {
@@ -716,19 +818,193 @@ export function renderPolicyTraffic(
   (container.querySelector('#openWhitelistBtn') as HTMLButtonElement).onclick = () => openWhitelistDrawer(onRerender);
 }
 
-function openModelLimitDrawer(idx: number, rule: ModelRateLimitRule, onRerender: () => void): void {
+function openNodeQuotaOverrideDrawer(
+  existingNodeId: string,
+  ov: OAuthQuotaNodeOverride,
+  knownNodes: string[],
+  channelNamesByNode: Map<string, string[]>,
+  onRerender: () => void,
+): void {
+  const pol = state.policyDraft;
+  if (!pol) return;
+  const qg = ensureQuotaGuard(pol.oauth_quota_guard);
+  pol.oauth_quota_guard = qg;
+  const isNew = !existingNodeId;
+  const existingOverrides = qg.node_overrides || {};
+  const availableNodes = isNew ? knownNodes.filter((n) => !existingOverrides[n]) : [existingNodeId];
+
+  const nodeFieldHTML = isNew
+    ? availableNodes.length > 0
+      ? `<select id="qgovNode">
+          <option value="">请选择渠道 / CPA 节点...</option>
+          ${availableNodes.map((nid) => `<option value="${esc(nid)}">${esc(formatNodeLabel(nid, channelNamesByNode))}</option>`).join('')}
+        </select>`
+      : `<input id="qgovNode" type="text" placeholder="输入 CPA 节点名，如 cpa-c" />`
+    : `<input id="qgovNode" type="text" value="${esc(formatNodeLabel(existingNodeId, channelNamesByNode))}" readonly />`;
+
+  const enabledVal = ov.enabled === undefined ? '' : ov.enabled ? 'true' : 'false';
+  const blockVal = ov.block_single_on_protect === undefined ? '' : ov.block_single_on_protect ? 'true' : 'false';
+  const numVal = (v?: number): string => (v === undefined ? '' : String(v));
+
+  const body = `
+    <div style="padding:10px 12px;border-radius:8px;background:var(--surface-subtle);border:1px solid var(--border);font-size:12px;color:var(--text-2);margin-bottom:14px;">
+      留空表示<strong>跟随全局默认</strong>；填写具体数值将<strong>直接替换全局</strong>（设得更松或填 0 关闭都不会被全局抢先拦截）。
+    </div>
+    <div class="field">
+      <label>目标渠道 / CPA 节点</label>
+      ${nodeFieldHTML}
+    </div>
+    <div class="form-row-2">
+      <div class="field">
+        <label>水位监控开关</label>
+        <select id="qgovEnabled">
+          <option value=""${enabledVal === '' ? ' selected' : ''}>跟随全局（当前：${qg.enabled ? '开启' : '关闭'}）</option>
+          <option value="true"${enabledVal === 'true' ? ' selected' : ''}>开启监控</option>
+          <option value="false"${enabledVal === 'false' ? ' selected' : ''}>关闭监控</option>
+        </select>
+      </div>
+      <div class="field">
+        <label>单账号总并发上限</label>
+        <input id="qgovMaxConc" type="number" min="0" max="200" value="${numVal(ov.max_concurrency)}" placeholder="跟随全局（当前：${pol.oauth_auth_max_concurrency || '不限'}）" />
+        <div class="hint">填 0 = 该渠道不设外层总并发上限</div>
+      </div>
+    </div>
+    <div class="form-row-3">
+      <div class="field">
+        <label>5h 预警 (%)</label>
+        <input id="qgovWarn5h" type="number" min="0" max="100" value="${numVal(ov.warn_5h_percent)}" placeholder="全局 ${qg.warn_5h_percent}" />
+      </div>
+      <div class="field">
+        <label>5h 保护 (%)</label>
+        <input id="qgovProt5h" type="number" min="0" max="100" value="${numVal(ov.protect_5h_percent)}" placeholder="全局 ${qg.protect_5h_percent}" />
+      </div>
+      <div class="field">
+        <label>1h 骤增 (+%)</label>
+        <input id="qgovBurn" type="number" min="0" max="100" value="${numVal(ov.warn_1h_burn_percent)}" placeholder="全局 ${qg.warn_1h_burn_percent}" />
+      </div>
+    </div>
+    <div class="form-row-2">
+      <div class="field">
+        <label>7d 预警 (%)</label>
+        <input id="qgovWarn7d" type="number" min="0" max="100" value="${numVal(ov.warn_7d_percent)}" placeholder="全局 ${qg.warn_7d_percent}" />
+      </div>
+      <div class="field">
+        <label>7d 保护 (%)</label>
+        <input id="qgovProt7d" type="number" min="0" max="100" value="${numVal(ov.protect_7d_percent)}" placeholder="全局 ${qg.protect_7d_percent}" />
+      </div>
+    </div>
+    <div class="field">
+      <label>无备用号触及保护线时</label>
+      <select id="qgovBlockSingle">
+        <option value=""${blockVal === '' ? ' selected' : ''}>跟随全局（当前：${qg.block_single_on_protect ? '429 暂停至重置' : '仅告警不拦截'}）</option>
+        <option value="false"${blockVal === 'false' ? ' selected' : ''}>仅发飞书告警，不拦截请求</option>
+        <option value="true"${blockVal === 'true' ? ' selected' : ''}>本地返回 429 暂停该号至重置</option>
+      </select>
+    </div>
+  `;
+
+  openDrawer(
+    isNew ? '添加分渠道专属覆盖' : `编辑渠道覆盖：${formatNodeLabel(existingNodeId, channelNamesByNode)}`,
+    body,
+    '<button type="button" class="btn" id="qgovCancel">取消</button><button type="button" class="btn btn-primary" id="qgovOk">暂存到草稿</button>',
+  );
+
+  (document.getElementById('qgovCancel') as HTMLButtonElement).onclick = closeDrawer;
+  (document.getElementById('qgovOk') as HTMLButtonElement).onclick = () => {
+    const nid = isNew ? ((document.getElementById('qgovNode') as HTMLInputElement | HTMLSelectElement).value || '').trim() : existingNodeId;
+    if (!nid) {
+      toast('请选择或填写目标渠道 / CPA 节点', 'warn');
+      return;
+    }
+    const parseOptInt = (id: string, maxVal: number): number | undefined => {
+      const raw = ((document.getElementById(id) as HTMLInputElement).value || '').trim();
+      if (raw === '') return undefined;
+      const n = Math.floor(Number(raw));
+      if (!Number.isFinite(n)) return undefined;
+      return Math.max(0, Math.min(maxVal, n));
+    };
+    const parseOptBool = (id: string): boolean | undefined => {
+      const raw = (document.getElementById(id) as HTMLSelectElement).value;
+      if (raw === 'true') return true;
+      if (raw === 'false') return false;
+      return undefined;
+    };
+
+    const nextOv: OAuthQuotaNodeOverride = {};
+    const en = parseOptBool('qgovEnabled');
+    if (en !== undefined) nextOv.enabled = en;
+    const w5 = parseOptInt('qgovWarn5h', 100);
+    if (w5 !== undefined) nextOv.warn_5h_percent = w5;
+    const p5 = parseOptInt('qgovProt5h', 100);
+    if (p5 !== undefined) nextOv.protect_5h_percent = p5;
+    const b1 = parseOptInt('qgovBurn', 100);
+    if (b1 !== undefined) nextOv.warn_1h_burn_percent = b1;
+    const w7 = parseOptInt('qgovWarn7d', 100);
+    if (w7 !== undefined) nextOv.warn_7d_percent = w7;
+    const p7 = parseOptInt('qgovProt7d', 100);
+    if (p7 !== undefined) nextOv.protect_7d_percent = p7;
+    const blk = parseOptBool('qgovBlockSingle');
+    if (blk !== undefined) nextOv.block_single_on_protect = blk;
+    const mc = parseOptInt('qgovMaxConc', 200);
+    if (mc !== undefined) nextOv.max_concurrency = mc;
+
+    if (Object.keys(nextOv).length === 0) {
+      toast('请至少填写一项要覆盖的配置，否则无需单独覆盖', 'warn');
+      return;
+    }
+
+    qg.node_overrides = qg.node_overrides || {};
+    qg.node_overrides[nid] = nextOv;
+    markDirty();
+    closeDrawer();
+    onRerender();
+    toast('已暂存渠道覆盖到草稿，点击「保存并全集群生效」后广播', 'ok');
+  };
+}
+
+function openModelLimitDrawer(
+  idx: number,
+  rule: ModelRateLimitRule,
+  knownNodes: string[],
+  channelNamesByNode: Map<string, string[]>,
+  onRerender: () => void,
+): void {
   const pol = state.policyDraft;
   if (!pol) return;
   const isNew = idx < 0;
+  const selectedNodes = new Set((rule.nodes || []).map((n) => n.trim()).filter(Boolean));
+  const nodeChoices = Array.from(new Set([...knownNodes, ...Array.from(selectedNodes)])).sort();
+
   const body = `
     <div class="field">
       <label>规则名称</label>
-      <input id="mrlName" type="text" value="${esc(rule.name || '')}" placeholder="例如：Fable 稀缺模型保护" />
+      <input id="mrlName" type="text" value="${esc(rule.name || '')}" placeholder="例如：Pro 渠道 Opus 限速" />
     </div>
     <div class="field">
       <label>匹配模型（支持 * / ? 通配符，多个用英文逗号分隔）</label>
-      <input id="mrlPattern" type="text" value="${esc(rule.model_pattern)}" placeholder="claude-fable-5*" />
-      <div class="hint">同维度下按列表顺序匹配第一条启用规则；填 <code>*</code> 可作为兜底规则</div>
+      <input id="mrlPattern" type="text" value="${esc(rule.model_pattern)}" placeholder="claude-opus-*" />
+      <div class="hint">填 <code>*</code> 可匹配全部模型</div>
+    </div>
+    <div class="field">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
+        <label style="margin:0;">适用渠道（不选 = 全部渠道生效）</label>
+        ${nodeChoices.length > 0 ? '<button type="button" class="btn btn-sm btn-ghost" id="mrlClearNodes" style="padding:2px 6px;font-size:11.5px;">清空（全部渠道）</button>' : ''}
+      </div>
+      ${
+        nodeChoices.length === 0
+          ? '<div style="font-size:12px;color:var(--text-3);">暂无在线节点，当前将默认对全部渠道生效</div>'
+          : `<div style="display:flex;flex-wrap:wrap;gap:6px;padding:8px 10px;border-radius:8px;border:1px solid var(--border);background:var(--surface-subtle);max-height:140px;overflow-y:auto;">
+              ${nodeChoices
+                .map(
+                  (nid) => `<label style="display:inline-flex;align-items:center;gap:5px;padding:4px 8px;border-radius:6px;border:1px solid var(--border);background:#fff;font-size:12px;font-weight:500;cursor:pointer;">
+                    <input type="checkbox" name="mrlNode" value="${esc(nid)}" ${selectedNodes.has(nid) ? 'checked' : ''} />
+                    <span>${esc(formatNodeLabel(nid, channelNamesByNode))}</span>
+                  </label>`,
+                )
+                .join('')}
+            </div>`
+      }
+      <div class="hint">指定渠道后，同模型同维度下<strong>直接替换</strong>全局规则（可设更严、更松，或全填 0 豁免）。</div>
     </div>
     <div class="field">
       <label>限流维度</label>
@@ -759,6 +1035,14 @@ function openModelLimitDrawer(idx: number, rule: ModelRateLimitRule, onRerender:
     body,
     '<button type="button" class="btn" id="mrlCancel">取消</button><button type="button" class="btn btn-primary" id="mrlOk">暂存到草稿</button>',
   );
+  const clearNodesBtn = document.getElementById('mrlClearNodes') as HTMLButtonElement | null;
+  if (clearNodesBtn) {
+    clearNodesBtn.onclick = () => {
+      document.querySelectorAll<HTMLInputElement>('input[name="mrlNode"]').forEach((el) => {
+        el.checked = false;
+      });
+    };
+  }
   const scopeSel = document.getElementById('mrlScope') as HTMLSelectElement;
   const fbChk = document.getElementById('mrlFb') as HTMLInputElement;
   const fbLbl = document.getElementById('mrlFbLabel') as HTMLElement;
@@ -783,11 +1067,15 @@ function openModelLimitDrawer(idx: number, rule: ModelRateLimitRule, onRerender:
       return;
     }
     const scope = scopeSel.value as LimitScope;
+    const pickedNodes = Array.from(document.querySelectorAll<HTMLInputElement>('input[name="mrlNode"]:checked'))
+      .map((el) => el.value.trim())
+      .filter(Boolean);
     const nextRule: ModelRateLimitRule = {
       id: rule.id || 'mrl-' + Date.now().toString(36),
       name: (document.getElementById('mrlName') as HTMLInputElement).value.trim() || pattern,
       model_pattern: pattern,
       scope,
+      ...(pickedNodes.length > 0 ? { nodes: pickedNodes } : {}),
       enabled: (document.getElementById('mrlEn') as HTMLInputElement).checked,
       max_concurrency: Math.max(0, Number((document.getElementById('mrlConc') as HTMLInputElement).value) || 0),
       max_rpm: Math.max(0, Number((document.getElementById('mrlRpm') as HTMLInputElement).value) || 0),

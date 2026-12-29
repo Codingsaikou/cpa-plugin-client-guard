@@ -89,6 +89,7 @@ func TestAgentControlPlaneEndToEndAndEnforcement(t *testing.T) {
 	eng := NewEngine(&stubHost{
 		auths: map[string]*pluginapi.HostAuthFileEntry{
 			"idx-oauth-1": {ID: "oauth-acct-1", Provider: "claude", AccountType: "oauth"},
+			"idx-oauth-2": {ID: "oauth-acct-2", Provider: "claude", AccountType: "oauth"},
 		},
 	}, time.Now)
 	defer eng.Shutdown()

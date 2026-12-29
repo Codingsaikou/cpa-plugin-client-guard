@@ -125,11 +125,23 @@ export interface ModelRateLimitRule {
   name?: string;
   model_pattern: string;
   scope: LimitScope;
+  nodes?: string[];
   enabled: boolean;
   max_concurrency: number;
   max_rpm: number;
   max_rph: number;
   fallback_on_exceed: boolean;
+}
+
+export interface OAuthQuotaNodeOverride {
+  enabled?: boolean;
+  warn_5h_percent?: number;
+  warn_7d_percent?: number;
+  warn_1h_burn_percent?: number;
+  protect_5h_percent?: number;
+  protect_7d_percent?: number;
+  block_single_on_protect?: boolean;
+  max_concurrency?: number;
 }
 
 export interface OAuthQuotaGuardConfig {
@@ -140,6 +152,7 @@ export interface OAuthQuotaGuardConfig {
   protect_5h_percent: number;
   protect_7d_percent: number;
   block_single_on_protect: boolean;
+  node_overrides?: Record<string, OAuthQuotaNodeOverride>;
 }
 
 export interface NewAPIChannelBinding {

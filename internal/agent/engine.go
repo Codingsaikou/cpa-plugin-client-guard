@@ -434,14 +434,15 @@ func (e *Engine) EvaluateAfterAuth(req InterceptRequest) InterceptOutcome {
 		}
 	}
 
-	// 2.5. Account-level passive official OAuth quota protection (5h / 7d).
+	// 2.5. Account-level passive official OAuth quota protection (5h / 7d), respecting per-node overrides.
 	// Warnings are strictly alert-only on control-plane and never alter traffic.
 	// Protection switches to a healthy backup credential on multi-account nodes; on single-account
 	// nodes (no healthy backup), BlockSingleOnProtect explicitly controls alert-only vs 429 pause.
-	if isOAuth && authID != "" && snap.Raw.OAuthQuotaGuard.Enabled {
-		qDec := e.quotaTracker.CheckProtection(authID, snap.Raw.OAuthQuotaGuard, now)
+	effectiveQG := snap.Raw.OAuthQuotaGuard.EffectiveForNode(cfg.NodeID)
+	if isOAuth && authID != "" && effectiveQG.Enabled {
+		qDec := e.quotaTracker.CheckProtection(authID, effectiveQG, now)
 		if qDec.Protected {
-			hasBackup := e.hasHealthyBackupAuth(provider, authID, snap.Raw.OAuthQuotaGuard, now)
+			hasBackup := e.hasHealthyBackupAuth(provider, authID, effectiveQG, now)
 			if mode == config.GlobalModeEnforce {
 				if hasBackup {
 					reason := fmt.Sprintf("%s; switching to backup credential", qDec.Reason)
@@ -455,7 +456,7 @@ func (e *Engine) EvaluateAfterAuth(req InterceptRequest) InterceptOutcome {
 						ResponseBody:   policy.BuildRateLimitResponseBody(req.SourceFormat, snap.Raw.ErrorDetailMode, reason),
 					}
 				}
-				if snap.Raw.OAuthQuotaGuard.BlockSingleOnProtect {
+				if effectiveQG.BlockSingleOnProtect {
 					reason := fmt.Sprintf("%s; paused on single-account node until reset", qDec.Reason)
 					st.localRejected = true
 					e.totalBlocked.Add(1)
@@ -467,7 +468,7 @@ func (e *Engine) EvaluateAfterAuth(req InterceptRequest) InterceptOutcome {
 						ResponseBody:   policy.BuildRateLimitResponseBody(req.SourceFormat, snap.Raw.ErrorDetailMode, reason),
 					}
 				}
-			} else if hasBackup || snap.Raw.OAuthQuotaGuard.BlockSingleOnProtect {
+			} else if hasBackup || effectiveQG.BlockSingleOnProtect {
 				if e.shouldEmitQuotaAudit(authID, now) {
 					e.totalAudited.Add(1)
 					e.enqueueEvent(e.buildTelemetryEvent(protocol.EventKindRequest, req.RequestID, req.TraceID, st, config.ActionAudit, "audit(quota_protect): "+qDec.Reason, false))
@@ -481,6 +482,8 @@ func (e *Engine) EvaluateAfterAuth(req InterceptRequest) InterceptOutcome {
 	if ttl <= 0 {
 		ttl = 5 * time.Minute
 	}
+	outerMaxConc := snap.Raw.OAuthQuotaGuard.EffectiveMaxConcurrencyForNode(cfg.NodeID, snap.Raw.OAuthAuthMaxConcurrency)
+	hasNodeOuterOverride := snap.Raw.OAuthQuotaGuard.HasNodeMaxConcurrencyOverride(cfg.NodeID)
 	modelName := strings.TrimSpace(req.Model)
 	if modelName == "" {
 		modelName = strings.TrimSpace(st.requestedModel)
@@ -491,13 +494,23 @@ func (e *Engine) EvaluateAfterAuth(req InterceptRequest) InterceptOutcome {
 			isOAuth, st.whitelisted, snap.Raw.ModelRateLimits, ttl,
 			mode == config.GlobalModeEnforce,
 		)
+		// Anti-footgun:
+		//  - An explicit 0/0/0 node-specific per_oauth_auth exemption bypasses the global outer cap
+		//    unless the node explicitly configured its own outer max_concurrency override.
+		//  - A node-specific per_oauth_auth model rule with looser concurrency than outerMaxConc
+		//    raises outerMaxConc for this request so the tighter outer cap never silently blocks it.
+		if mDec.NodeOAuthExempt && !hasNodeOuterOverride {
+			outerMaxConc = 0
+		} else if outerMaxConc > 0 && mDec.NodeOAuthConcurrencyCap > outerMaxConc {
+			outerMaxConc = mDec.NodeOAuthConcurrencyCap
+		}
 		if mDec.Exceeded {
 			if mode == config.GlobalModeEnforce {
 				hdrs := rateLimitHeaders()
 				if mDec.RetryAfterSeconds > 0 {
 					hdrs.Set("Retry-After", fmt.Sprintf("%d", mDec.RetryAfterSeconds))
 				}
-				if mDec.Fallback {
+				if mDec.Fallback && e.hasOtherEnabledAuth(provider, authID, now) {
 					e.totalFallbacks.Add(1)
 					e.enqueueEvent(e.buildTelemetryEvent(protocol.EventKindRequest, req.RequestID, req.TraceID, st, config.ActionFallback, mDec.Reason, false))
 					return InterceptOutcome{
@@ -521,21 +534,21 @@ func (e *Engine) EvaluateAfterAuth(req InterceptRequest) InterceptOutcome {
 			e.totalAudited.Add(1)
 			e.enqueueEvent(e.buildTelemetryEvent(protocol.EventKindRequest, req.RequestID, req.TraceID, st, config.ActionAudit, "audit(model_limit): "+mDec.Reason, false))
 			// Continue to acquire outer OAuth lease so total in-flight tracking stays accurate, then return.
-			if isOAuth && snap.Raw.OAuthAuthMaxConcurrency > 0 && authID != "" {
-				_, _ = e.leases.TryAcquire(req.RequestID, authID, snap.Raw.OAuthAuthMaxConcurrency, ttl)
+			if isOAuth && outerMaxConc > 0 && authID != "" {
+				_, _ = e.leases.TryAcquire(req.RequestID, authID, outerMaxConc, ttl)
 			}
 			return InterceptOutcome{}
 		}
 	}
 
 	// 4. Outer per-OAuth-account in-flight concurrency slot guard.
-	if isOAuth && snap.Raw.OAuthAuthMaxConcurrency > 0 && authID != "" {
-		okLease, cur := e.leases.TryAcquire(req.RequestID, authID, snap.Raw.OAuthAuthMaxConcurrency, ttl)
+	if isOAuth && outerMaxConc > 0 && authID != "" {
+		okLease, cur := e.leases.TryAcquire(req.RequestID, authID, outerMaxConc, ttl)
 		if !okLease {
-			reason := fmt.Sprintf("OAuth account %s in-flight concurrency saturated (%d/%d)", authID, cur, snap.Raw.OAuthAuthMaxConcurrency)
+			reason := fmt.Sprintf("OAuth account %s in-flight concurrency saturated (%d/%d)", authID, cur, outerMaxConc)
 			if mode == config.GlobalModeEnforce {
-				e.modelLimiter.Release(req.RequestID)
-				if snap.Raw.OAuthConcurrencyFallback {
+				e.modelLimiter.Rollback(req.RequestID)
+				if snap.Raw.OAuthConcurrencyFallback && e.hasOtherEnabledAuth(provider, authID, now) {
 					e.totalFallbacks.Add(1)
 					e.enqueueEvent(e.buildTelemetryEvent(protocol.EventKindRequest, req.RequestID, req.TraceID, st, config.ActionFallback, reason, false))
 					return InterceptOutcome{
@@ -1008,9 +1021,9 @@ func jsonHeaders() http.Header {
 	return h
 }
 
-func (e *Engine) hasHealthyBackupAuth(provider, excludeAuthID string, cfg protocol.OAuthQuotaGuardConfig, now time.Time) bool {
-	if e.host == nil || provider == "" {
-		return false
+func (e *Engine) listCachedAuthFiles(now time.Time) []pluginapi.HostAuthFileEntry {
+	if e.host == nil {
+		return nil
 	}
 	e.authListMu.RLock()
 	files := e.authList
@@ -1020,7 +1033,7 @@ func (e *Engine) hasHealthyBackupAuth(provider, excludeAuthID string, cfg protoc
 	if !fresh {
 		listed, errList := e.host.ListAuthFiles()
 		if errList != nil {
-			return false
+			return nil
 		}
 		e.authListMu.Lock()
 		e.authList = listed
@@ -1028,8 +1041,40 @@ func (e *Engine) hasHealthyBackupAuth(provider, excludeAuthID string, cfg protoc
 		e.authListMu.Unlock()
 		files = listed
 	}
+	return files
+}
 
-	for _, f := range files {
+func (e *Engine) hasOtherEnabledAuth(provider, excludeAuthID string, now time.Time) bool {
+	if e.host == nil || provider == "" {
+		return false
+	}
+	for _, f := range e.listCachedAuthFiles(now) {
+		if f.Disabled || f.Unavailable {
+			continue
+		}
+		p := config.CanonicalProviderKey(f.Provider)
+		if p == "" {
+			p = config.CanonicalProviderKey(f.Type)
+		}
+		if p != provider {
+			continue
+		}
+		cid := strings.TrimSpace(f.ID)
+		if cid == "" {
+			cid = strings.TrimSpace(f.Name)
+		}
+		if cid != "" && cid != excludeAuthID {
+			return true
+		}
+	}
+	return false
+}
+
+func (e *Engine) hasHealthyBackupAuth(provider, excludeAuthID string, cfg protocol.OAuthQuotaGuardConfig, now time.Time) bool {
+	if e.host == nil || provider == "" {
+		return false
+	}
+	for _, f := range e.listCachedAuthFiles(now) {
 		if f.Disabled || f.Unavailable {
 			continue
 		}

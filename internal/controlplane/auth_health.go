@@ -242,7 +242,7 @@ func (a *Analyzer) recordAuthHealthQuotaLocked(ev protocol.TelemetryEvent, pol p
 	}
 	st.quotaUpdatedAt = now
 
-	qCfg := pol.OAuthQuotaGuard
+	qCfg := pol.OAuthQuotaGuard.EffectiveForNode(st.nodeID)
 	if !qCfg.Enabled {
 		return nil, nil
 	}
@@ -624,7 +624,7 @@ func (a *Analyzer) ListAuthHealthViews() []OAuthAuthHealthView {
 		reqs1h := countTimestampsWithin(st.reqTimes, now, time.Hour)
 		reqs24h := len(st.reqTimes)
 
-		qEval := evaluateAuthQuota(st, qCfg, now)
+		qEval := evaluateAuthQuota(st, qCfg.EffectiveForNode(st.nodeID), now)
 
 		status := AuthHealthHealthy
 		switch {
@@ -716,6 +716,7 @@ func (a *Analyzer) DismissAuthHealth(nodeID, authID string) bool {
 func (a *Analyzer) AllActiveAuthsProtected(nodeID, provider, triggeredAuthID string, qCfg protocol.OAuthQuotaGuardConfig, now time.Time) bool {
 	a.mu.RLock()
 	defer a.mu.RUnlock()
+	nodeQCfg := qCfg.EffectiveForNode(nodeID)
 	cutoff := now.Add(-24 * time.Hour)
 	for _, st := range a.authHealth {
 		if st.nodeID != nodeID || !strings.EqualFold(st.provider, provider) {
@@ -730,7 +731,7 @@ func (a *Analyzer) AllActiveAuthsProtected(nodeID, provider, triggeredAuthID str
 		if countTimestampsWithin(st.poisonHits, now, 24*time.Hour) > 0 {
 			continue
 		}
-		if evaluateAuthQuota(st, qCfg, now).level == protocol.QuotaLevelProtect {
+		if evaluateAuthQuota(st, nodeQCfg, now).level == protocol.QuotaLevelProtect {
 			continue
 		}
 		// At least one healthy backup credential exists on this (node, provider).
@@ -747,7 +748,7 @@ func (a *Analyzer) LatestQuotaResetForAuth(nodeID, authID string, now time.Time)
 	if !ok || st == nil {
 		return nil, nil, nil
 	}
-	eval := evaluateAuthQuota(st, a.quotaGuardCfg, now)
+	eval := evaluateAuthQuota(st, a.quotaGuardCfg.EffectiveForNode(nodeID), now)
 	var resetAt *time.Time
 	if eval.pct7d != nil && *eval.pct7d >= 95 && eval.reset7d != nil && eval.reset7d.After(now) {
 		cp := eval.reset7d.UTC()

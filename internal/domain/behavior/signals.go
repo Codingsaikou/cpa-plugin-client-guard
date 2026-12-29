@@ -1,60 +1,15 @@
 package behavior
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
 	"fmt"
 	"net"
 	"net/http"
 	"strings"
 
-	"github.com/Codingsaikou/cpa-plugin-client-guard/internal/domain/config"
 	"github.com/Codingsaikou/cpa-plugin-client-guard/internal/domain/identity"
 	"github.com/MoeForge/moego/json"
 	"github.com/MoeForge/moego/ojson"
 )
-
-func resolveCallerIdentity(headers http.Header, apiKey, callerScope, keyMask, keyFP, keyLabel string, cfg *config.CompiledConfig) (callerID, display string, whitelisted bool) {
-	wl := cfg.Behavior.WhitelistSet
-	for _, hdr := range cfg.Behavior.Cfg.CallerIDHeaders {
-		if val := strings.TrimSpace(identity.HeaderGetCI(headers, hdr)); val != "" {
-			id := "hdr:" + val
-			if len(val) > 48 {
-				sum := sha256.Sum256([]byte(val))
-				id = "hdr:" + hex.EncodeToString(sum[:8])
-			}
-			disp := val
-			if len(disp) > 24 {
-				disp = disp[:12] + "..." + disp[len(disp)-6:]
-			}
-			_, isWL1 := wl[val]
-			_, isWL2 := wl[id]
-			_, isWL3 := wl[apiKey]
-			return id, disp, isWL1 || isWL2 || isWL3
-		}
-	}
-
-	if strings.TrimSpace(apiKey) != "" {
-		id := "key:" + keyFP
-		disp := keyMask
-		if keyLabel != "" {
-			disp = keyMask + " (" + keyLabel + ")"
-		}
-		_, isWL1 := wl[apiKey]
-		_, isWL2 := wl[keyFP]
-		_, isWL3 := wl[id]
-		return id, disp, isWL1 || isWL2 || isWL3
-	}
-
-	if strings.TrimSpace(callerScope) != "" {
-		id := "scope:" + keyFP
-		_, isWL1 := wl[callerScope]
-		_, isWL2 := wl[id]
-		return id, "scope:" + keyFP, isWL1 || isWL2
-	}
-
-	return "anonymous", "(anonymous)", false
-}
 
 func extractClientIP(headers http.Header, trustedHeaders []string) (clientIP string, xffPublicCount int) {
 	if headers == nil {
@@ -248,13 +203,4 @@ func extractBodyBehaviorSignals(sourceFormat string, headers http.Header, body [
 
 	_ = sourceFormat
 	return sig
-}
-
-func appendUnique(items []string, val string) []string {
-	for _, existing := range items {
-		if existing == val {
-			return items
-		}
-	}
-	return append(items, val)
 }
