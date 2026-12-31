@@ -249,11 +249,10 @@ func TestDailyBudgetRampPersistencePauseAutoResumeAndManualBypass(t *testing.T) 
 	pol.GlobalMode = config.GlobalModeEnforce
 	pol.WhitelistCallers = []string{"user:99"}
 	pol.OAuthQuotaGuard.BlockSingleOnProtect = true
+	capUSD := 38.0
 	pol.OAuthQuotaGuard.NodeOverrides = map[string]protocol.OAuthQuotaNodeOverride{
 		"cpa-b": {
-			DailyBudgetMode: protocol.DailyBudgetModeRamp,
-			AccountTier:     protocol.AccountTierPro,
-			PoolType:        protocol.PoolTypeShared,
+			DailyBudgetUSD: &capUSD,
 		},
 	}
 	pol.NewAPIChannelSync = protocol.NewAPIChannelSyncConfig{
@@ -313,9 +312,9 @@ func TestDailyBudgetRampPersistencePauseAutoResumeAndManualBypass(t *testing.T) 
 		t.Fatalf("expected claude-new-pro.json in RuntimeSnapshot.DailyBudgetPausedAuths")
 	}
 
-	// Verify health view reports exact spend, limit, and warmup stage.
+	// Verify health view reports exact spend and cap.
 	views := svc.ListAuthHealth()
-	if len(views) != 1 || views[0].TodayCostUSD < 39.9 || views[0].DailyLimitUSD != 38 || views[0].DailyBudgetStage != protocol.RampStageWarmup {
+	if len(views) != 1 || views[0].TodayCostUSD < 39.9 || views[0].DailyLimitUSD != 38 || views[0].DailyBudgetLevel != protocol.QuotaLevelProtect {
 		t.Fatalf("unexpected auth health view: %+v", views)
 	}
 
@@ -432,8 +431,7 @@ func TestDailyBudgetExtendsEarlier5hPauseAndDefersResume(t *testing.T) {
 	pol.OAuthQuotaGuard.BlockSingleOnProtect = true
 	pol.OAuthQuotaGuard.NodeOverrides = map[string]protocol.OAuthQuotaNodeOverride{
 		"cpa-o": {
-			DailyBudgetMode: protocol.DailyBudgetModeFixed,
-			DailyBudgetUSD:  &limit,
+			DailyBudgetUSD: &limit,
 		},
 	}
 	pol.NewAPIChannelSync = protocol.NewAPIChannelSyncConfig{
@@ -483,5 +481,86 @@ func TestDailyBudgetExtendsEarlier5hPauseAndDefersResume(t *testing.T) {
 	svc.checkChannelAutoResumes(context.Background())
 	if mock.statusOf(40) != NewAPIChannelStatusEnabled {
 		t.Fatalf("channel #40 did not resume after 00:01 CST: status=%d", mock.statusOf(40))
+	}
+}
+
+func TestMultiUserHighFrequencyOverlapAlertCalibration(t *testing.T) {
+	now := time.Date(2026, 12, 31, 20, 0, 0, 0, protocol.CSTLocation).UTC()
+	cur := now
+	az := NewAnalyzer(func() time.Time { return cur })
+	pol := protocol.DefaultPolicyConfig()
+	az.RefreshPolicy(pol)
+	enricher := NewAppUserEnricher("")
+
+	// 1. Low-frequency normal sharing (21 overlapping mins, only 4 reqs/min = 84 reqs < 180): MUST NOT alert!
+	for m := 0; m < 21; m++ {
+		ts := now.Add(time.Duration(m) * time.Minute)
+		cur = ts
+		for _, u := range []string{"user:38", "user:13"} {
+			for r := 0; r < 2; r++ {
+				out := az.ProcessEvent(protocol.TelemetryEvent{
+					Kind:            protocol.EventKindRequest,
+					NodeID:          "cpa-f",
+					Timestamp:       ts.Add(time.Duration(r) * time.Second),
+					CallerID:        u,
+					CallerDisplay:   u,
+					TargetProvider:  "claude",
+					TargetAuthID:    "claude-safe.json",
+					TargetAuthType:  "oauth",
+					EffectiveAction: config.ActionAllow,
+				}, pol, enricher)
+				if out.OverlapAlertEvent != nil {
+					t.Fatalf("low-frequency sharing should not trigger overlap alert at min=%d", m)
+				}
+			}
+		}
+	}
+
+	// 2. High-intensity colliding pair (20 overlapping mins, 10 reqs/min = 200 reqs >= 180): MUST fire exactly once!
+	alertCount := 0
+	for m := 0; m < 22; m++ {
+		ts := now.Add(time.Duration(m) * time.Minute)
+		cur = ts
+		for _, u := range []string{"user:17", "user:22"} {
+			for r := 0; r < 5; r++ {
+				out := az.ProcessEvent(protocol.TelemetryEvent{
+					Kind:            protocol.EventKindRequest,
+					NodeID:          "cpa-g",
+					Timestamp:       ts.Add(time.Duration(r) * time.Second),
+					CallerID:        u,
+					CallerDisplay:   u,
+					TargetProvider:  "claude",
+					TargetAuthID:    "claude-hot.json",
+					TargetAuthType:  "oauth",
+					EffectiveAction: config.ActionAllow,
+				}, pol, enricher)
+				if out.OverlapAlertEvent != nil {
+					alertCount++
+					if out.OverlapAlertEvent.Action != "upstream_auth_overlap_warn" {
+						t.Fatalf("unexpected alert action: %s", out.OverlapAlertEvent.Action)
+					}
+				}
+			}
+		}
+	}
+	if alertCount != 1 {
+		t.Fatalf("expected exactly 1 overlap alert (with 1h cooldown), got %d", alertCount)
+	}
+
+	views := az.ListAuthHealthViews()
+	foundHot := false
+	for _, v := range views {
+		if v.AuthID == "claude-hot.json" {
+			foundHot = true
+			if !v.OverlapWarned || v.OverlapMins1h < 20 || v.OverlapReqs1h < 180 {
+				t.Fatalf("expected OverlapWarned=true on claude-hot.json, got %+v", v)
+			}
+		}
+		if v.AuthID == "claude-safe.json" && v.OverlapWarned {
+			t.Fatalf("expected OverlapWarned=false on low-frequency claude-safe.json, got %+v", v)
+		}
+	}
+	if !foundHot {
+		t.Fatalf("claude-hot.json missing from auth health views")
 	}
 }

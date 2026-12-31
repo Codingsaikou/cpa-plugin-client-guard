@@ -134,10 +134,6 @@ export interface ModelRateLimitRule {
   fallback_on_exceed: boolean;
 }
 
-export type DailyBudgetMode = '' | 'fixed' | 'ramp';
-export type AccountTier = '' | 'pro' | 'max_5x' | 'max_20x';
-export type PoolType = 'shared' | 'dedicated';
-
 export interface OAuthQuotaNodeOverride {
   enabled?: boolean;
   warn_5h_percent?: number;
@@ -147,11 +143,7 @@ export interface OAuthQuotaNodeOverride {
   protect_7d_percent?: number;
   block_single_on_protect?: boolean;
   max_concurrency?: number;
-  daily_budget_mode?: DailyBudgetMode;
   daily_budget_usd?: number;
-  account_tier?: AccountTier;
-  pool_type?: PoolType;
-  mature_auth_id?: string;
 }
 
 export interface OAuthQuotaGuardConfig {
@@ -162,6 +154,9 @@ export interface OAuthQuotaGuardConfig {
   protect_5h_percent: number;
   protect_7d_percent: number;
   block_single_on_protect: boolean;
+  overlap_alert_enabled?: boolean;
+  overlap_warn_mins_1h?: number;
+  overlap_warn_reqs_1h?: number;
   node_overrides?: Record<string, OAuthQuotaNodeOverride>;
 }
 
@@ -240,11 +235,11 @@ export interface OAuthAuthHealthView {
   quota_alert_reason?: string;
   today_cost_usd?: number;
   daily_limit_usd?: number;
-  daily_budget_stage?: string;
-  daily_budget_stage_label?: string;
   daily_budget_level?: 'normal' | 'warn' | 'protect';
-  auth_age_days?: number;
   today_req_count?: number;
+  overlap_mins_1h?: number;
+  overlap_reqs_1h?: number;
+  overlap_warned?: boolean;
   paused_channel_id?: number;
   paused_channel_name?: string;
   paused_resume_at?: string;

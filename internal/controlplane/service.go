@@ -513,6 +513,9 @@ func (s *Service) IngestEvents(ctx context.Context, events []protocol.TelemetryE
 				})
 			}
 		}
+		if out.OverlapAlertEvent != nil {
+			s.alerts.Enqueue(pol.Alerting, *out.OverlapAlertEvent)
+		}
 		if out.DailyBudgetSnapshotDirty {
 			decisionChanged = true
 			s.flushDirtyDailyUsage(ctx)

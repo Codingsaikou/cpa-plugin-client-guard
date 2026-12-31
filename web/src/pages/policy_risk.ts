@@ -26,6 +26,19 @@ export function renderPolicyRisk(
   const miAbuse = pol.multi_ip.abuse_concurrent_subnets >= 2 ? pol.multi_ip.abuse_concurrent_subnets : 3;
   const adMin = pol.anti_distill.min_samples > 0 ? pol.anti_distill.min_samples : 100;
   const adCache = pol.anti_distill.low_cache_hit_ratio > 0 ? pol.anti_distill.low_cache_hit_ratio : 0.2;
+  const qg = pol.oauth_quota_guard || {
+    enabled: true,
+    warn_5h_percent: 70,
+    warn_7d_percent: 80,
+    warn_1h_burn_percent: 35,
+    protect_5h_percent: 85,
+    protect_7d_percent: 90,
+    block_single_on_protect: false,
+  };
+  pol.oauth_quota_guard = qg;
+  const ovAlertEn = qg.overlap_alert_enabled !== false;
+  const ovWarnMins = qg.overlap_warn_mins_1h && qg.overlap_warn_mins_1h > 0 ? qg.overlap_warn_mins_1h : 20;
+  const ovWarnReqs = qg.overlap_warn_reqs_1h && qg.overlap_warn_reqs_1h > 0 ? qg.overlap_warn_reqs_1h : 180;
 
   container.innerHTML = `
     <div class="policy-action-bar ${state.dirty ? 'dirty' : ''}">
@@ -80,10 +93,10 @@ export function renderPolicyRisk(
       <div class="card-head">
         <div>
           <h3 class="card-title">极简异常巡检提醒（仅发飞书告警，绝不自动误封）</h3>
-          <p class="card-desc">只保留 2 项高置信度异常巡检。命中后仅发飞书提醒并在「用户监控与处置」标黄，由管理员核实后再手动封禁。</p>
+          <p class="card-desc">只保留 3 项经线上日志校准的高置信度巡检。命中后仅发飞书提醒并在看板标黄，由管理员核实后再做拆池或封禁。</p>
         </div>
       </div>
-      <div class="grid-2" style="margin-bottom:0;gap:16px;">
+      <div class="grid-2" style="margin-bottom:14px;gap:16px;">
         <div style="border:1px solid var(--border);border-radius:10px;padding:14px 16px;background:var(--surface-subtle);">
           <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
             <strong style="font-size:13.5px;">多地同时拼车提醒</strong>
@@ -121,6 +134,25 @@ export function renderPolicyRisk(
               <input id="adCache" type="number" step="0.05" min="0.05" max="0.95" value="${adCache}" />
               <div class="hint">0.20 = 20%（低于此值发提醒）</div>
             </div>
+          </div>
+        </div>
+      </div>
+      <div style="border:1px solid var(--border);border-radius:10px;padding:14px 16px;background:var(--surface-subtle);">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
+          <strong style="font-size:13.5px;">单号多人高频撞车提醒（防拼号触发 account_on_hold）</strong>
+          <label style="font-size:13px;"><input id="ovAlertEn" type="checkbox" ${ovAlertEn ? 'checked' : ''} /> 启用提醒</label>
+        </div>
+        <p style="font-size:12px;color:var(--text-3);margin:0 0 12px;">同分钟内多人低频正常共用不报警；仅当同一张 OAuth 号在 1 小时内持续出现高强度多人同分钟交错调用时，发飞书点名涉及用户提醒去 New API 拆池（每号每小时最多提醒 1 次）。</p>
+        <div class="form-row-2" style="padding:0;">
+          <div class="field">
+            <label>1h 内多人重叠分钟数阈值</label>
+            <input id="ovWarnMins" type="number" min="5" max="60" value="${ovWarnMins}" />
+            <div class="hint">线上校准推荐 20 分钟（0 误报）</div>
+          </div>
+          <div class="field">
+            <label>重叠分钟内合计请求数阈值</label>
+            <input id="ovWarnReqs" type="number" min="20" max="2000" value="${ovWarnReqs}" />
+            <div class="hint">线上校准推荐 180 次（过滤普通低频共用）</div>
           </div>
         </div>
       </div>
@@ -198,6 +230,9 @@ export function renderPolicyRisk(
   bindChk('miEn', (b) => (pol.multi_ip.enabled = b));
   bindNum('miOverlap', (v) => (pol.multi_ip.overlap_seconds = Math.max(5, v || 60)));
   bindNum('miAbuse', (v) => (pol.multi_ip.abuse_concurrent_subnets = Math.max(2, v || 3)));
+  bindChk('ovAlertEn', (b) => (qg.overlap_alert_enabled = b));
+  bindNum('ovWarnMins', (v) => (qg.overlap_warn_mins_1h = Math.max(5, Math.min(60, v || 20))));
+  bindNum('ovWarnReqs', (v) => (qg.overlap_warn_reqs_1h = Math.max(20, v || 180)));
 
   bindChk('adEn', (b) => (pol.anti_distill.enabled = b));
   bindNum('adMin', (v) => (pol.anti_distill.min_samples = Math.max(10, v || 100)));

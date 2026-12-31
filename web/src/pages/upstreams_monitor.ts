@@ -352,11 +352,11 @@ function openAuthHealthDrawer(
             </div>
             <div class="kv-item">
               <span>今日官方等效算力（CST 自然日）</span>
-              <strong class="mono">$${(h.today_cost_usd || 0).toFixed(2)}${h.daily_limit_usd ? ` / $${h.daily_limit_usd.toFixed(0)} (${Math.round(((h.today_cost_usd || 0) / h.daily_limit_usd) * 100)}%)` : '（未设上限）'}</strong>
+              <strong class="mono">$${(h.today_cost_usd || 0).toFixed(2)}${h.daily_limit_usd ? ` / $${h.daily_limit_usd.toFixed(0)} (${Math.round(((h.today_cost_usd || 0) / h.daily_limit_usd) * 100)}%)` : '（未设封顶）'}</strong>
             </div>
             <div class="kv-item">
-              <span>爬坡阶段 / 凭证天数</span>
-              <strong>${esc(h.daily_budget_stage_label || '未开启爬坡')}${h.auth_age_days ? ` · 第 ${h.auth_age_days} 天` : ''}</strong>
+              <span>近 1h 多人同分钟交错</span>
+              <strong class="mono" style="color:${h.overlap_warned ? 'var(--warn)' : 'var(--text)'};">${h.overlap_mins_1h || 0} 分钟 / ${h.overlap_reqs_1h || 0} 次${h.overlap_warned ? '（高危撞车）' : ''}</strong>
             </div>
             ${h.quota_5h_reset_at ? `<div class="kv-item"><span>5h 重置时间</span><strong class="mono">${esc(fmtDateTime(h.quota_5h_reset_at))}</strong></div>` : ''}
             ${h.quota_updated_at ? `<div class="kv-item"><span>水位更新时间</span><strong class="mono">${esc(fmtDateTime(h.quota_updated_at))}</strong></div>` : ''}

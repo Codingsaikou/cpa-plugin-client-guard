@@ -11,7 +11,7 @@ import (
 	"github.com/Codingsaikou/cpa-plugin-client-guard/internal/protocol"
 )
 
-const dailyUsageHistoryKeepDays = 16
+const dailyUsageHistoryKeepDays = 14
 
 type authDayBucket struct {
 	dayCST        string
@@ -32,7 +32,7 @@ type authDailyHistory struct {
 	provider        string
 	authID          string
 	firstSeen       time.Time
-	manualBypassDay string // set when admin manually resumes a daily-budget-paused channel today
+	manualBypassDay string // set when admin manually resumes a daily-cap-paused channel today
 	days            map[string]*authDayBucket
 }
 
@@ -42,9 +42,6 @@ type dailyBudgetEval struct {
 	todayUSD   float64
 	todayReqs  int64
 	pct        float64
-	stage      string
-	stageLabel string
-	ageDays    int
 	level      string // normal | warn | protect
 	reason     string
 }
@@ -75,7 +72,6 @@ func (h *authDailyHistory) getOrCreateDayLocked(dayCST string, now time.Time) *a
 	if !ok {
 		b = &authDayBucket{dayCST: dayCST, lastUpdatedAt: now}
 		h.days[dayCST] = b
-		// Keep bounded history to prevent unbounded memory growth.
 		if len(h.days) > dailyUsageHistoryKeepDays+4 {
 			cutoff := protocol.DayKeyCST(now.AddDate(0, 0, -dailyUsageHistoryKeepDays))
 			for dk := range h.days {
@@ -86,19 +82,6 @@ func (h *authDailyHistory) getOrCreateDayLocked(dayCST string, now time.Time) *a
 		}
 	}
 	return b
-}
-
-// isPrior4DaysDormant reports whether the 4 immediately preceding CST days all stayed below $15/day.
-func (h *authDailyHistory) isPrior4DaysDormant(now time.Time) bool {
-	inCST := now.In(protocol.CSTLocation)
-	for offset := 1; offset <= protocol.DormantConsecutiveDays; offset++ {
-		day := time.Date(inCST.Year(), inCST.Month(), inCST.Day()-offset, 12, 0, 0, 0, protocol.CSTLocation)
-		dk := day.Format("2006-01-02")
-		if b, ok := h.days[dk]; ok && b != nil && b.costUSD >= protocol.DormantDailyMaxUSD {
-			return false
-		}
-	}
-	return true
 }
 
 func evaluateDailyBudgetLocked(h *authDailyHistory, qCfg protocol.OAuthQuotaGuardConfig, now time.Time) dailyBudgetEval {
@@ -113,55 +96,41 @@ func evaluateDailyBudgetLocked(h *authDailyHistory, qCfg protocol.OAuthQuotaGuar
 		todayReqs = b.reqCount
 	}
 	ov, hasOv := qCfg.NodeOverrideFor(h.nodeID)
-	ageDays := protocol.CalendarDaySpanCST(h.firstSeen, now)
-	if !hasOv {
+	if !hasOv || ov.DailyBudgetUSD == nil || *ov.DailyBudgetUSD <= 0 {
 		return dailyBudgetEval{
 			todayUSD:  todayUSD,
 			todayReqs: todayReqs,
-			ageDays:   ageDays,
 			level:     protocol.QuotaLevelNormal,
 		}
 	}
 
-	res := protocol.ResolveDailyBudget(ov, h.authID, h.firstSeen, now, h.isPrior4DaysDormant(now))
-	if !res.Active || res.LimitUSD <= 0 {
-		return dailyBudgetEval{
-			todayUSD:  todayUSD,
-			todayReqs: todayReqs,
-			ageDays:   res.AgeDays,
-			level:     protocol.QuotaLevelNormal,
-		}
-	}
-
-	pct := (todayUSD / res.LimitUSD) * 100.0
+	limitUSD := *ov.DailyBudgetUSD
+	pct := (todayUSD / limitUSD) * 100.0
 	eval := dailyBudgetEval{
 		configured: true,
-		limitUSD:   res.LimitUSD,
+		limitUSD:   limitUSD,
 		todayUSD:   todayUSD,
 		todayReqs:  todayReqs,
 		pct:        pct,
-		stage:      res.Stage,
-		stageLabel: res.StageLabel,
-		ageDays:    res.AgeDays,
 		level:      protocol.QuotaLevelNormal,
 	}
 	if h.manualBypassDay == todayKey {
 		return eval
 	}
-	if todayUSD >= res.LimitUSD {
+	if todayUSD >= limitUSD {
 		eval.level = protocol.QuotaLevelProtect
-		eval.reason = fmt.Sprintf("今日官方等效算力已达 $%.2f / $%.0f（%.0f%% · %s），触发单日保护休眠至明日 00:01",
-			todayUSD, res.LimitUSD, pct, res.StageLabel)
-	} else if todayUSD >= res.LimitUSD*protocol.DailyBudgetWarnRatio {
+		eval.reason = fmt.Sprintf("今日官方等效算力已达 $%.2f / $%.0f（%.0f%%），触发单日封顶休眠至明日 00:01",
+			todayUSD, limitUSD, pct)
+	} else if todayUSD >= limitUSD*protocol.DailyBudgetWarnRatio {
 		eval.level = protocol.QuotaLevelWarn
-		eval.reason = fmt.Sprintf("今日官方等效算力已达 $%.2f / $%.0f（%.0f%% · %s），接近单日上限",
-			todayUSD, res.LimitUSD, pct, res.StageLabel)
+		eval.reason = fmt.Sprintf("今日官方等效算力已达 $%.2f / $%.0f（%.0f%%），接近单日封顶",
+			todayUSD, limitUSD, pct)
 	}
 	return eval
 }
 
 // recordAuthDailyUsageLocked accumulates passive official API-equivalent USD spend for an OAuth credential
-// across all callers (including whitelisted callers) and evaluates per-channel daily budget / ramp-up thresholds.
+// across all callers (including whitelisted callers) and evaluates the optional per-channel daily USD cap.
 func (a *Analyzer) recordAuthDailyUsageLocked(ev protocol.TelemetryEvent, pol protocol.PolicyConfig, now time.Time) (*alert.Event, *QuotaProtectSignal, bool) {
 	if !isOAuthAuthRef(ev.TargetAuthID, ev.TargetAuthType) {
 		return nil, nil, false
@@ -243,7 +212,7 @@ func (a *Analyzer) recordAuthDailyUsageLocked(ev protocol.TelemetryEvent, pol pr
 			CallerID:           "auth:" + ev.TargetAuthID,
 			CallerDisplay:      ev.TargetAuthID,
 			RiskLevel:          riskLevel,
-			RiskTags:           []string{"daily_budget_protect", eval.stage},
+			RiskTags:           []string{"daily_budget_protect"},
 			Action:             "upstream_daily_budget_protect",
 			TargetProvider:     nonEmpty(provider, st.provider),
 			TargetAuthID:       ev.TargetAuthID,
@@ -251,7 +220,6 @@ func (a *Analyzer) recordAuthDailyUsageLocked(ev protocol.TelemetryEvent, pol pr
 			Reason:             eval.reason,
 			DailyCostUSD:       math.Round(eval.todayUSD*100) / 100,
 			DailyLimitUSD:      eval.limitUSD,
-			DailyBudgetStage:   eval.stageLabel,
 			Quota5hResetAt:     &resumeAt,
 			TopCallersSummary:  topSummary,
 			QuotaActionSummary: actionSummary,
@@ -268,7 +236,7 @@ func (a *Analyzer) recordAuthDailyUsageLocked(ev protocol.TelemetryEvent, pol pr
 			CallerID:           "auth:" + ev.TargetAuthID,
 			CallerDisplay:      ev.TargetAuthID,
 			RiskLevel:          config.RiskLevelWarn,
-			RiskTags:           []string{"daily_budget_warn", eval.stage},
+			RiskTags:           []string{"daily_budget_warn"},
 			Action:             "upstream_daily_budget_warn",
 			TargetProvider:     nonEmpty(provider, st.provider),
 			TargetAuthID:       ev.TargetAuthID,
@@ -276,7 +244,6 @@ func (a *Analyzer) recordAuthDailyUsageLocked(ev protocol.TelemetryEvent, pol pr
 			Reason:             eval.reason,
 			DailyCostUSD:       math.Round(eval.todayUSD*100) / 100,
 			DailyLimitUSD:      eval.limitUSD,
-			DailyBudgetStage:   eval.stageLabel,
 			TopCallersSummary:  topSummary,
 			QuotaActionSummary: "仅发飞书预警提醒，未拦截流量",
 		}
@@ -324,7 +291,7 @@ func (a *Analyzer) ExportDirtyDailyUsage() []AuthDailyUsageRow {
 	return out
 }
 
-// HydrateDailyUsage restores persisted multi-day spend rollups from cg_auth_daily_usage on startup.
+// HydrateDailyUsage restores persisted daily spend rollups from cg_auth_daily_usage on startup.
 func (a *Analyzer) HydrateDailyUsage(rows []AuthDailyUsageRow) {
 	if len(rows) == 0 {
 		return
@@ -362,7 +329,6 @@ func (a *Analyzer) HydrateDailyUsage(rows []AuthDailyUsageRow) {
 		}
 		h.days[r.DayCST] = b
 
-		// Restore today's active OAuth credentials into authHealth so dashboard spend stays visible across restarts.
 		if r.DayCST == todayKey {
 			eval := evaluateDailyBudgetLocked(h, a.quotaGuardCfg, now)
 			if eval.level == protocol.QuotaLevelWarn {
@@ -376,7 +342,7 @@ func (a *Analyzer) HydrateDailyUsage(rows []AuthDailyUsageRow) {
 	}
 }
 
-// ActiveDailyBudgetPausedAuths returns all auth IDs currently above their effective daily USD limit,
+// ActiveDailyBudgetPausedAuths returns all auth IDs currently above their optional daily USD cap,
 // mapped to the next CST 00:01 resume timestamp for fast thin-agent local enforcement.
 func (a *Analyzer) ActiveDailyBudgetPausedAuths(qCfg protocol.OAuthQuotaGuardConfig, now time.Time) map[string]time.Time {
 	a.mu.RLock()

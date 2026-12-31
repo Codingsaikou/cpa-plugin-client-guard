@@ -183,6 +183,7 @@ type IngestOutcome struct {
 	DailyBudgetAlertEvent    *alert.Event
 	DailyBudgetProtect       *QuotaProtectSignal
 	DailyBudgetSnapshotDirty bool
+	OverlapAlertEvent        *alert.Event
 	ChangedCallerID          string
 }
 
@@ -251,7 +252,7 @@ func (a *Analyzer) ProcessEvent(ev protocol.TelemetryEvent, pol protocol.PolicyC
 			out.AuditEvent = &evCopy
 		}
 
-		a.recordAuthHealthRequestLocked(ev, canonicalID, nonEmpty(meta.Username, ev.CallerDisplay, canonicalID), now)
+		out.OverlapAlertEvent = a.recordAuthHealthRequestLocked(ev, pol, canonicalID, nonEmpty(meta.Username, ev.CallerDisplay, canonicalID), now)
 
 		if canonicalID != "anonymous" && !isWhitelisted {
 			p := a.getOrCreateProfileLocked(canonicalID, ev, meta, enriched, now)

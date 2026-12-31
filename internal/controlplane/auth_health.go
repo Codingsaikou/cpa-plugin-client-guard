@@ -65,14 +65,16 @@ type OAuthAuthHealthView struct {
 	QuotaLevel       string     `json:"quota_level,omitempty"` // normal | warn | protect
 	QuotaAlertReason string     `json:"quota_alert_reason,omitempty"`
 
-	// Passive daily official API-equivalent spend & optional ramp-up state (CST natural day).
-	TodayCostUSD          float64 `json:"today_cost_usd,omitempty"`
-	DailyLimitUSD         float64 `json:"daily_limit_usd,omitempty"`
-	DailyBudgetStage      string  `json:"daily_budget_stage,omitempty"`
-	DailyBudgetStageLabel string  `json:"daily_budget_stage_label,omitempty"`
-	DailyBudgetLevel      string  `json:"daily_budget_level,omitempty"` // normal | warn | protect
-	AuthAgeDays           int     `json:"auth_age_days,omitempty"`
-	TodayReqCount         int64   `json:"today_req_count,omitempty"`
+	// Passive daily official API-equivalent spend (CST natural day) and optional soft cap.
+	TodayCostUSD     float64 `json:"today_cost_usd,omitempty"`
+	DailyLimitUSD    float64 `json:"daily_limit_usd,omitempty"`
+	DailyBudgetLevel string  `json:"daily_budget_level,omitempty"` // normal | warn | protect
+	TodayReqCount    int64   `json:"today_req_count,omitempty"`
+
+	// Multi-user same-minute collision pressure in the last 1h (alert-only anti-sharing signal).
+	OverlapMins1h int  `json:"overlap_mins_1h,omitempty"`
+	OverlapReqs1h int  `json:"overlap_reqs_1h,omitempty"`
+	OverlapWarned bool `json:"overlap_warned,omitempty"`
 
 	// Active automated New API channel pause state (populated when channel sync paused this channel).
 	PausedChannelID   int64      `json:"paused_channel_id,omitempty"`
@@ -99,12 +101,18 @@ type quota5hPoint struct {
 	resetUnix int64
 }
 
+type authMinuteBucket struct {
+	callers map[string]string // canonicalID -> display
+	reqs    int
+}
+
 type oauthAuthHealthState struct {
 	nodeID        string
 	provider      string
 	authID        string
 	reqTimes      []time.Time
 	callers       map[string]*authCallerSeen
+	minuteBuckets map[int64]*authMinuteBucket
 	capHits       []time.Time
 	rateLimit429  []time.Time
 	error5xx      []time.Time
@@ -113,6 +121,8 @@ type oauthAuthHealthState struct {
 	lastError     string
 	lastErrorAt   time.Time
 	lastSeen      time.Time
+
+	lastOverlapAlertAt time.Time
 
 	quotaSource      string
 	quota5hHas       bool
@@ -159,10 +169,11 @@ func (a *Analyzer) getOrCreateAuthHealthLocked(nodeID, provider, authID string, 
 			}
 		}
 		st = &oauthAuthHealthState{
-			nodeID:   nodeID,
-			provider: provider,
-			authID:   authID,
-			callers:  make(map[string]*authCallerSeen),
+			nodeID:        nodeID,
+			provider:      provider,
+			authID:        authID,
+			callers:       make(map[string]*authCallerSeen),
+			minuteBuckets: make(map[int64]*authMinuteBucket),
 		}
 		a.authHealth[key] = st
 	}
@@ -175,9 +186,9 @@ func (a *Analyzer) getOrCreateAuthHealthLocked(nodeID, provider, authID string, 
 	return st
 }
 
-func (a *Analyzer) recordAuthHealthRequestLocked(ev protocol.TelemetryEvent, canonicalID, display string, now time.Time) {
+func (a *Analyzer) recordAuthHealthRequestLocked(ev protocol.TelemetryEvent, pol protocol.PolicyConfig, canonicalID, display string, now time.Time) *alert.Event {
 	if !isOAuthAuthRef(ev.TargetAuthID, ev.TargetAuthType) {
-		return
+		return nil
 	}
 	st := a.getOrCreateAuthHealthLocked(ev.NodeID, ev.TargetProvider, ev.TargetAuthID, now)
 	st.reqTimes = append(st.reqTimes, now)
@@ -209,6 +220,83 @@ func (a *Analyzer) recordAuthHealthRequestLocked(ev protocol.TelemetryEvent, can
 		strings.Contains(ev.Reason, "RPM limit") || strings.Contains(ev.Reason, "RPH limit") {
 		st.capHits = append(st.capHits, now)
 	}
+
+	// Track per-minute multi-user collisions for non-blocked requests passing through to this OAuth credential.
+	if canonicalID != "" && canonicalID != "anonymous" && !ev.LocalRejected &&
+		ev.Kind != protocol.EventKindBlock &&
+		ev.EffectiveAction != config.ActionReject &&
+		ev.EffectiveAction != config.ActionRateLimit {
+		if st.minuteBuckets == nil {
+			st.minuteBuckets = make(map[int64]*authMinuteBucket)
+		}
+		minKey := now.Unix() / 60
+		b := st.minuteBuckets[minKey]
+		if b == nil {
+			b = &authMinuteBucket{callers: make(map[string]string, 4)}
+			st.minuteBuckets[minKey] = b
+		}
+		b.reqs++
+		b.callers[canonicalID] = nonEmpty(display, canonicalID)
+
+		ovMins, ovReqs, ovUsers := computeOverlap1hLocked(st, now)
+		ovEnabled, minMins, minReqs := pol.OAuthQuotaGuard.EffectiveOverlapAlert()
+		if ovEnabled && ovMins >= minMins && ovReqs >= minReqs &&
+			(st.lastOverlapAlertAt.IsZero() || now.Sub(st.lastOverlapAlertAt) >= time.Hour) {
+			st.lastOverlapAlertAt = now
+			userList := strings.Join(ovUsers, "、")
+			if userList == "" {
+				userList = "多名用户"
+			}
+			return &alert.Event{
+				Timestamp:          now.UTC(),
+				PluginID:           config.PluginDisplayName,
+				NodeID:             st.nodeID,
+				CallerID:           "auth:" + st.authID,
+				CallerDisplay:      st.authID,
+				RiskLevel:          config.RiskLevelWarn,
+				RiskTags:           []string{"auth_multi_user_overlap"},
+				Action:             "upstream_auth_overlap_warn",
+				TargetProvider:     st.provider,
+				TargetAuthID:       st.authID,
+				TargetAuthType:     "oauth",
+				Reason:             fmt.Sprintf("近 1 小时内有 %d 个分钟出现多人同分钟交错调用，重叠分钟内合计 %d 次请求（阈值 ≥%d 分钟且 ≥%d 次），涉及用户：%s", ovMins, ovReqs, minMins, minReqs, userList),
+				TopCallersSummary:  formatTopCallersSummary(computeTopCallers1h(st.callers, now, 4)),
+				QuotaActionSummary: "仅发飞书预警提醒，未拦截流量；建议在 New API 路由层将高频用户拆池至独立渠道，降低 account_on_hold 风险",
+			}
+		}
+	}
+	return nil
+}
+
+func computeOverlap1hLocked(st *oauthAuthHealthState, now time.Time) (overlapMins int, overlapReqs int, overlapUsers []string) {
+	if st == nil || len(st.minuteBuckets) == 0 {
+		return 0, 0, nil
+	}
+	minCutoff := now.Unix()/60 - 59
+	userSet := make(map[string]struct{})
+	for mk, b := range st.minuteBuckets {
+		if mk < minCutoff {
+			delete(st.minuteBuckets, mk)
+			continue
+		}
+		if len(b.callers) >= 2 {
+			overlapMins++
+			overlapReqs += b.reqs
+			for _, disp := range b.callers {
+				if disp != "" {
+					userSet[disp] = struct{}{}
+				}
+			}
+		}
+	}
+	if len(userSet) > 0 {
+		overlapUsers = make([]string, 0, len(userSet))
+		for u := range userSet {
+			overlapUsers = append(overlapUsers, u)
+		}
+		sort.Strings(overlapUsers)
+	}
+	return overlapMins, overlapReqs, overlapUsers
 }
 
 // recordAuthHealthQuotaLocked merges passive 5h/7d official quota observations from Usage events,
@@ -636,6 +724,9 @@ func (a *Analyzer) ListAuthHealthViews() []OAuthAuthHealthView {
 		reqs24h := len(st.reqTimes)
 
 		qEval := evaluateAuthQuota(st, qCfg.EffectiveForNode(st.nodeID), now)
+		ovMins, ovReqs, _ := computeOverlap1hLocked(st, now)
+		ovEnabled, ovMinMins, ovMinReqs := qCfg.EffectiveOverlapAlert()
+		ovWarned := ovEnabled && ovMins >= ovMinMins && ovReqs >= ovMinReqs
 
 		status := AuthHealthHealthy
 		switch {
@@ -646,7 +737,7 @@ func (a *Analyzer) ListAuthHealthViews() []OAuthAuthHealthView {
 			qEval.level == protocol.QuotaLevelProtect || dailyEval.level == protocol.QuotaLevelProtect:
 			status = AuthHealthOverloaded
 		case len(callerNames) >= 3 || reqs1h >= 120 || len(st.capHits) > 0 ||
-			qEval.level == protocol.QuotaLevelWarn || dailyEval.level == protocol.QuotaLevelWarn:
+			qEval.level == protocol.QuotaLevelWarn || dailyEval.level == protocol.QuotaLevelWarn || ovWarned:
 			status = AuthHealthCrowded
 		}
 
@@ -666,42 +757,42 @@ func (a *Analyzer) ListAuthHealthViews() []OAuthAuthHealthView {
 		}
 
 		views = append(views, OAuthAuthHealthView{
-			NodeID:                st.nodeID,
-			Provider:              st.provider,
-			AuthID:                st.authID,
-			HealthStatus:          status,
-			Reqs1m:                reqs1m,
-			Reqs1h:                reqs1h,
-			Reqs24h:               reqs24h,
-			ActiveCallers24h:      len(callerNames),
-			CallerNames:           callerNames,
-			TopCallers1h:          computeTopCallers1h(st.callers, now, 5),
-			CapHits24h:            len(st.capHits),
-			RateLimit42924h:       len(st.rateLimit429),
-			Error5xx24h:           len(st.error5xx),
-			ContentFilter24h:      len(st.contentFilter),
-			PoisonCount24h:        len(st.poisonHits),
-			LastError:             lastErr,
-			LastErrorAt:           errAtPtr,
-			LastSeen:              st.lastSeen,
-			QuotaSource:           st.quotaSource,
-			Quota5hPct:            qEval.pct5h,
-			Quota5hResetAt:        qEval.reset5h,
-			Quota5hStatus:         st.quota5hStatus,
-			Quota7dPct:            qEval.pct7d,
-			Quota7dResetAt:        qEval.reset7d,
-			Quota7dStatus:         st.quota7dStatus,
-			Quota1hBurnPct:        qEval.burn1h,
-			QuotaUpdatedAt:        quotaUpdPtr,
-			QuotaLevel:            qEval.level,
-			QuotaAlertReason:      qEval.reason,
-			TodayCostUSD:          math.Round(dailyEval.todayUSD*100) / 100,
-			DailyLimitUSD:         dailyEval.limitUSD,
-			DailyBudgetStage:      dailyEval.stage,
-			DailyBudgetStageLabel: dailyEval.stageLabel,
-			DailyBudgetLevel:      dailyEval.level,
-			AuthAgeDays:           dailyEval.ageDays,
-			TodayReqCount:         dailyEval.todayReqs,
+			NodeID:           st.nodeID,
+			Provider:         st.provider,
+			AuthID:           st.authID,
+			HealthStatus:     status,
+			Reqs1m:           reqs1m,
+			Reqs1h:           reqs1h,
+			Reqs24h:          reqs24h,
+			ActiveCallers24h: len(callerNames),
+			CallerNames:      callerNames,
+			TopCallers1h:     computeTopCallers1h(st.callers, now, 5),
+			CapHits24h:       len(st.capHits),
+			RateLimit42924h:  len(st.rateLimit429),
+			Error5xx24h:      len(st.error5xx),
+			ContentFilter24h: len(st.contentFilter),
+			PoisonCount24h:   len(st.poisonHits),
+			LastError:        lastErr,
+			LastErrorAt:      errAtPtr,
+			LastSeen:         st.lastSeen,
+			QuotaSource:      st.quotaSource,
+			Quota5hPct:       qEval.pct5h,
+			Quota5hResetAt:   qEval.reset5h,
+			Quota5hStatus:    st.quota5hStatus,
+			Quota7dPct:       qEval.pct7d,
+			Quota7dResetAt:   qEval.reset7d,
+			Quota7dStatus:    st.quota7dStatus,
+			Quota1hBurnPct:   qEval.burn1h,
+			QuotaUpdatedAt:   quotaUpdPtr,
+			QuotaLevel:       qEval.level,
+			QuotaAlertReason: qEval.reason,
+			TodayCostUSD:     math.Round(dailyEval.todayUSD*100) / 100,
+			DailyLimitUSD:    dailyEval.limitUSD,
+			DailyBudgetLevel: dailyEval.level,
+			TodayReqCount:    dailyEval.todayReqs,
+			OverlapMins1h:    ovMins,
+			OverlapReqs1h:    ovReqs,
+			OverlapWarned:    ovWarned,
 		})
 	}
 

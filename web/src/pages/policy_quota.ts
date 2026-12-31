@@ -3,25 +3,13 @@ import { closeDrawer, openDrawer } from '../components/drawer';
 import { toast } from '../components/toast';
 import { markDirty, state } from '../store/state';
 import type {
-  AccountTier,
-  DailyBudgetMode,
   NewAPIChannelBinding,
   NewAPIChannelInfo,
   NewAPIChannelSyncConfig,
   OAuthQuotaGuardConfig,
   OAuthQuotaNodeOverride,
-  PoolType,
 } from '../types/guard';
 import { esc } from '../utils/dom';
-
-const RAMP_PREVIEW: Record<
-  Exclude<AccountTier, ''>,
-  { label: string; warmup: number; half: number; shared: number; dedicated: number; wakeup: number }
-> = {
-  pro: { label: 'Claude Pro ($20)', warmup: 38, half: 65, shared: 70, dedicated: 100, wakeup: 55 },
-  max_5x: { label: 'Claude Max 5x ($100)', warmup: 100, half: 190, shared: 200, dedicated: 315, wakeup: 160 },
-  max_20x: { label: 'Claude Max 20x ($200)', warmup: 215, half: 475, shared: 400, dedicated: 800, wakeup: 400 },
-};
 
 function ensureChannelSync(raw?: NewAPIChannelSyncConfig): NewAPIChannelSyncConfig {
   return {
@@ -40,6 +28,9 @@ function ensureQuotaGuard(raw?: OAuthQuotaGuardConfig): OAuthQuotaGuardConfig {
     protect_5h_percent: raw?.protect_5h_percent ?? 85,
     protect_7d_percent: raw?.protect_7d_percent ?? 90,
     block_single_on_protect: raw?.block_single_on_protect ?? false,
+    overlap_alert_enabled: raw?.overlap_alert_enabled,
+    overlap_warn_mins_1h: raw?.overlap_warn_mins_1h,
+    overlap_warn_reqs_1h: raw?.overlap_warn_reqs_1h,
     node_overrides: raw?.node_overrides ? { ...raw.node_overrides } : {},
   };
 }
@@ -63,41 +54,26 @@ function formatNodeLabel(nodeId: string, channelNames: Map<string, string[]>): s
   return `${nodeId} · ${names.join(' / ')}`;
 }
 
-function shortAuthName(authId?: string): string {
-  const s = (authId || '').trim();
-  if (!s) return '';
-  return s.replace(/^claude-[0-9a-f]{8}-/i, 'claude-…-').replace(/^codex-[0-9a-f]{8}-/i, 'codex-…-');
-}
-
-function fmtOptPctPair(warn?: number, prot?: number): string {
-  if (warn === undefined && prot === undefined) {
+function fmtQuotaOverrideSummary(ov: OAuthQuotaNodeOverride): string {
+  const parts: string[] = [];
+  if (ov.enabled === false) parts.push('监控已关');
+  if (ov.warn_5h_percent !== undefined || ov.protect_5h_percent !== undefined) {
+    const w = ov.warn_5h_percent === undefined ? '全局' : ov.warn_5h_percent === 0 ? '关' : `${ov.warn_5h_percent}%`;
+    const p = ov.protect_5h_percent === undefined ? '全局' : ov.protect_5h_percent === 0 ? '关' : `${ov.protect_5h_percent}%`;
+    parts.push(`5h ${w}/${p}`);
+  }
+  if (ov.warn_7d_percent !== undefined || ov.protect_7d_percent !== undefined) {
+    const w = ov.warn_7d_percent === undefined ? '全局' : ov.warn_7d_percent === 0 ? '关' : `${ov.warn_7d_percent}%`;
+    const p = ov.protect_7d_percent === undefined ? '全局' : ov.protect_7d_percent === 0 ? '关' : `${ov.protect_7d_percent}%`;
+    parts.push(`7d ${w}/${p}`);
+  }
+  if (ov.block_single_on_protect !== undefined) {
+    parts.push(ov.block_single_on_protect ? '单号429' : '单号仅告警');
+  }
+  if (parts.length === 0) {
     return '<span style="color:var(--text-3);">跟随全局</span>';
   }
-  const wStr = warn === undefined ? '全局' : warn === 0 ? '关闭' : `${warn}%`;
-  const pStr = prot === undefined ? '全局' : prot === 0 ? '关闭' : `${prot}%`;
-  return `<span class="mono">${wStr} / ${pStr}</span>`;
-}
-
-function fmtDailyBudgetCell(ov: OAuthQuotaNodeOverride): string {
-  if (ov.daily_budget_mode === 'fixed' && ov.daily_budget_usd && ov.daily_budget_usd > 0) {
-    return `<span class="badge badge-info">固定 $${ov.daily_budget_usd}/天</span>`;
-  }
-  if (ov.daily_budget_mode === 'ramp' && ov.account_tier && RAMP_PREVIEW[ov.account_tier]) {
-    const p = RAMP_PREVIEW[ov.account_tier];
-    const steady = ov.pool_type === 'dedicated' ? p.dedicated : p.shared;
-    const poolTxt = ov.pool_type === 'dedicated' ? '熟号' : '多人';
-    return `<span class="badge badge-ok">爬坡 · ${esc(ov.account_tier === 'pro' ? 'Pro' : ov.account_tier === 'max_5x' ? 'Max 5x' : 'Max 20x')}</span>
-      <div style="font-size:11.5px;color:var(--text-3);margin-top:2px;">${poolTxt}稳态 $${steady}/天${ov.mature_auth_id ? ' · 已标老号' : ''}</div>`;
-  }
-  return '<span style="color:var(--text-3);">不限</span>';
-}
-
-function renderRampPreviewText(tier: AccountTier, pool: PoolType): string {
-  if (!tier || !RAMP_PREVIEW[tier]) return '请选择账号档位';
-  const p = RAMP_PREVIEW[tier];
-  const steady = pool === 'dedicated' ? p.dedicated : p.shared;
-  const poolLabel = pool === 'dedicated' ? '三合一熟号' : '多人共享池';
-  return `冷启动 Day 1–2：<strong>$${p.warmup}/天</strong> · 爬坡半载 Day 3–4：<strong>$${p.half}/天</strong> · 稳态 Day 5+（${poolLabel}）：<strong>$${steady}/天</strong> · 静默老号唤醒 Day 1：<strong>$${p.wakeup}/天</strong>`;
+  return `<span class="mono" style="font-size:12px;">${esc(parts.join(' · '))}</span>`;
 }
 
 export function renderPolicyQuota(
@@ -139,7 +115,7 @@ export function renderPolicyQuota(
     <div class="policy-action-bar ${state.dirty ? 'dirty' : ''}">
       <div>
         <strong style="font-size:13.5px;color:var(--text);">${state.dirty ? '有未保存的策略改动（尚未生效）' : `当前配置已同步生效（策略 v${state.policyRev}）`}</strong>
-        <div style="font-size:12px;color:var(--text-2);margin-top:2px;">${state.dirty ? '修改完所有参数后，点击右侧「保存并全集群生效」即可在 3 秒内广播至全部 CPA 节点。' : '集中管理 OAuth 水位线、单日算力上限 / 新号爬坡、单账号并发保底与 New API 渠道自动启停。'}</div>
+        <div style="font-size:12px;color:var(--text-2);margin-top:2px;">${state.dirty ? '修改完所有参数后，点击右侧「保存并全集群生效」即可在 3 秒内广播至全部 CPA 节点。' : '集中管理 OAuth 官方水位线、单账号并发保底、分渠道差异化设置与 New API 渠道自动启停。'}</div>
       </div>
       <div style="display:flex;gap:8px;align-items:center;">
         ${state.dirty ? '<button type="button" class="btn btn-sm" id="topDiscardBtn">放弃改动</button>' : ''}
@@ -151,7 +127,7 @@ export function renderPolicyQuota(
       <div class="card-head">
         <div>
           <h3 class="card-title">全局默认保护：官方水位（5h / 7d）与单账号并发保底</h3>
-          <p class="card-desc">被动读取上游响应头中的官方百分比（0 额外请求）。预警线仅发飞书提醒，保护线与并发保底负责防撞官方红线；单个渠道的差异化参数在下方「分渠道专属策略」直接替换。</p>
+          <p class="card-desc">被动读取上游响应头中的官方真实百分比（0 额外请求，自动适配 Pro / Max 5x / Max 20x）。预警线只报警，保护线负责防撞官方限额。</p>
         </div>
         <label class="switch">
           <input id="qgEnabled" type="checkbox" ${qg.enabled ? 'checked' : ''} />
@@ -188,7 +164,7 @@ export function renderPolicyQuota(
           <div class="quota-tier-box tier-protect">
             <div>
               <div class="quota-tier-title">保护线（防撞官方 100% 限额）</div>
-              <p class="quota-tier-desc">多号节点有健康备用号时自动切换；单号节点按下方开关执行（配合下方 New API 联动实现平滑切流与自动恢复）。</p>
+              <p class="quota-tier-desc">多号节点自动切备用号；单号节点按下方开关执行，配合下方 New API 联动实现平滑切流与到点恢复。</p>
             </div>
             <div class="form-row-2">
               <div class="field">
@@ -203,10 +179,10 @@ export function renderPolicyQuota(
               </div>
             </div>
             <div class="field">
-              <label>单号节点触及水位或单日算力保护线时</label>
+              <label>单号节点触及保护线时</label>
               <select id="qgBlockSingle">
                 <option value="false"${!qg.block_single_on_protect ? ' selected' : ''}>仅发飞书告警，不本地返回 429</option>
-                <option value="true"${qg.block_single_on_protect ? ' selected' : ''}>本地返回 429 兜底暂停至重置 / 次日 00:01（推荐）</option>
+                <option value="true"${qg.block_single_on_protect ? ' selected' : ''}>本地返回 429 兜底暂停至重置（推荐）</option>
               </select>
             </div>
           </div>
@@ -217,7 +193,7 @@ export function renderPolicyQuota(
             <div class="field">
               <label>单 OAuth 账号全局总并发上限（外层保底）</label>
               <input id="upOAuthMax" type="number" min="0" max="50" value="${pol.oauth_auth_max_concurrency}" />
-              <div class="hint">Pro 小号推荐 2～3，Max 大号推荐 4～6，填 0 表示不设全局外层上限；可在下方按渠道单独覆盖</div>
+              <div class="hint">Pro 小号推荐 2～3，Max 大号推荐 4～6，填 0 不设外层上限；单个渠道可在下方单独覆盖</div>
             </div>
             <div class="field">
               <label>并发超限时的处理方式</label>
@@ -244,23 +220,21 @@ export function renderPolicyQuota(
     <div class="card">
       <div class="card-head">
         <div>
-          <h3 class="card-title">分渠道专属策略（单日等效算力上限 / 新号 4 天爬坡 / 并发 / 水位）</h3>
-          <p class="card-desc">未添加的渠道全部跟随全局；添加后按专属值<strong>直接替换</strong>全局。支持按北京时间自然日（00:00 清零）配置单日官方等效算力封顶与新号自动爬坡。</p>
+          <h3 class="card-title">分渠道专属设置（按需覆盖）</h3>
+          <p class="card-desc">默认全部跟随上方全局，无需逐个配置。仅当需要给个别渠道单独压低并发（如 Pro 小号设 2～3）或设单日等效算力封顶（到线休眠至次日 00:01）时，在此添加。</p>
         </div>
-        <button type="button" class="btn btn-sm btn-primary" id="addNodeQuotaOverrideBtn">+ 添加渠道策略</button>
+        <button type="button" class="btn btn-sm btn-primary" id="addNodeQuotaOverrideBtn">+ 添加渠道覆盖</button>
       </div>
       ${
         qgOverrideEntries.length === 0
-          ? '<div class="empty-state" style="padding:22px;">暂未配置分渠道专属策略，当前所有渠道均跟随上方全局默认。点击右上角「+ 添加渠道策略」为 Pro / Max 新号或特定渠道单独设置。</div>'
+          ? '<div class="empty-state" style="padding:20px;">暂未添加分渠道覆盖，当前所有渠道均跟随全局默认。</div>'
           : `<div class="table-wrap"><table>
               <thead>
                 <tr>
                   <th>渠道 / 节点</th>
-                  <th>单日算力上限 / 爬坡</th>
                   <th>单账号总并发</th>
-                  <th>5h 预警 / 保护</th>
-                  <th>7d 预警 / 保护</th>
-                  <th>单号保护动作</th>
+                  <th>单日算力封顶（选填）</th>
+                  <th>5h / 7d 水位覆盖</th>
                   <th>操作</th>
                 </tr>
               </thead>
@@ -269,29 +243,24 @@ export function renderPolicyQuota(
                   .map(([nid, ov]) => {
                     const chNames = channelNamesByNode.get(nid);
                     const chHint = chNames && chNames.length > 0 ? `<div style="font-size:11.5px;color:var(--text-3);">${esc(chNames.join(' / '))}</div>` : '';
-                    const disabledBadge = ov.enabled === false ? ' <span class="badge badge-neutral">水位监控已关</span>' : '';
-                    const blockLabel =
-                      ov.block_single_on_protect === undefined
-                        ? '<span style="color:var(--text-3);">跟随全局</span>'
-                        : ov.block_single_on_protect
-                          ? '<span class="badge badge-warn">429 暂停</span>'
-                          : '<span class="badge badge-neutral">仅告警</span>';
                     const concLabel =
                       ov.max_concurrency === undefined
                         ? '<span style="color:var(--text-3);">跟随全局</span>'
                         : ov.max_concurrency === 0
                           ? '<span class="badge badge-ok">不限</span>'
                           : `<span class="mono" style="font-weight:600;">${ov.max_concurrency}</span>`;
+                    const budgetLabel =
+                      ov.daily_budget_usd && ov.daily_budget_usd > 0
+                        ? `<span class="badge badge-info">$${ov.daily_budget_usd}/天</span>`
+                        : '<span style="color:var(--text-3);">不限</span>';
                     return `<tr>
                       <td>
-                        <strong class="mono">${esc(nid)}</strong>${disabledBadge}
+                        <strong class="mono">${esc(nid)}</strong>
                         ${chHint}
                       </td>
-                      <td>${fmtDailyBudgetCell(ov)}</td>
                       <td>${concLabel}</td>
-                      <td>${fmtOptPctPair(ov.warn_5h_percent, ov.protect_5h_percent)}</td>
-                      <td>${fmtOptPctPair(ov.warn_7d_percent, ov.protect_7d_percent)}</td>
-                      <td>${blockLabel}</td>
+                      <td>${budgetLabel}</td>
+                      <td>${fmtQuotaOverrideSummary(ov)}</td>
                       <td>
                         <button type="button" class="btn btn-sm" data-edit-qgov="${esc(nid)}">编辑</button>
                         <button type="button" class="btn btn-sm btn-ghost" data-del-qgov="${esc(nid)}">移除</button>
@@ -308,7 +277,7 @@ export function renderPolicyQuota(
       <div class="card-head">
         <div>
           <h3 class="card-title">联动 New API 渠道自动启停（额度休眠 & 封号熔断）</h3>
-          <p class="card-desc">触及 5h/7d 水位保护线、官方 429 或单日等效算力上限时，自动停用对应 New API 渠道并在重置窗口 / 次日 00:01 自动恢复；命中 401 撤权或可用凭证归零时秒级永久熔断。</p>
+          <p class="card-desc">触及 5h/7d 水位保护线、官方 429 或单日算力封顶时，自动停用对应渠道并在重置窗口 / 次日 00:01 自动恢复；命中 401 撤权或可用凭证归零时秒级永久熔断。</p>
         </div>
         <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
           <button type="button" class="btn btn-sm" id="syncNewAPIChannelsBtn" ${newapiReady ? '' : 'disabled'}>同步 New API 渠道</button>
@@ -556,13 +525,6 @@ export function renderPolicyQuota(
   });
 }
 
-function findActiveAuthForNode(nodeId: string): string {
-  const list = (state.authHealth || []).filter((h) => h.node_id === nodeId && h.health_status !== 'poisoned');
-  if (list.length === 0) return '';
-  list.sort((a, b) => (b.reqs_24h || 0) - (a.reqs_24h || 0));
-  return list[0].auth_id || '';
-}
-
 function openNodeQuotaOverrideDrawer(
   existingNodeId: string,
   ov: OAuthQuotaNodeOverride,
@@ -590,97 +552,55 @@ function openNodeQuotaOverrideDrawer(
   const enabledVal = ov.enabled === undefined ? '' : ov.enabled ? 'true' : 'false';
   const blockVal = ov.block_single_on_protect === undefined ? '' : ov.block_single_on_protect ? 'true' : 'false';
   const numVal = (v?: number): string => (v === undefined ? '' : String(v));
-  const curBudgetMode: DailyBudgetMode = ov.daily_budget_mode || '';
-  const curTier: AccountTier = ov.account_tier || 'pro';
-  const curPool: PoolType = ov.pool_type === 'dedicated' ? 'dedicated' : 'shared';
-  const detectedAuth = existingNodeId ? findActiveAuthForNode(existingNodeId) : '';
-  const initialMatureAuth = ov.mature_auth_id || detectedAuth;
-  const initialMatureChecked = Boolean(ov.mature_auth_id && (!detectedAuth || ov.mature_auth_id === detectedAuth));
+  const hasAdvQuota =
+    ov.enabled !== undefined ||
+    ov.block_single_on_protect !== undefined ||
+    ov.warn_5h_percent !== undefined ||
+    ov.protect_5h_percent !== undefined ||
+    ov.warn_7d_percent !== undefined ||
+    ov.protect_7d_percent !== undefined ||
+    ov.warn_1h_burn_percent !== undefined;
 
   const body = `
     <div style="padding:10px 12px;border-radius:8px;background:var(--surface-subtle);border:1px solid var(--border);font-size:12px;color:var(--text-2);margin-bottom:14px;">
-      留空表示<strong>跟随全局默认</strong>；填写具体数值将<strong>直接替换全局</strong>（设得更松或填 0 关闭都不会被全局抢先拦截）。
+      留空表示<strong>跟随全局默认</strong>；填写数值后<strong>直接替换全局</strong>（设得更松或填 0 关闭都不会被全局抢先拦截）。
     </div>
     <div class="field">
       <label>目标渠道 / CPA 节点</label>
       ${nodeFieldHTML}
     </div>
-
-    <div style="padding:12px 14px;border-radius:10px;border:1px solid var(--border);background:var(--surface-subtle);margin-bottom:14px;">
-      <div style="font-size:13px;font-weight:600;color:var(--text);margin-bottom:8px;">单日官方等效算力保护（北京时间 00:00 清零，85% 预警 / 100% 休眠至次日 00:01）</div>
-      <div class="field" style="margin-bottom:10px;">
-        <label>控制模式</label>
-        <select id="qgovBudgetMode">
-          <option value=""${curBudgetMode === '' ? ' selected' : ''}>不限（仅统计展示当日等效算力，不触发休眠）</option>
-          <option value="ramp"${curBudgetMode === 'ramp' ? ' selected' : ''}>按账号档位自动爬坡（新号 4 天爬坡 + 静默老号 1 天唤醒）</option>
-          <option value="fixed"${curBudgetMode === 'fixed' ? ' selected' : ''}>固定单日上限（手动填写每日美元上限）</option>
-        </select>
-      </div>
-
-      <div id="qgovFixedBox" style="${curBudgetMode === 'fixed' ? '' : 'display:none;'}">
-        <div class="field" style="margin-bottom:0;">
-          <label>每日官方等效算力上限（USD / 天）</label>
-          <input id="qgovDailyUSD" type="number" min="1" step="1" value="${ov.daily_budget_usd ?? 70}" placeholder="例如 70 / 200 / 400" />
-          <div class="hint">按官方 API 牌价折算（如 Pro 推荐 60～80，Max 5x 推荐 180～220，Max 20x 推荐 350～450）</div>
-        </div>
-      </div>
-
-      <div id="qgovRampBox" style="${curBudgetMode === 'ramp' ? '' : 'display:none;'}">
-        <div class="form-row-2">
-          <div class="field">
-            <label>账号档位</label>
-            <select id="qgovTier">
-              <option value="pro"${curTier === 'pro' ? ' selected' : ''}>Claude Pro ($20/月)</option>
-              <option value="max_5x"${curTier === 'max_5x' ? ' selected' : ''}>Claude Max 5x ($100/月)</option>
-              <option value="max_20x"${curTier === 'max_20x' ? ' selected' : ''}>Claude Max 20x ($200/月)</option>
-            </select>
-          </div>
-          <div class="field">
-            <label>号池类型（稳态上线）</label>
-            <select id="qgovPool">
-              <option value="shared"${curPool === 'shared' ? ' selected' : ''}>多人共享 / 跨区池（保守稳态）</option>
-              <option value="dedicated"${curPool === 'dedicated' ? ' selected' : ''}>三合一少人熟号（宽松稳态）</option>
-            </select>
-          </div>
-        </div>
-        <div id="qgovRampPreview" style="padding:8px 10px;border-radius:8px;background:#fff;border:1px solid var(--border);font-size:12px;color:var(--text-2);line-height:1.6;margin-bottom:10px;">
-          ${renderRampPreviewText(curTier, curPool)}
-        </div>
-        <div class="field" id="qgovMatureWrap" style="margin-bottom:0;${initialMatureAuth ? '' : 'display:none;'}">
-          <label style="cursor:pointer;">
-            <input id="qgovMatureChk" type="checkbox" ${initialMatureChecked ? 'checked' : ''} />
-            当前凭证（<code id="qgovMatureAuthTxt">${esc(shortAuthName(initialMatureAuth))}</code>）已过 4 天爬坡期，直接进入稳态
-          </label>
-          <div class="hint">仅针对当前这一张老号生效；以后换新凭证文件后会自动从 Day 1 重新跑 4 天爬坡。</div>
-        </div>
-      </div>
-    </div>
-
     <div class="form-row-2">
       <div class="field">
         <label>单账号总并发上限</label>
         <input id="qgovMaxConc" type="number" min="0" max="200" value="${numVal(ov.max_concurrency)}" placeholder="跟随全局（当前：${pol.oauth_auth_max_concurrency || '不限'}）" />
-        <div class="hint">Pro 建议填 2～3；填 0 = 不设外层并发上限</div>
+        <div class="hint">Pro 建议填 2～3 降低多人撞车；填 0 = 不限</div>
       </div>
       <div class="field">
-        <label>无备用号触及保护线时</label>
-        <select id="qgovBlockSingle">
-          <option value=""${blockVal === '' ? ' selected' : ''}>跟随全局（当前：${qg.block_single_on_protect ? '429 暂停至重置' : '仅告警不拦截'}）</option>
-          <option value="false"${blockVal === 'false' ? ' selected' : ''}>仅发飞书告警，不拦截请求</option>
-          <option value="true"${blockVal === 'true' ? ' selected' : ''}>本地返回 429 暂停该号至重置</option>
-        </select>
+        <label>单日等效算力封顶（USD / 天，选填）</label>
+        <input id="qgovDailyUSD" type="number" min="0" step="1" value="${ov.daily_budget_usd && ov.daily_budget_usd > 0 ? ov.daily_budget_usd : ''}" placeholder="留空 = 不限" />
+        <div class="hint">按北京时间 00:00 清零；到 85% 预警，100% 休眠至次日 00:01</div>
       </div>
     </div>
 
-    <details class="adv-details" style="margin-top:8px;"${ov.enabled !== undefined || ov.warn_5h_percent !== undefined || ov.protect_5h_percent !== undefined || ov.warn_7d_percent !== undefined || ov.protect_7d_percent !== undefined || ov.warn_1h_burn_percent !== undefined ? ' open' : ''}>
-      <summary>5h / 7d 官方水位覆盖（可选，留空全部跟随全局）</summary>
-      <div class="field" style="margin-bottom:10px;">
-        <label>水位监控开关</label>
-        <select id="qgovEnabled">
-          <option value=""${enabledVal === '' ? ' selected' : ''}>跟随全局（当前：${qg.enabled ? '开启' : '关闭'}）</option>
-          <option value="true"${enabledVal === 'true' ? ' selected' : ''}>开启监控</option>
-          <option value="false"${enabledVal === 'false' ? ' selected' : ''}>关闭监控</option>
-        </select>
+    <details class="adv-details" style="margin-top:8px;"${hasAdvQuota ? ' open' : ''}>
+      <summary>可选高级项：覆盖该渠道 5h / 7d 水位线与单号动作（一般留空跟随全局）</summary>
+      <div class="form-row-2" style="margin-bottom:10px;">
+        <div class="field">
+          <label>水位监控开关</label>
+          <select id="qgovEnabled">
+            <option value=""${enabledVal === '' ? ' selected' : ''}>跟随全局（当前：${qg.enabled ? '开启' : '关闭'}）</option>
+            <option value="true"${enabledVal === 'true' ? ' selected' : ''}>开启监控</option>
+            <option value="false"${enabledVal === 'false' ? ' selected' : ''}>关闭监控</option>
+          </select>
+        </div>
+        <div class="field">
+          <label>无备用号触及保护线时</label>
+          <select id="qgovBlockSingle">
+            <option value=""${blockVal === '' ? ' selected' : ''}>跟随全局（当前：${qg.block_single_on_protect ? '429 暂停' : '仅告警'}）</option>
+            <option value="false"${blockVal === 'false' ? ' selected' : ''}>仅发飞书告警，不拦截</option>
+            <option value="true"${blockVal === 'true' ? ' selected' : ''}>本地返回 429 暂停至重置</option>
+          </select>
+        </div>
       </div>
       <div class="form-row-3">
         <div class="field">
@@ -710,46 +630,10 @@ function openNodeQuotaOverrideDrawer(
   `;
 
   openDrawer(
-    isNew ? '添加分渠道专属策略' : `编辑渠道策略：${formatNodeLabel(existingNodeId, channelNamesByNode)}`,
+    isNew ? '添加分渠道覆盖' : `编辑渠道覆盖：${formatNodeLabel(existingNodeId, channelNamesByNode)}`,
     body,
     '<button type="button" class="btn" id="qgovCancel">取消</button><button type="button" class="btn btn-primary" id="qgovOk">暂存到草稿</button>',
   );
-
-  let currentActiveAuth = initialMatureAuth;
-  const modeSel = document.getElementById('qgovBudgetMode') as HTMLSelectElement;
-  const fixedBox = document.getElementById('qgovFixedBox') as HTMLElement;
-  const rampBox = document.getElementById('qgovRampBox') as HTMLElement;
-  const tierSel = document.getElementById('qgovTier') as HTMLSelectElement;
-  const poolSel = document.getElementById('qgovPool') as HTMLSelectElement;
-  const previewEl = document.getElementById('qgovRampPreview') as HTMLElement;
-  const matureWrap = document.getElementById('qgovMatureWrap') as HTMLElement;
-  const matureAuthTxt = document.getElementById('qgovMatureAuthTxt') as HTMLElement;
-  const matureChk = document.getElementById('qgovMatureChk') as HTMLInputElement;
-
-  const syncBudgetUI = (): void => {
-    const m = modeSel.value as DailyBudgetMode;
-    fixedBox.style.display = m === 'fixed' ? '' : 'none';
-    rampBox.style.display = m === 'ramp' ? '' : 'none';
-    previewEl.innerHTML = renderRampPreviewText(tierSel.value as AccountTier, poolSel.value as PoolType);
-  };
-  modeSel.onchange = syncBudgetUI;
-  tierSel.onchange = syncBudgetUI;
-  poolSel.onchange = syncBudgetUI;
-
-  if (isNew) {
-    const nodeEl = document.getElementById('qgovNode') as HTMLSelectElement | HTMLInputElement;
-    nodeEl.onchange = () => {
-      const picked = (nodeEl.value || '').trim();
-      currentActiveAuth = picked ? findActiveAuthForNode(picked) : '';
-      if (currentActiveAuth) {
-        matureAuthTxt.textContent = shortAuthName(currentActiveAuth);
-        matureWrap.style.display = '';
-      } else {
-        matureChk.checked = false;
-        matureWrap.style.display = 'none';
-      }
-    };
-  }
 
   (document.getElementById('qgovCancel') as HTMLButtonElement).onclick = closeDrawer;
   (document.getElementById('qgovOk') as HTMLButtonElement).onclick = () => {
@@ -790,26 +674,16 @@ function openNodeQuotaOverrideDrawer(
     const mc = parseOptInt('qgovMaxConc', 200);
     if (mc !== undefined) nextOv.max_concurrency = mc;
 
-    const bMode = modeSel.value as DailyBudgetMode;
-    if (bMode === 'fixed') {
-      const usd = Number((document.getElementById('qgovDailyUSD') as HTMLInputElement).value);
-      if (!Number.isFinite(usd) || usd <= 0) {
-        toast('固定单日上限请填写大于 0 的美元数值', 'warn');
-        return;
-      }
-      nextOv.daily_budget_mode = 'fixed';
-      nextOv.daily_budget_usd = Math.round(usd * 100) / 100;
-    } else if (bMode === 'ramp') {
-      nextOv.daily_budget_mode = 'ramp';
-      nextOv.account_tier = tierSel.value as AccountTier;
-      nextOv.pool_type = poolSel.value as PoolType;
-      if (matureChk.checked && currentActiveAuth) {
-        nextOv.mature_auth_id = currentActiveAuth;
+    const rawUsd = ((document.getElementById('qgovDailyUSD') as HTMLInputElement).value || '').trim();
+    if (rawUsd !== '') {
+      const usd = Number(rawUsd);
+      if (Number.isFinite(usd) && usd > 0) {
+        nextOv.daily_budget_usd = Math.round(usd * 100) / 100;
       }
     }
 
     if (Object.keys(nextOv).length === 0) {
-      toast('请至少填写一项专属策略，否则无需单独配置', 'warn');
+      toast('请至少填写一项要覆盖的配置，否则无需单独添加', 'warn');
       return;
     }
 
@@ -818,6 +692,6 @@ function openNodeQuotaOverrideDrawer(
     markDirty();
     closeDrawer();
     onRerender();
-    toast('已暂存渠道策略到草稿，点击「保存并全集群生效」后广播', 'ok');
+    toast('已暂存渠道覆盖到草稿，点击「保存并全集群生效」后广播', 'ok');
   };
 }

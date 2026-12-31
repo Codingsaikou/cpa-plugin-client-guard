@@ -74,10 +74,23 @@ func BuildPayload(evt alert.Event) ([]byte, error) {
 				config.FallbackText(evt.QuotaActionSummary, "-"),
 				evt.Timestamp.Format(time.RFC3339),
 			)
+		} else if evt.Action == "upstream_auth_overlap_warn" {
+			templateColor = "orange"
+			titlePrefix = "OAuth 账号多人高频撞车预警（仅提醒，未拦截）"
+			md = fmt.Sprintf(
+				"**节点**: `%s`\n**上游凭证**: `%s` (`%s`)\n**交错撞车详情**: %s\n**近 1h 活跃 Top 用户**: %s\n**处理建议**: %s\n**时间 (UTC)**: `%s`",
+				config.FallbackText(evt.NodeID, "-"),
+				config.FallbackText(evt.TargetAuthID, "-"),
+				config.FallbackText(evt.TargetProvider, "-"),
+				config.FallbackText(evt.Reason, "-"),
+				config.FallbackText(evt.TopCallersSummary, "-"),
+				config.FallbackText(evt.QuotaActionSummary, "仅告警"),
+				evt.Timestamp.Format(time.RFC3339),
+			)
 		} else if evt.Action == "upstream_daily_budget_warn" || evt.Action == "upstream_daily_budget_protect" {
 			if evt.Action == "upstream_daily_budget_protect" {
 				templateColor = "red"
-				titlePrefix = "OAuth 账号触及单日等效算力上限"
+				titlePrefix = "OAuth 账号触及单日等效算力封顶"
 			} else {
 				templateColor = "yellow"
 				titlePrefix = "OAuth 账号单日等效算力预警（85%，仅提醒）"
@@ -86,8 +99,8 @@ func BuildPayload(evt alert.Event) ([]byte, error) {
 			if evt.DailyLimitUSD > 0 {
 				pct = (evt.DailyCostUSD / evt.DailyLimitUSD) * 100.0
 			}
-			budgetLine := fmt.Sprintf("`$%.2f / $%.0f` (`%.0f%%` · %s)",
-				evt.DailyCostUSD, evt.DailyLimitUSD, pct, config.FallbackText(evt.DailyBudgetStage, "单日限额"))
+			budgetLine := fmt.Sprintf("`$%.2f / $%.0f` (`%.0f%%`)",
+				evt.DailyCostUSD, evt.DailyLimitUSD, pct)
 			md = fmt.Sprintf(
 				"**节点**: `%s`\n**上游凭证**: `%s` (`%s`)\n**今日等效算力**: %s\n**触发说明**: %s\n**近 1h 活跃 Top 用户**: %s\n**当前处置**: %s\n**时间 (UTC)**: `%s`",
 				config.FallbackText(evt.NodeID, "-"),

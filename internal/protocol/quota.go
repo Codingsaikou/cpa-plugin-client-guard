@@ -14,9 +14,8 @@ const (
 	QuotaLevelProtect = "protect"
 )
 
-// OAuthQuotaNodeOverride overrides global OAuth quota guard thresholds,
-// outer per-OAuth concurrency cap, and optional daily equivalent USD budget / ramp-up
-// for one specific CPA node (channel).
+// OAuthQuotaNodeOverride overrides outer per-OAuth concurrency, optional daily USD cap,
+// and optional 5h/7d quota thresholds for one specific CPA node (channel).
 // Any nil field inherits the global default; an explicit 0 disables that limit for this node.
 type OAuthQuotaNodeOverride struct {
 	Enabled              *bool    `json:"enabled,omitempty"`
@@ -26,12 +25,8 @@ type OAuthQuotaNodeOverride struct {
 	Protect5hPercent     *int     `json:"protect_5h_percent,omitempty"`
 	Protect7dPercent     *int     `json:"protect_7d_percent,omitempty"`
 	BlockSingleOnProtect *bool    `json:"block_single_on_protect,omitempty"`
-	MaxConcurrency       *int     `json:"max_concurrency,omitempty"`   // overrides global OAuthAuthMaxConcurrency for this node (0 = unlimited)
-	DailyBudgetMode      string   `json:"daily_budget_mode,omitempty"` // "" | "fixed" | "ramp"
-	DailyBudgetUSD       *float64 `json:"daily_budget_usd,omitempty"`  // official equivalent USD/day for mode="fixed" (0 = unlimited)
-	AccountTier          string   `json:"account_tier,omitempty"`      // "pro" | "max_5x" | "max_20x" for mode="ramp"
-	PoolType             string   `json:"pool_type,omitempty"`         // "shared" | "dedicated" for mode="ramp"
-	MatureAuthID         string   `json:"mature_auth_id,omitempty"`    // optional: treat this specific auth_id as past 4-day ramp-up
+	MaxConcurrency       *int     `json:"max_concurrency,omitempty"`  // overrides global OAuthAuthMaxConcurrency for this node (0 = unlimited)
+	DailyBudgetUSD       *float64 `json:"daily_budget_usd,omitempty"` // optional CST daily equivalent USD soft cap (nil or 0 = unlimited)
 }
 
 // OAuthQuotaGuardConfig configures passive 5h/7d official OAuth quota monitoring and protection.
@@ -46,7 +41,25 @@ type OAuthQuotaGuardConfig struct {
 	Protect5hPercent     int                               `json:"protect_5h_percent"`      // 0 = disabled, default 85
 	Protect7dPercent     int                               `json:"protect_7d_percent"`      // 0 = disabled, default 90
 	BlockSingleOnProtect bool                              `json:"block_single_on_protect"` // false = alert-only on single-account nodes; true = return 429 until reset
+	OverlapAlertEnabled  *bool                             `json:"overlap_alert_enabled,omitempty"`
+	OverlapWarnMins1h    int                               `json:"overlap_warn_mins_1h,omitempty"` // distinct multi-user overlapping minutes in 1h (default 20)
+	OverlapWarnReqs1h    int                               `json:"overlap_warn_reqs_1h,omitempty"` // total requests inside overlapping minutes in 1h (default 180)
 	NodeOverrides        map[string]OAuthQuotaNodeOverride `json:"node_overrides,omitempty"`
+}
+
+// EffectiveOverlapAlert resolves the multi-user high-frequency collision inspection settings.
+// Alert-only (never blocks traffic), calibrated against production logs to catch heavy sharing with 0 false positives.
+func (c OAuthQuotaGuardConfig) EffectiveOverlapAlert() (enabled bool, minMins int, minReqs int) {
+	enabled = c.OverlapAlertEnabled == nil || *c.OverlapAlertEnabled
+	minMins = c.OverlapWarnMins1h
+	if minMins <= 0 {
+		minMins = DefaultAuthOverlapWarnMins
+	}
+	minReqs = c.OverlapWarnReqs1h
+	if minReqs <= 0 {
+		minReqs = DefaultAuthOverlapWarnReqs
+	}
+	return enabled, minMins, minReqs
 }
 
 // NewAPIChannelBinding maps one (CPA node, provider) pair to a New API channel ID.
@@ -121,6 +134,16 @@ func NormalizeOAuthQuotaGuard(cfg OAuthQuotaGuardConfig) OAuthQuotaGuardConfig {
 	cfg.Warn1hBurnPercent = clampPercent(cfg.Warn1hBurnPercent)
 	cfg.Protect5hPercent = clampPercent(cfg.Protect5hPercent)
 	cfg.Protect7dPercent = clampPercent(cfg.Protect7dPercent)
+	if cfg.OverlapAlertEnabled != nil {
+		v := *cfg.OverlapAlertEnabled
+		cfg.OverlapAlertEnabled = &v
+	}
+	if cfg.OverlapWarnMins1h < 0 {
+		cfg.OverlapWarnMins1h = 0
+	}
+	if cfg.OverlapWarnReqs1h < 0 {
+		cfg.OverlapWarnReqs1h = 0
+	}
 	if len(cfg.NodeOverrides) == 0 {
 		cfg.NodeOverrides = nil
 		return cfg
@@ -160,7 +183,7 @@ func (o OAuthQuotaNodeOverride) IsEmpty() bool {
 		o.Protect7dPercent == nil &&
 		o.BlockSingleOnProtect == nil &&
 		o.MaxConcurrency == nil &&
-		NormalizeDailyBudgetMode(o.DailyBudgetMode) == DailyBudgetModeOff
+		(o.DailyBudgetUSD == nil || *o.DailyBudgetUSD <= 0)
 }
 
 func cloneAndNormalizeNodeOverride(raw OAuthQuotaNodeOverride) OAuthQuotaNodeOverride {
@@ -200,20 +223,9 @@ func cloneAndNormalizeNodeOverride(raw OAuthQuotaNodeOverride) OAuthQuotaNodeOve
 		}
 		out.MaxConcurrency = &v
 	}
-	switch NormalizeDailyBudgetMode(raw.DailyBudgetMode) {
-	case DailyBudgetModeFixed:
-		if raw.DailyBudgetUSD != nil && *raw.DailyBudgetUSD > 0 {
-			v := math.Round(*raw.DailyBudgetUSD*100) / 100
-			out.DailyBudgetMode = DailyBudgetModeFixed
-			out.DailyBudgetUSD = &v
-		}
-	case DailyBudgetModeRamp:
-		if tier := NormalizeAccountTier(raw.AccountTier); tier != "" {
-			out.DailyBudgetMode = DailyBudgetModeRamp
-			out.AccountTier = tier
-			out.PoolType = NormalizePoolType(raw.PoolType)
-			out.MatureAuthID = strings.TrimSpace(raw.MatureAuthID)
-		}
+	if raw.DailyBudgetUSD != nil && *raw.DailyBudgetUSD > 0 {
+		v := math.Round(*raw.DailyBudgetUSD*100) / 100
+		out.DailyBudgetUSD = &v
 	}
 	return out
 }
