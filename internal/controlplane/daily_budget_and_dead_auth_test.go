@@ -215,6 +215,50 @@ func TestHeartbeatZeroAuthInventoryCircuitBreaker(t *testing.T) {
 	if mock.statusOf(21) != NewAPIChannelStatusEnabled {
 		t.Fatalf("transient cooldown cpa-e should remain enabled, got %d", mock.statusOf(21))
 	}
+
+	// OpenAI-compatibility fallback node (e.g. cpa-z serving GLM aliases for claude/codex) must NEVER be paused.
+	mockCompat := newMockNewAPIServer(t, []mockNewAPIChannel{
+		{ID: 22, Name: "Anthropic-Z", Type: 14, Status: 1, Group: "channel-z", BaseURL: "http://100.111.106.46:8399"},
+	})
+	svcCompat, errC := NewService(ServerConfig{
+		ListenAddr:       ":0",
+		SQLitePath:       filepath.Join(t.TempDir(), "hb-compat.db"),
+		AgentToken:       "ag",
+		AdminToken:       "ad",
+		NewAPIBaseURL:    mockCompat.ts.URL,
+		NewAPIAdminToken: "nap_test_secret",
+		NewAPIAdminUser:  "1",
+	})
+	if errC != nil {
+		t.Fatalf("NewService compat: %v", errC)
+	}
+	defer svcCompat.Close()
+	polC := protocol.DefaultPolicyConfig()
+	polC.GlobalMode = config.GlobalModeEnforce
+	polC.NewAPIChannelSync = protocol.NewAPIChannelSyncConfig{
+		Enabled: true,
+		Bindings: []protocol.NewAPIChannelBinding{
+			{ChannelID: 22, ChannelName: "Anthropic-Z", NodeID: "cpa-z", Provider: "claude", Enabled: true},
+		},
+	}
+	if _, errUp := svcCompat.UpdatePolicy(context.Background(), polC, "test"); errUp != nil {
+		t.Fatalf("UpdatePolicy compat: %v", errUp)
+	}
+	for i := 0; i < 3; i++ {
+		svcCompat.RecordHeartbeat(protocol.NodeHeartbeat{
+			NodeID:                "cpa-z",
+			AgentVersion:          "3.9.1",
+			UptimeSeconds:         120,
+			AuthInventoryReported: true,
+			ProviderAuths: map[string]protocol.ProviderAuthSummary{
+				"openai-compatibility": {Total: 1, Enabled: 1},
+			},
+			Timestamp: cur,
+		})
+	}
+	if mockCompat.statusOf(22) != NewAPIChannelStatusEnabled {
+		t.Fatalf("openai-compatibility node cpa-z should never be falsely paused, got status=%d", mockCompat.statusOf(22))
+	}
 }
 
 func TestDailyBudgetRampPersistencePauseAutoResumeAndManualBypass(t *testing.T) {

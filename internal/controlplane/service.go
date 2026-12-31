@@ -595,6 +595,19 @@ func (s *Service) RecordHeartbeat(hb protocol.NodeHeartbeat) {
 				delete(s.zeroAuthStreak, streakKey)
 				continue
 			}
+			// Nodes backed by openai-compatibility / third-party API-key aliases (e.g. GLM fallback nodes)
+			// intentionally have no native claude/codex OAuth files and must never be treated as empty.
+			hasCompatFallback := false
+			for pk, ps := range hb.ProviderAuths {
+				if ps.Enabled > 0 && strings.Contains(strings.ToLower(pk), "compat") {
+					hasCompatFallback = true
+					break
+				}
+			}
+			if !ok && hasCompatFallback {
+				delete(s.zeroAuthStreak, streakKey)
+				continue
+			}
 			isEmpty := !ok || sum.Total == 0
 			isAllDisabled := ok && sum.Total > 0 && sum.Enabled == 0 && (sum.Disabled >= sum.Total || strings.TrimSpace(sum.DeadReason) != "")
 			if !isEmpty && !isAllDisabled {
