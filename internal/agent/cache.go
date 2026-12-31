@@ -17,6 +17,8 @@ type CompiledSnapshot struct {
 	Whitelist                   map[string]struct{}
 	Banned                      map[string]protocol.DecisionEntry
 	Degraded                    map[string]protocol.DecisionEntry
+	DailyBudgetPaused           map[string]time.Time
+	CallerAliases               map[string]string
 	CallerIDHeaders             []string
 	TrustedIPHeaders            []string
 	ContentFilterAutoBanEnabled bool
@@ -152,6 +154,18 @@ func CompileSnapshot(snap protocol.RuntimeSnapshot, fromCP bool, now time.Time) 
 	for k, v := range snap.DegradedCallers {
 		degraded[k] = v
 	}
+	dailyPaused := make(map[string]time.Time, len(snap.DailyBudgetPausedAuths))
+	for k, v := range snap.DailyBudgetPausedAuths {
+		if id := strings.TrimSpace(k); id != "" && !v.IsZero() {
+			dailyPaused[id] = v
+		}
+	}
+	callerAliases := make(map[string]string, len(snap.CallerAliases))
+	for k, v := range snap.CallerAliases {
+		if key := strings.TrimSpace(k); key != "" && strings.TrimSpace(v) != "" {
+			callerAliases[key] = strings.TrimSpace(v)
+		}
+	}
 
 	callerHdrs := snap.CallerIDHeaders
 	if len(callerHdrs) == 0 {
@@ -192,6 +206,8 @@ func CompileSnapshot(snap protocol.RuntimeSnapshot, fromCP bool, now time.Time) 
 		Whitelist:                   wl,
 		Banned:                      banned,
 		Degraded:                    degraded,
+		DailyBudgetPaused:           dailyPaused,
+		CallerAliases:               callerAliases,
 		CallerIDHeaders:             callerHdrs,
 		TrustedIPHeaders:            ipHdrs,
 		ContentFilterAutoBanEnabled: snap.ContentFilterAutoBan.Enabled && len(cfKeywordsLower) > 0,
@@ -236,6 +252,41 @@ func (s *CompiledSnapshot) LookupBanned(callerID string, now time.Time) (protoco
 // LookupDegraded returns an active degrade decision for callerID if present and unexpired.
 func (s *CompiledSnapshot) LookupDegraded(callerID string, now time.Time) (protocol.DecisionEntry, bool) {
 	return lookupDecision(s.Degraded, callerID, now)
+}
+
+// LookupDailyBudgetPause reports whether authID is currently paused by its daily equivalent USD cap.
+func (s *CompiledSnapshot) LookupDailyBudgetPause(authID string, now time.Time) (time.Time, bool) {
+	if s == nil || len(s.DailyBudgetPaused) == 0 {
+		return time.Time{}, false
+	}
+	id := strings.TrimSpace(authID)
+	if id == "" {
+		return time.Time{}, false
+	}
+	if resumeAt, ok := s.DailyBudgetPaused[id]; ok && resumeAt.After(now) {
+		return resumeAt, true
+	}
+	return time.Time{}, false
+}
+
+// ResolveCallerAlias normalizes multi-key wire caller IDs (e.g. hdr:tk_xxx) to canonical user:<id>
+// so per-caller rate limits merge all tokens owned by the same user.
+func (s *CompiledSnapshot) ResolveCallerAlias(callerID string) string {
+	if s == nil || len(s.CallerAliases) == 0 || callerID == "" {
+		return callerID
+	}
+	if mapped, ok := s.CallerAliases[callerID]; ok && mapped != "" {
+		return mapped
+	}
+	trimmed := strings.TrimPrefix(callerID, "hdr:")
+	if trimmed != callerID {
+		if mapped, ok := s.CallerAliases[trimmed]; ok && mapped != "" {
+			return mapped
+		}
+	} else if mapped, ok := s.CallerAliases["hdr:"+callerID]; ok && mapped != "" {
+		return mapped
+	}
+	return callerID
 }
 
 func lookupDecision(m map[string]protocol.DecisionEntry, callerID string, now time.Time) (protocol.DecisionEntry, bool) {

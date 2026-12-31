@@ -1,4 +1,3 @@
-import { apiRequest } from '../api/client';
 import { closeDrawer, openDrawer } from '../components/drawer';
 import { toast } from '../components/toast';
 import { markDirty, state } from '../store/state';
@@ -7,35 +6,11 @@ import type {
   LimitScope,
   ModelRateLimitRule,
   NewAPIChannelBinding,
-  NewAPIChannelInfo,
-  NewAPIChannelSyncConfig,
-  OAuthQuotaGuardConfig,
-  OAuthQuotaNodeOverride,
   UpstreamGuardRule,
 } from '../types/guard';
 import { esc } from '../utils/dom';
 
 const CLIENT_OPTIONS = ['claude-code', 'codex', 'gemini-cli', 'generic'];
-
-function ensureChannelSync(raw?: NewAPIChannelSyncConfig): NewAPIChannelSyncConfig {
-  return {
-    enabled: raw?.enabled ?? false,
-    bindings: raw?.bindings ? raw.bindings : [],
-  };
-}
-
-function ensureQuotaGuard(raw?: OAuthQuotaGuardConfig): OAuthQuotaGuardConfig {
-  return {
-    enabled: raw?.enabled ?? true,
-    warn_5h_percent: raw?.warn_5h_percent ?? 70,
-    warn_7d_percent: raw?.warn_7d_percent ?? 80,
-    warn_1h_burn_percent: raw?.warn_1h_burn_percent ?? 35,
-    protect_5h_percent: raw?.protect_5h_percent ?? 85,
-    protect_7d_percent: raw?.protect_7d_percent ?? 90,
-    block_single_on_protect: raw?.block_single_on_protect ?? false,
-    node_overrides: raw?.node_overrides ? { ...raw.node_overrides } : {},
-  };
-}
 
 function buildNodeChannelNames(bindings: NewAPIChannelBinding[]): Map<string, string[]> {
   const m = new Map<string, string[]>();
@@ -54,21 +29,6 @@ function formatNodeLabel(nodeId: string, channelNames: Map<string, string[]>): s
   const names = channelNames.get(nodeId);
   if (!names || names.length === 0) return nodeId;
   return `${nodeId} · ${names.join(' / ')}`;
-}
-
-function fmtOptPctPair(warn?: number, prot?: number): string {
-  if (warn === undefined && prot === undefined) {
-    return '<span style="color:var(--text-3);">跟随全局</span>';
-  }
-  const wStr = warn === undefined ? '全局' : warn === 0 ? '关闭' : `${warn}%`;
-  const pStr = prot === undefined ? '全局' : prot === 0 ? '关闭' : `${prot}%`;
-  return `<span class="mono">${wStr} / ${pStr}</span>`;
-}
-
-function fmtOptSinglePct(v?: number, prefix = ''): string {
-  if (v === undefined) return '<span style="color:var(--text-3);">跟随全局</span>';
-  if (v === 0) return '<span class="mono">关闭</span>';
-  return `<span class="mono">${prefix}${v}%</span>`;
 }
 
 function scopeLabel(scope: LimitScope | string): string {
@@ -103,24 +63,19 @@ export function renderPolicyTraffic(
   const modelLimits = pol.model_rate_limits || [];
   const rules = pol.upstream_rules || {};
   const ruleEntries = Object.entries(rules).sort((a, b) => a[0].localeCompare(b[0]));
-  const qg = ensureQuotaGuard(pol.oauth_quota_guard);
-  pol.oauth_quota_guard = qg;
-  const qgNodeOverrides = qg.node_overrides || {};
-  const qgOverrideEntries = Object.entries(qgNodeOverrides).sort((a, b) => a[0].localeCompare(b[0]));
-  const chSync = ensureChannelSync(pol.newapi_channel_sync);
-  pol.newapi_channel_sync = chSync;
-  const chBindings = chSync.bindings || [];
+  const chBindings = pol.newapi_channel_sync?.bindings || [];
   const channelNamesByNode = buildNodeChannelNames(chBindings);
-  const newapiReady = Boolean(state.overview?.newapi_configured);
 
   const knownNodes = Array.from(
-    new Set([
-      ...(state.overview?.nodes || []).map((n) => n.node_id),
-      ...Object.keys(pol.node_modes || {}),
-      ...Object.keys(qgNodeOverrides),
-      ...chBindings.map((b) => b.node_id),
-      ...modelLimits.flatMap((r) => r.nodes || []),
-    ].filter(Boolean)),
+    new Set(
+      [
+        ...(state.overview?.nodes || []).map((n) => n.node_id),
+        ...Object.keys(pol.node_modes || {}),
+        ...Object.keys(pol.oauth_quota_guard?.node_overrides || {}),
+        ...chBindings.map((b) => b.node_id),
+        ...modelLimits.flatMap((r) => r.nodes || []),
+      ].filter(Boolean),
+    ),
   ).sort();
   const nodeModes = pol.node_modes || {};
   const overrideCount = Object.keys(nodeModes).length;
@@ -129,7 +84,7 @@ export function renderPolicyTraffic(
     <div class="policy-action-bar ${state.dirty ? 'dirty' : ''}">
       <div>
         <strong style="font-size:13.5px;color:var(--text);">${state.dirty ? '有未保存的策略改动（尚未生效）' : `当前配置已同步生效（策略 v${state.policyRev}）`}</strong>
-        <div style="font-size:12px;color:var(--text-2);margin-top:2px;">${state.dirty ? '修改完所有参数后，点击右侧「保存并全集群生效」即可在 3 秒内广播至全部 CPA 节点。' : '下方所有修改会先暂存为草稿，确认无误后统一保存广播，不会半途误改线上流量。'}</div>
+        <div style="font-size:12px;color:var(--text-2);margin-top:2px;">${state.dirty ? '修改完所有参数后，点击右侧「保存并全集群生效」即可在 3 秒内广播至全部 CPA 节点。' : '管理全集群生效模式、按模型速率闸门与客户端指纹准入；水位、日算力上限与 New API 渠道联动请见左侧「凭证保护与联动」。'}</div>
       </div>
       <div style="display:flex;gap:8px;align-items:center;">
         ${state.dirty ? '<button type="button" class="btn btn-sm" id="topDiscardBtn">放弃改动</button>' : ''}
@@ -197,212 +152,8 @@ export function renderPolicyTraffic(
     <div class="card">
       <div class="card-head">
         <div>
-          <h3 class="card-title">账号维度 · OAuth 官方水位监控与保护（5h / 7d）</h3>
-          <p class="card-desc">直接从上游响应头被动读取 Claude / Codex 官方真实百分比（0 额外请求，自动适配 Pro / 5x / 20x）。预警线只报警不动流量，保护线负责保号底线。</p>
-        </div>
-        <label class="switch">
-          <input id="qgEnabled" type="checkbox" ${qg.enabled ? 'checked' : ''} />
-          <span class="switch-track"></span>
-          <span>${qg.enabled ? '已开启监控' : '已关闭'}</span>
-        </label>
-      </div>
-      <div class="card-body" style="${qg.enabled ? '' : 'opacity:0.55;'}">
-        <div class="quota-tier-grid">
-          <div class="quota-tier-box tier-warn">
-            <div>
-              <div class="quota-tier-title">预警线（仅飞书告警 + 看板标黄）</div>
-              <p class="quota-tier-desc">触发时发飞书通知并附带近 1h 活跃 Top 用户，<strong>绝不压并发、绝不静默限流</strong>。</p>
-            </div>
-            <div class="form-row-3">
-              <div class="field">
-                <label>5h 水位预警 (%)</label>
-                <input id="qgWarn5h" type="number" min="0" max="100" value="${qg.warn_5h_percent}" />
-                <div class="hint">推荐 70，填 0 关闭</div>
-              </div>
-              <div class="field">
-                <label>7d 水位预警 (%)</label>
-                <input id="qgWarn7d" type="number" min="0" max="100" value="${qg.warn_7d_percent}" />
-                <div class="hint">推荐 80，填 0 关闭</div>
-              </div>
-              <div class="field">
-                <label>1h 骤增预警 (+%/h)</label>
-                <input id="qgWarnBurn" type="number" min="0" max="100" value="${qg.warn_1h_burn_percent}" />
-                <div class="hint">抓快速抽干，推荐 35</div>
-              </div>
-            </div>
-          </div>
-
-          <div class="quota-tier-box tier-protect">
-            <div>
-              <div class="quota-tier-title">保护线（保号底线，防撞官方 100% 红线）</div>
-              <p class="quota-tier-desc">多号节点有健康备用号时自动切换备用号；无备用号（单号节点）严格按下方开关执行，过重置时间自动恢复。</p>
-            </div>
-            <div class="form-row-2">
-              <div class="field">
-                <label>5h 保护线 (%)</label>
-                <input id="qgProt5h" type="number" min="0" max="100" value="${qg.protect_5h_percent}" />
-                <div class="hint">推荐 85，填 0 仅告警</div>
-              </div>
-              <div class="field">
-                <label>7d 保护线 (%)</label>
-                <input id="qgProt7d" type="number" min="0" max="100" value="${qg.protect_7d_percent}" />
-                <div class="hint">推荐 90，填 0 仅告警</div>
-              </div>
-            </div>
-            <div class="field">
-              <label>无备用号（单号节点）触及保护线时</label>
-              <select id="qgBlockSingle">
-                <option value="false"${!qg.block_single_on_protect ? ' selected' : ''}>仅发飞书告警，不拦截请求（默认 · 稳妥观察）</option>
-                <option value="true"${qg.block_single_on_protect ? ' selected' : ''}>本地返回 429 暂停该号至重置（保号优先）</option>
-              </select>
-            </div>
-          </div>
-        </div>
-
-        <div style="margin-top:16px;padding:14px;border-radius:10px;border:1px solid var(--border);background:var(--surface-subtle);">
-          <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;${qgOverrideEntries.length > 0 ? 'margin-bottom:10px;' : ''}">
-            <div>
-              <div style="font-size:13px;font-weight:600;color:var(--text);">
-                分渠道专属覆盖（水位线 & 单账号总并发）
-                ${qgOverrideEntries.length > 0 ? ` <span class="badge badge-info">已覆盖 ${qgOverrideEntries.length} 个</span>` : ''}
-              </div>
-              <div style="font-size:12px;color:var(--text-3);margin-top:2px;">
-                未添加的渠道全部跟随全局；添加后按专属值直接替换全局（可设更严、更松，或填 0 关闭）。
-              </div>
-            </div>
-            <button type="button" class="btn btn-sm" id="addNodeQuotaOverrideBtn">+ 添加渠道覆盖</button>
-          </div>
-          ${
-            qgOverrideEntries.length === 0
-              ? ''
-              : `<div class="table-wrap" style="background:#fff;border-radius:8px;"><table>
-                  <thead>
-                    <tr>
-                      <th>渠道 / 节点</th>
-                      <th>5h 预警 / 保护</th>
-                      <th>7d 预警 / 保护</th>
-                      <th>1h 骤增</th>
-                      <th>单号保护动作</th>
-                      <th>单账号总并发</th>
-                      <th>操作</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    ${qgOverrideEntries
-                      .map(([nid, ov]) => {
-                        const chNames = channelNamesByNode.get(nid);
-                        const chHint = chNames && chNames.length > 0 ? `<div style="font-size:11.5px;color:var(--text-3);">${esc(chNames.join(' / '))}</div>` : '';
-                        const disabledBadge = ov.enabled === false ? ' <span class="badge badge-neutral">监控已关</span>' : ov.enabled === true ? ' <span class="badge badge-ok">强制开启</span>' : '';
-                        const blockLabel =
-                          ov.block_single_on_protect === undefined
-                            ? '<span style="color:var(--text-3);">跟随全局</span>'
-                            : ov.block_single_on_protect
-                              ? '<span class="badge badge-warn">429 暂停</span>'
-                              : '<span class="badge badge-neutral">仅告警</span>';
-                        const concLabel =
-                          ov.max_concurrency === undefined
-                            ? '<span style="color:var(--text-3);">跟随全局</span>'
-                            : ov.max_concurrency === 0
-                              ? '<span class="badge badge-ok">不限</span>'
-                              : `<span class="mono" style="font-weight:600;">${ov.max_concurrency}</span>`;
-                        return `<tr>
-                          <td>
-                            <strong class="mono">${esc(nid)}</strong>${disabledBadge}
-                            ${chHint}
-                          </td>
-                          <td>${fmtOptPctPair(ov.warn_5h_percent, ov.protect_5h_percent)}</td>
-                          <td>${fmtOptPctPair(ov.warn_7d_percent, ov.protect_7d_percent)}</td>
-                          <td>${fmtOptSinglePct(ov.warn_1h_burn_percent, '+')}</td>
-                          <td>${blockLabel}</td>
-                          <td>${concLabel}</td>
-                          <td>
-                            <button type="button" class="btn btn-sm" data-edit-qgov="${esc(nid)}">编辑</button>
-                            <button type="button" class="btn btn-sm btn-ghost" data-del-qgov="${esc(nid)}">移除</button>
-                          </td>
-                        </tr>`;
-                      })
-                      .join('')}
-                  </tbody>
-                </table></div>`
-          }
-        </div>
-
-        <div style="margin-top:16px;padding:14px;border-radius:10px;border:1px solid var(--border);background:var(--surface-subtle);">
-          <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:10px;">
-            <div>
-              <div style="font-size:13px;font-weight:600;color:var(--text);">
-                联动 New API 渠道自动启停
-                ${chSync.enabled ? ' <span class="badge badge-ok">已开启</span>' : ' <span class="badge badge-neutral">未开启</span>'}
-              </div>
-              <div style="font-size:12px;color:var(--text-3);margin-top:2px;">
-                触及保护线（或撞官方限额 429）时自动停用对应的 New API 渠道，让新会话立即切到其他渠道；到官方重置时间 +1 分钟自动恢复（绝不误开手动禁用或已封号的渠道）。
-              </div>
-            </div>
-            <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
-              <button type="button" class="btn btn-sm" id="syncNewAPIChannelsBtn" ${newapiReady ? '' : 'disabled'}>同步 New API 渠道</button>
-              <label class="switch">
-                <input id="chSyncEnabled" type="checkbox" ${chSync.enabled ? 'checked' : ''} ${newapiReady ? '' : 'disabled'} />
-                <span class="switch-track"></span>
-                <span>${chSync.enabled ? '已开启' : '未开启'}</span>
-              </label>
-            </div>
-          </div>
-          ${
-            !newapiReady
-              ? '<div style="font-size:12px;color:var(--warn);">尚未检测到 <code>CG_NEWAPI_ADMIN_TOKEN</code>，请先在控制面 <code>.env</code> 配置后启用。</div>'
-              : chBindings.length === 0
-                ? '<div style="font-size:12px;color:var(--text-3);">点击右上角「同步 New API 渠道」自动拉取渠道列表，勾选需要自动启停的渠道并保存即可。</div>'
-                : `<div class="table-wrap" style="background:#fff;border-radius:8px;"><table>
-                    <thead>
-                      <tr>
-                        <th style="width:52px;">启用</th>
-                        <th>New API 渠道</th>
-                        <th style="width:170px;">关联 CPA 节点</th>
-                        <th style="width:130px;">渠道类型</th>
-                        <th style="width:68px;"></th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      ${chBindings
-                        .map(
-                          (b, idx) => `<tr>
-                            <td><input type="checkbox" data-chb-en="${idx}" ${b.enabled ? 'checked' : ''} /></td>
-                            <td>
-                              <strong>${esc(b.channel_name || `Channel #${b.channel_id}`)}</strong>
-                              <span class="mono" style="font-size:11.5px;color:var(--text-3);margin-left:6px;">#${b.channel_id}</span>
-                            </td>
-                            <td>
-                              <select data-chb-node="${idx}" style="height:28px;padding:0 6px;font-size:12px;">
-                                <option value="">请选择节点...</option>
-                                ${Array.from(new Set([...knownNodes, b.node_id].filter(Boolean)))
-                                  .sort()
-                                  .map((nid) => `<option value="${esc(nid)}"${b.node_id === nid ? ' selected' : ''}>${esc(nid)}</option>`)
-                                  .join('')}
-                              </select>
-                            </td>
-                            <td>
-                              <select data-chb-prov="${idx}" style="height:28px;padding:0 6px;font-size:12px;">
-                                <option value="claude"${b.provider === 'claude' ? ' selected' : ''}>claude</option>
-                                <option value="codex"${b.provider === 'codex' ? ' selected' : ''}>codex</option>
-                                <option value="gemini"${b.provider === 'gemini' ? ' selected' : ''}>gemini</option>
-                              </select>
-                            </td>
-                            <td><button type="button" class="btn btn-sm btn-ghost" data-chb-del="${idx}">移除</button></td>
-                          </tr>`,
-                        )
-                        .join('')}
-                    </tbody>
-                  </table></div>`
-          }
-        </div>
-      </div>
-    </div>
-
-    <div class="card">
-      <div class="card-head">
-        <div>
           <h3 class="card-title">人维度 & 账号维度 · 按模型并发与速率闸门</h3>
-          <p class="card-desc">人维度（<code>单用户限流</code>）管单人节奏、账号维度（<code>单 OAuth 号</code>）管整张号速率；指定渠道的规则直接覆盖全局同维度规则（不会叠加）。</p>
+          <p class="card-desc">人维度（<code>单用户限流</code>，同一用户多个 API Key 自动合并计数）管单人节奏；账号维度（<code>单 OAuth 号</code>）管整张号速率；指定渠道的规则直接覆盖全局同维度规则（不会叠加）。</p>
         </div>
         <button type="button" class="btn btn-sm btn-primary" id="addModelLimitBtn">+ 新增规则</button>
       </div>
@@ -449,39 +200,6 @@ export function renderPolicyTraffic(
           }
         </tbody>
       </table></div>
-    </div>
-
-    <div class="card">
-      <div class="card-head">
-        <div>
-          <h3 class="card-title">单账号总并发上限（全局保底）</h3>
-          <p class="card-desc">不区分模型的外层硬并发上限；如需对特定渠道放宽、收紧或关闭，可在上方「分渠道专属覆盖」中单独设置。</p>
-        </div>
-      </div>
-      <div class="form-row-2">
-        <div class="field">
-          <label>单 OAuth 账号最大同时进行中请求数</label>
-          <input id="upOAuthMax" type="number" min="0" max="50" value="${pol.oauth_auth_max_concurrency}" />
-          <div class="hint">越大越宽松；多人共享渠道推荐 6～8，填 0 表示仅由上方模型闸门控制</div>
-        </div>
-        <div class="field">
-          <label>并发超限时的处理方式</label>
-          <select id="upOAuthFallback">
-            <option value="true"${pol.oauth_concurrency_fallback ? ' selected' : ''}>优先自动切到同池其他 OAuth 账号（多号池推荐）</option>
-            <option value="false"${!pol.oauth_concurrency_fallback ? ' selected' : ''}>直接返回 429 请客户端稍后重试（单号容器推荐）</option>
-          </select>
-        </div>
-      </div>
-      <details class="adv-details" style="margin-top:14px;">
-        <summary>高级连接参数（保持默认即可）</summary>
-        <div class="form-row-2">
-          <div class="field">
-            <label>卡死连接自动释放时间（秒）</label>
-            <input id="upOAuthTTL" type="number" min="30" max="1800" value="${pol.oauth_lease_ttl_seconds}" />
-            <div class="hint">防止异常断流导致并发计数永久不释放，默认 900 秒（15 分钟）</div>
-          </div>
-        </div>
-      </details>
     </div>
 
     <div class="card">
@@ -548,7 +266,6 @@ export function renderPolicyTraffic(
   const topDiscard = container.querySelector('#topDiscardBtn') as HTMLButtonElement | null;
   if (topDiscard) topDiscard.onclick = onDiscard;
 
-  // Mode & node_modes bindings
   container.querySelectorAll<HTMLButtonElement>('[data-set-mode]').forEach((btn) => {
     btn.onclick = () => {
       pol.global_mode = btn.dataset.setMode as GlobalMode;
@@ -580,146 +297,6 @@ export function renderPolicyTraffic(
     };
   }
 
-  // Official 5h/7d OAuth quota guard bindings
-  const clampPct = (v: string): number => Math.max(0, Math.min(100, Number(v) || 0));
-  (container.querySelector('#qgEnabled') as HTMLInputElement).onchange = (e) => {
-    qg.enabled = (e.target as HTMLInputElement).checked;
-    markDirty();
-    onRerender();
-  };
-  (container.querySelector('#qgWarn5h') as HTMLInputElement).onchange = (e) => {
-    qg.warn_5h_percent = clampPct((e.target as HTMLInputElement).value);
-    markDirty();
-    onRerender();
-  };
-  (container.querySelector('#qgWarn7d') as HTMLInputElement).onchange = (e) => {
-    qg.warn_7d_percent = clampPct((e.target as HTMLInputElement).value);
-    markDirty();
-    onRerender();
-  };
-  (container.querySelector('#qgWarnBurn') as HTMLInputElement).onchange = (e) => {
-    qg.warn_1h_burn_percent = clampPct((e.target as HTMLInputElement).value);
-    markDirty();
-    onRerender();
-  };
-  (container.querySelector('#qgProt5h') as HTMLInputElement).onchange = (e) => {
-    qg.protect_5h_percent = clampPct((e.target as HTMLInputElement).value);
-    markDirty();
-    onRerender();
-  };
-  (container.querySelector('#qgProt7d') as HTMLInputElement).onchange = (e) => {
-    qg.protect_7d_percent = clampPct((e.target as HTMLInputElement).value);
-    markDirty();
-    onRerender();
-  };
-  (container.querySelector('#qgBlockSingle') as HTMLSelectElement).onchange = (e) => {
-    qg.block_single_on_protect = (e.target as HTMLSelectElement).value === 'true';
-    markDirty();
-    onRerender();
-  };
-
-  // New API channel auto-pause/auto-resume bindings
-  const chSyncChk = container.querySelector('#chSyncEnabled') as HTMLInputElement | null;
-  if (chSyncChk) {
-    chSyncChk.onchange = () => {
-      chSync.enabled = chSyncChk.checked;
-      markDirty();
-      onRerender();
-    };
-  }
-  const syncChBtn = container.querySelector('#syncNewAPIChannelsBtn') as HTMLButtonElement | null;
-  if (syncChBtn) {
-    syncChBtn.onclick = async () => {
-      syncChBtn.disabled = true;
-      syncChBtn.textContent = '拉取中...';
-      try {
-        const res = await apiRequest<{ channels: NewAPIChannelInfo[] }>('/api/v1/admin/newapi/channels');
-        const live = res.channels || [];
-        const existingMap = new Map<number, NewAPIChannelBinding>();
-        for (const b of chSync.bindings || []) {
-          existingMap.set(b.channel_id, b);
-        }
-        const merged: NewAPIChannelBinding[] = live.map((c) => {
-          const prev = existingMap.get(c.id);
-          if (prev) {
-            return { ...prev, channel_name: c.name };
-          }
-          return {
-            channel_id: c.id,
-            channel_name: c.name,
-            node_id: c.suggest_node || '',
-            provider: c.provider || 'claude',
-            enabled: c.status === 1 && Boolean(c.suggest_node),
-          };
-        });
-        chSync.bindings = merged;
-        markDirty();
-        onRerender();
-        toast(`已拉取 ${live.length} 条 New API 渠道，核对映射后点击「保存并全集群生效」`, 'ok');
-      } catch (err) {
-        toast(err instanceof Error ? err.message : '拉取 New API 渠道失败', 'err');
-        syncChBtn.disabled = false;
-        syncChBtn.textContent = '同步 New API 渠道';
-      }
-    };
-  }
-  container.querySelectorAll<HTMLInputElement>('[data-chb-en]').forEach((el) => {
-    el.onchange = () => {
-      const idx = Number(el.dataset.chbEn);
-      if (chSync.bindings && chSync.bindings[idx]) {
-        chSync.bindings[idx].enabled = el.checked;
-        markDirty();
-        onRerender();
-      }
-    };
-  });
-  container.querySelectorAll<HTMLSelectElement>('[data-chb-node]').forEach((el) => {
-    el.onchange = () => {
-      const idx = Number(el.dataset.chbNode);
-      if (chSync.bindings && chSync.bindings[idx]) {
-        chSync.bindings[idx].node_id = el.value;
-        markDirty();
-        onRerender();
-      }
-    };
-  });
-  container.querySelectorAll<HTMLSelectElement>('[data-chb-prov]').forEach((el) => {
-    el.onchange = () => {
-      const idx = Number(el.dataset.chbProv);
-      if (chSync.bindings && chSync.bindings[idx]) {
-        chSync.bindings[idx].provider = el.value;
-        markDirty();
-        onRerender();
-      }
-    };
-  });
-  container.querySelectorAll<HTMLButtonElement>('[data-chb-del]').forEach((el) => {
-    el.onclick = () => {
-      const idx = Number(el.dataset.chbDel);
-      if (chSync.bindings && idx >= 0 && idx < chSync.bindings.length) {
-        chSync.bindings.splice(idx, 1);
-        markDirty();
-        onRerender();
-      }
-    };
-  });
-
-  // OAuth concurrency & detection bindings
-  (container.querySelector('#upOAuthMax') as HTMLInputElement).onchange = (e) => {
-    pol.oauth_auth_max_concurrency = Math.max(0, Number((e.target as HTMLInputElement).value) || 0);
-    markDirty();
-    onRerender();
-  };
-  (container.querySelector('#upOAuthTTL') as HTMLInputElement).onchange = (e) => {
-    pol.oauth_lease_ttl_seconds = Math.max(30, Number((e.target as HTMLInputElement).value) || 300);
-    markDirty();
-    onRerender();
-  };
-  (container.querySelector('#upOAuthFallback') as HTMLSelectElement).onchange = (e) => {
-    pol.oauth_concurrency_fallback = (e.target as HTMLSelectElement).value === 'true';
-    markDirty();
-    onRerender();
-  };
   (container.querySelector('#polDetLevel') as HTMLSelectElement).onchange = (e) => {
     pol.detection_level = (e.target as HTMLSelectElement).value as typeof pol.detection_level;
     markDirty();
@@ -736,28 +313,6 @@ export function renderPolicyTraffic(
     onRerender();
   };
 
-  // Per-channel quota & outer concurrency overrides CRUD
-  (container.querySelector('#addNodeQuotaOverrideBtn') as HTMLButtonElement).onclick = () =>
-    openNodeQuotaOverrideDrawer('', {}, knownNodes, channelNamesByNode, onRerender);
-  container.querySelectorAll<HTMLButtonElement>('[data-edit-qgov]').forEach((btn) => {
-    btn.onclick = () => {
-      const nid = btn.dataset.editQgov || '';
-      const ov = qgNodeOverrides[nid];
-      if (nid && ov) openNodeQuotaOverrideDrawer(nid, ov, knownNodes, channelNamesByNode, onRerender);
-    };
-  });
-  container.querySelectorAll<HTMLButtonElement>('[data-del-qgov]').forEach((btn) => {
-    btn.onclick = () => {
-      const nid = btn.dataset.delQgov || '';
-      if (nid && qg.node_overrides) {
-        delete qg.node_overrides[nid];
-        markDirty();
-        onRerender();
-      }
-    };
-  });
-
-  // Model rate limits CRUD
   (container.querySelector('#addModelLimitBtn') as HTMLButtonElement).onclick = () =>
     openModelLimitDrawer(
       -1,
@@ -794,7 +349,6 @@ export function renderPolicyTraffic(
     };
   });
 
-  // Upstream rules CRUD
   (container.querySelector('#addUpstreamRuleBtn') as HTMLButtonElement).onclick = () =>
     openUpstreamRuleDrawer('', { credential_scope: 'oauth_only', allowed_clients: ['claude-code'], action: 'reject' }, onRerender);
   container.querySelectorAll<HTMLButtonElement>('[data-edit-prov]').forEach((btn) => {
@@ -816,150 +370,6 @@ export function renderPolicyTraffic(
   });
 
   (container.querySelector('#openWhitelistBtn') as HTMLButtonElement).onclick = () => openWhitelistDrawer(onRerender);
-}
-
-function openNodeQuotaOverrideDrawer(
-  existingNodeId: string,
-  ov: OAuthQuotaNodeOverride,
-  knownNodes: string[],
-  channelNamesByNode: Map<string, string[]>,
-  onRerender: () => void,
-): void {
-  const pol = state.policyDraft;
-  if (!pol) return;
-  const qg = ensureQuotaGuard(pol.oauth_quota_guard);
-  pol.oauth_quota_guard = qg;
-  const isNew = !existingNodeId;
-  const existingOverrides = qg.node_overrides || {};
-  const availableNodes = isNew ? knownNodes.filter((n) => !existingOverrides[n]) : [existingNodeId];
-
-  const nodeFieldHTML = isNew
-    ? availableNodes.length > 0
-      ? `<select id="qgovNode">
-          <option value="">请选择渠道 / CPA 节点...</option>
-          ${availableNodes.map((nid) => `<option value="${esc(nid)}">${esc(formatNodeLabel(nid, channelNamesByNode))}</option>`).join('')}
-        </select>`
-      : `<input id="qgovNode" type="text" placeholder="输入 CPA 节点名，如 cpa-c" />`
-    : `<input id="qgovNode" type="text" value="${esc(formatNodeLabel(existingNodeId, channelNamesByNode))}" readonly />`;
-
-  const enabledVal = ov.enabled === undefined ? '' : ov.enabled ? 'true' : 'false';
-  const blockVal = ov.block_single_on_protect === undefined ? '' : ov.block_single_on_protect ? 'true' : 'false';
-  const numVal = (v?: number): string => (v === undefined ? '' : String(v));
-
-  const body = `
-    <div style="padding:10px 12px;border-radius:8px;background:var(--surface-subtle);border:1px solid var(--border);font-size:12px;color:var(--text-2);margin-bottom:14px;">
-      留空表示<strong>跟随全局默认</strong>；填写具体数值将<strong>直接替换全局</strong>（设得更松或填 0 关闭都不会被全局抢先拦截）。
-    </div>
-    <div class="field">
-      <label>目标渠道 / CPA 节点</label>
-      ${nodeFieldHTML}
-    </div>
-    <div class="form-row-2">
-      <div class="field">
-        <label>水位监控开关</label>
-        <select id="qgovEnabled">
-          <option value=""${enabledVal === '' ? ' selected' : ''}>跟随全局（当前：${qg.enabled ? '开启' : '关闭'}）</option>
-          <option value="true"${enabledVal === 'true' ? ' selected' : ''}>开启监控</option>
-          <option value="false"${enabledVal === 'false' ? ' selected' : ''}>关闭监控</option>
-        </select>
-      </div>
-      <div class="field">
-        <label>单账号总并发上限</label>
-        <input id="qgovMaxConc" type="number" min="0" max="200" value="${numVal(ov.max_concurrency)}" placeholder="跟随全局（当前：${pol.oauth_auth_max_concurrency || '不限'}）" />
-        <div class="hint">填 0 = 该渠道不设外层总并发上限</div>
-      </div>
-    </div>
-    <div class="form-row-3">
-      <div class="field">
-        <label>5h 预警 (%)</label>
-        <input id="qgovWarn5h" type="number" min="0" max="100" value="${numVal(ov.warn_5h_percent)}" placeholder="全局 ${qg.warn_5h_percent}" />
-      </div>
-      <div class="field">
-        <label>5h 保护 (%)</label>
-        <input id="qgovProt5h" type="number" min="0" max="100" value="${numVal(ov.protect_5h_percent)}" placeholder="全局 ${qg.protect_5h_percent}" />
-      </div>
-      <div class="field">
-        <label>1h 骤增 (+%)</label>
-        <input id="qgovBurn" type="number" min="0" max="100" value="${numVal(ov.warn_1h_burn_percent)}" placeholder="全局 ${qg.warn_1h_burn_percent}" />
-      </div>
-    </div>
-    <div class="form-row-2">
-      <div class="field">
-        <label>7d 预警 (%)</label>
-        <input id="qgovWarn7d" type="number" min="0" max="100" value="${numVal(ov.warn_7d_percent)}" placeholder="全局 ${qg.warn_7d_percent}" />
-      </div>
-      <div class="field">
-        <label>7d 保护 (%)</label>
-        <input id="qgovProt7d" type="number" min="0" max="100" value="${numVal(ov.protect_7d_percent)}" placeholder="全局 ${qg.protect_7d_percent}" />
-      </div>
-    </div>
-    <div class="field">
-      <label>无备用号触及保护线时</label>
-      <select id="qgovBlockSingle">
-        <option value=""${blockVal === '' ? ' selected' : ''}>跟随全局（当前：${qg.block_single_on_protect ? '429 暂停至重置' : '仅告警不拦截'}）</option>
-        <option value="false"${blockVal === 'false' ? ' selected' : ''}>仅发飞书告警，不拦截请求</option>
-        <option value="true"${blockVal === 'true' ? ' selected' : ''}>本地返回 429 暂停该号至重置</option>
-      </select>
-    </div>
-  `;
-
-  openDrawer(
-    isNew ? '添加分渠道专属覆盖' : `编辑渠道覆盖：${formatNodeLabel(existingNodeId, channelNamesByNode)}`,
-    body,
-    '<button type="button" class="btn" id="qgovCancel">取消</button><button type="button" class="btn btn-primary" id="qgovOk">暂存到草稿</button>',
-  );
-
-  (document.getElementById('qgovCancel') as HTMLButtonElement).onclick = closeDrawer;
-  (document.getElementById('qgovOk') as HTMLButtonElement).onclick = () => {
-    const nid = isNew ? ((document.getElementById('qgovNode') as HTMLInputElement | HTMLSelectElement).value || '').trim() : existingNodeId;
-    if (!nid) {
-      toast('请选择或填写目标渠道 / CPA 节点', 'warn');
-      return;
-    }
-    const parseOptInt = (id: string, maxVal: number): number | undefined => {
-      const raw = ((document.getElementById(id) as HTMLInputElement).value || '').trim();
-      if (raw === '') return undefined;
-      const n = Math.floor(Number(raw));
-      if (!Number.isFinite(n)) return undefined;
-      return Math.max(0, Math.min(maxVal, n));
-    };
-    const parseOptBool = (id: string): boolean | undefined => {
-      const raw = (document.getElementById(id) as HTMLSelectElement).value;
-      if (raw === 'true') return true;
-      if (raw === 'false') return false;
-      return undefined;
-    };
-
-    const nextOv: OAuthQuotaNodeOverride = {};
-    const en = parseOptBool('qgovEnabled');
-    if (en !== undefined) nextOv.enabled = en;
-    const w5 = parseOptInt('qgovWarn5h', 100);
-    if (w5 !== undefined) nextOv.warn_5h_percent = w5;
-    const p5 = parseOptInt('qgovProt5h', 100);
-    if (p5 !== undefined) nextOv.protect_5h_percent = p5;
-    const b1 = parseOptInt('qgovBurn', 100);
-    if (b1 !== undefined) nextOv.warn_1h_burn_percent = b1;
-    const w7 = parseOptInt('qgovWarn7d', 100);
-    if (w7 !== undefined) nextOv.warn_7d_percent = w7;
-    const p7 = parseOptInt('qgovProt7d', 100);
-    if (p7 !== undefined) nextOv.protect_7d_percent = p7;
-    const blk = parseOptBool('qgovBlockSingle');
-    if (blk !== undefined) nextOv.block_single_on_protect = blk;
-    const mc = parseOptInt('qgovMaxConc', 200);
-    if (mc !== undefined) nextOv.max_concurrency = mc;
-
-    if (Object.keys(nextOv).length === 0) {
-      toast('请至少填写一项要覆盖的配置，否则无需单独覆盖', 'warn');
-      return;
-    }
-
-    qg.node_overrides = qg.node_overrides || {};
-    qg.node_overrides[nid] = nextOv;
-    markDirty();
-    closeDrawer();
-    onRerender();
-    toast('已暂存渠道覆盖到草稿，点击「保存并全集群生效」后广播', 'ok');
-  };
 }
 
 function openModelLimitDrawer(
@@ -1010,7 +420,7 @@ function openModelLimitDrawer(
       <label>限流维度</label>
       <select id="mrlScope">
         <option value="per_oauth_auth"${rule.scope === 'per_oauth_auth' ? ' selected' : ''}>单 OAuth 账号（保护单张订阅号防撞 429，推荐）</option>
-        <option value="per_caller"${rule.scope === 'per_caller' ? ' selected' : ''}>单用户防独占（白名单用户自动免检）</option>
+        <option value="per_caller"${rule.scope === 'per_caller' ? ' selected' : ''}>单用户防独占（多 Key 自动合并计数，白名单免检）</option>
         <option value="per_node"${rule.scope === 'per_node' ? ' selected' : ''}>单 CPA 节点总量</option>
       </select>
     </div>
@@ -1170,7 +580,7 @@ function openWhitelistDrawer(onRerender: () => void): void {
     <div class="field">
       <label>免检白名单调用方（每行一个，支持 <code>user:42</code> 或 <code>key:xxxx</code>）</label>
       <textarea id="wlCallers" rows="5" placeholder="user:1">${esc((pol.whitelist_callers || []).join('\n'))}</textarea>
-      <div class="hint">白名单用户跳过客户端检测、内容安全自动封禁、异常巡检和单人限流</div>
+      <div class="hint">白名单用户跳过客户端检测、内容安全自动封禁、异常巡检和单人限流（仍计入凭证自身算力统计）</div>
     </div>
     <details class="adv-details" style="margin-top:12px;">
       <summary>高级透传请求头设置（网关已配好一般无需修改）</summary>

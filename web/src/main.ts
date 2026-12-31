@@ -10,6 +10,7 @@ import { toast } from './components/toast';
 import {
   renderDashboard,
   renderLogs,
+  renderPolicyQuota,
   renderPolicyRisk,
   renderPolicyTraffic,
   renderRisk,
@@ -36,7 +37,8 @@ const PAGE_META: Record<PageId, { group: string; title: string }> = {
   upstreams_monitor: { group: '监控与处置', title: '上游凭证监控' },
   risk: { group: '监控与处置', title: '用户监控与处置' },
   logs: { group: '监控与处置', title: '全集群审计日志' },
-  policy_traffic: { group: '风控策略', title: '流量护栏与准入' },
+  policy_quota: { group: '风控策略', title: '凭证保护与联动' },
+  policy_traffic: { group: '风控策略', title: '流量限流与准入' },
   policy_risk: { group: '风控策略', title: '红线封禁与巡检' },
   settings: { group: '系统设置', title: '系统与告警集成' },
 };
@@ -44,7 +46,7 @@ const PAGE_META: Record<PageId, { group: string; title: string }> = {
 const VALID_PAGES = new Set<PageId>(Object.keys(PAGE_META) as PageId[]);
 
 function isConfigPage(page: PageId): boolean {
-  return page === 'policy_traffic' || page === 'policy_risk' || page === 'settings';
+  return page === 'policy_quota' || page === 'policy_traffic' || page === 'policy_risk' || page === 'settings';
 }
 
 function parseHashPage(): PageId {
@@ -164,6 +166,9 @@ function renderCurrentPage(): void {
       break;
     case 'logs':
       renderLogs(root, queryEvents, navActions);
+      break;
+    case 'policy_quota':
+      renderPolicyQuota(root, renderCurrentPage, requestSavePolicy, handleDiscardDraft);
       break;
     case 'policy_traffic':
       renderPolicyTraffic(root, renderCurrentPage, requestSavePolicy, handleDiscardDraft);

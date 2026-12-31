@@ -14,18 +14,24 @@ const (
 	QuotaLevelProtect = "protect"
 )
 
-// OAuthQuotaNodeOverride overrides global OAuth quota guard thresholds and/or
-// outer per-OAuth concurrency cap for one specific CPA node (channel).
+// OAuthQuotaNodeOverride overrides global OAuth quota guard thresholds,
+// outer per-OAuth concurrency cap, and optional daily equivalent USD budget / ramp-up
+// for one specific CPA node (channel).
 // Any nil field inherits the global default; an explicit 0 disables that limit for this node.
 type OAuthQuotaNodeOverride struct {
-	Enabled              *bool `json:"enabled,omitempty"`
-	Warn5hPercent        *int  `json:"warn_5h_percent,omitempty"`
-	Warn7dPercent        *int  `json:"warn_7d_percent,omitempty"`
-	Warn1hBurnPercent    *int  `json:"warn_1h_burn_percent,omitempty"`
-	Protect5hPercent     *int  `json:"protect_5h_percent,omitempty"`
-	Protect7dPercent     *int  `json:"protect_7d_percent,omitempty"`
-	BlockSingleOnProtect *bool `json:"block_single_on_protect,omitempty"`
-	MaxConcurrency       *int  `json:"max_concurrency,omitempty"` // overrides global OAuthAuthMaxConcurrency for this node (0 = unlimited)
+	Enabled              *bool    `json:"enabled,omitempty"`
+	Warn5hPercent        *int     `json:"warn_5h_percent,omitempty"`
+	Warn7dPercent        *int     `json:"warn_7d_percent,omitempty"`
+	Warn1hBurnPercent    *int     `json:"warn_1h_burn_percent,omitempty"`
+	Protect5hPercent     *int     `json:"protect_5h_percent,omitempty"`
+	Protect7dPercent     *int     `json:"protect_7d_percent,omitempty"`
+	BlockSingleOnProtect *bool    `json:"block_single_on_protect,omitempty"`
+	MaxConcurrency       *int     `json:"max_concurrency,omitempty"`   // overrides global OAuthAuthMaxConcurrency for this node (0 = unlimited)
+	DailyBudgetMode      string   `json:"daily_budget_mode,omitempty"` // "" | "fixed" | "ramp"
+	DailyBudgetUSD       *float64 `json:"daily_budget_usd,omitempty"`  // official equivalent USD/day for mode="fixed" (0 = unlimited)
+	AccountTier          string   `json:"account_tier,omitempty"`      // "pro" | "max_5x" | "max_20x" for mode="ramp"
+	PoolType             string   `json:"pool_type,omitempty"`         // "shared" | "dedicated" for mode="ramp"
+	MatureAuthID         string   `json:"mature_auth_id,omitempty"`    // optional: treat this specific auth_id as past 4-day ramp-up
 }
 
 // OAuthQuotaGuardConfig configures passive 5h/7d official OAuth quota monitoring and protection.
@@ -52,11 +58,21 @@ type NewAPIChannelBinding struct {
 	Enabled     bool   `json:"enabled"`
 }
 
-// NewAPIChannelSyncConfig controls automatic New API channel pause on quota protection
-// and automatic resume after the official quota reset window passes.
+// NewAPIChannelSyncConfig controls automatic New API channel pause on quota/budget protection
+// (with scheduled auto-resume) and permanent pause on 401 revocation / zero available credentials.
 type NewAPIChannelSyncConfig struct {
-	Enabled  bool                   `json:"enabled"`
-	Bindings []NewAPIChannelBinding `json:"bindings,omitempty"`
+	Enabled         bool                   `json:"enabled"`
+	PauseOnAuthDead *bool                  `json:"pause_on_auth_dead,omitempty"` // nil defaults to true when Enabled is true
+	Bindings        []NewAPIChannelBinding `json:"bindings,omitempty"`
+}
+
+// EffectivePauseOnAuthDead reports whether 401 revocation / account_on_hold / zero available credentials
+// should immediately permanently disable the bound New API channel (default true when sync is enabled).
+func (c NewAPIChannelSyncConfig) EffectivePauseOnAuthDead() bool {
+	if c.PauseOnAuthDead == nil {
+		return true
+	}
+	return *c.PauseOnAuthDead
 }
 
 // NormalizeNewAPIChannelSync cleans and deduplicates channel bindings.
@@ -143,7 +159,8 @@ func (o OAuthQuotaNodeOverride) IsEmpty() bool {
 		o.Protect5hPercent == nil &&
 		o.Protect7dPercent == nil &&
 		o.BlockSingleOnProtect == nil &&
-		o.MaxConcurrency == nil
+		o.MaxConcurrency == nil &&
+		NormalizeDailyBudgetMode(o.DailyBudgetMode) == DailyBudgetModeOff
 }
 
 func cloneAndNormalizeNodeOverride(raw OAuthQuotaNodeOverride) OAuthQuotaNodeOverride {
@@ -183,7 +200,27 @@ func cloneAndNormalizeNodeOverride(raw OAuthQuotaNodeOverride) OAuthQuotaNodeOve
 		}
 		out.MaxConcurrency = &v
 	}
+	switch NormalizeDailyBudgetMode(raw.DailyBudgetMode) {
+	case DailyBudgetModeFixed:
+		if raw.DailyBudgetUSD != nil && *raw.DailyBudgetUSD > 0 {
+			v := math.Round(*raw.DailyBudgetUSD*100) / 100
+			out.DailyBudgetMode = DailyBudgetModeFixed
+			out.DailyBudgetUSD = &v
+		}
+	case DailyBudgetModeRamp:
+		if tier := NormalizeAccountTier(raw.AccountTier); tier != "" {
+			out.DailyBudgetMode = DailyBudgetModeRamp
+			out.AccountTier = tier
+			out.PoolType = NormalizePoolType(raw.PoolType)
+			out.MatureAuthID = strings.TrimSpace(raw.MatureAuthID)
+		}
+	}
 	return out
+}
+
+// NodeOverrideFor returns the normalized per-node override if configured for nodeID.
+func (c OAuthQuotaGuardConfig) NodeOverrideFor(nodeID string) (OAuthQuotaNodeOverride, bool) {
+	return c.lookupNodeOverride(nodeID)
 }
 
 func (c OAuthQuotaGuardConfig) lookupNodeOverride(nodeID string) (OAuthQuotaNodeOverride, bool) {

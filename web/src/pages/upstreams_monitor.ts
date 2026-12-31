@@ -65,7 +65,8 @@ export function renderUpstreamsMonitor(container: HTMLElement, onRefresh: () => 
         </div>
         <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
           <span class="badge ${alertHealthCount > 0 ? 'badge-danger' : 'badge-ok'}">活跃账号 ${allHealth.length} 张${alertHealthCount > 0 ? ` · ${alertHealthCount} 张需关注` : ''}</span>
-          <button type="button" class="btn btn-sm" id="goTrafficPolicyBtn">调整限流护栏 →</button>
+          <button type="button" class="btn btn-sm" id="goQuotaPolicyBtn">凭证保护与联动 →</button>
+          <button type="button" class="btn btn-sm btn-ghost" id="goTrafficPolicyBtn">流量限流 →</button>
         </div>
       </div>
       <div class="filter-bar">
@@ -133,7 +134,7 @@ export function renderUpstreamsMonitor(container: HTMLElement, onRefresh: () => 
           <th>节点</th>
           <th>OAuth 订阅账号</th>
           <th>健康状态</th>
-          <th style="min-width:185px;">官方水位（5h / 7d）</th>
+          <th style="min-width:195px;">水位 & 今日算力</th>
           <th>24h 共用人数</th>
           <th>请求量（1m / 1h / 24h）</th>
           <th style="min-width:160px;">24h 异常信号</th>
@@ -259,6 +260,7 @@ export function renderUpstreamsMonitor(container: HTMLElement, onRefresh: () => 
   paintHealthTable();
   paintIncidentsTable();
 
+  (container.querySelector('#goQuotaPolicyBtn') as HTMLButtonElement).onclick = () => nav.goPage('policy_quota');
   (container.querySelector('#goTrafficPolicyBtn') as HTMLButtonElement).onclick = () => nav.goPage('policy_traffic');
   (container.querySelector('#goRiskPolicyBtn') as HTMLButtonElement).onclick = () => nav.goPage('policy_risk');
 
@@ -338,7 +340,7 @@ function openAuthHealthDrawer(
     }
 
     ${
-      typeof h.quota_5h_pct === 'number' || typeof h.quota_7d_pct === 'number'
+      typeof h.quota_5h_pct === 'number' || typeof h.quota_7d_pct === 'number' || (h.today_cost_usd || 0) > 0 || (h.daily_limit_usd || 0) > 0
         ? `<div class="kv-grid" style="margin-bottom:14px;">
             <div class="kv-item">
               <span>5h 官方水位${h.quota_5h_reset_at ? `（${esc(fmtResetRemain(h.quota_5h_reset_at))}）` : ''}</span>
@@ -347,6 +349,14 @@ function openAuthHealthDrawer(
             <div class="kv-item">
               <span>7d 官方水位${h.quota_7d_reset_at ? `（${esc(fmtResetRemain(h.quota_7d_reset_at))}）` : ''}</span>
               <strong class="mono">${typeof h.quota_7d_pct === 'number' ? `${h.quota_7d_pct.toFixed(1)}%` : '—'}</strong>
+            </div>
+            <div class="kv-item">
+              <span>今日官方等效算力（CST 自然日）</span>
+              <strong class="mono">$${(h.today_cost_usd || 0).toFixed(2)}${h.daily_limit_usd ? ` / $${h.daily_limit_usd.toFixed(0)} (${Math.round(((h.today_cost_usd || 0) / h.daily_limit_usd) * 100)}%)` : '（未设上限）'}</strong>
+            </div>
+            <div class="kv-item">
+              <span>爬坡阶段 / 凭证天数</span>
+              <strong>${esc(h.daily_budget_stage_label || '未开启爬坡')}${h.auth_age_days ? ` · 第 ${h.auth_age_days} 天` : ''}</strong>
             </div>
             ${h.quota_5h_reset_at ? `<div class="kv-item"><span>5h 重置时间</span><strong class="mono">${esc(fmtDateTime(h.quota_5h_reset_at))}</strong></div>` : ''}
             ${h.quota_updated_at ? `<div class="kv-item"><span>水位更新时间</span><strong class="mono">${esc(fmtDateTime(h.quota_updated_at))}</strong></div>` : ''}

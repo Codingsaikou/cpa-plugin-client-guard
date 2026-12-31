@@ -197,6 +197,8 @@ type RuntimeSnapshot struct {
 	CustomConflicts          []config.CustomConflictRule  `json:"custom_conflicts,omitempty"`
 	BannedCallers            map[string]DecisionEntry     `json:"banned_callers,omitempty"`
 	DegradedCallers          map[string]DecisionEntry     `json:"degraded_callers,omitempty"`
+	DailyBudgetPausedAuths   map[string]time.Time         `json:"daily_budget_paused_auths,omitempty"` // auth_id -> CST next-day resume time
+	CallerAliases            map[string]string            `json:"caller_aliases,omitempty"`            // wire caller_id -> canonical user:<id> for multi-key rate limit merging
 }
 
 // EffectiveModeForNode resolves the effective enforcement mode for a given CPA node ID,

@@ -41,6 +41,9 @@ type Event struct {
 	Quota7dPct         *float64
 	Quota7dResetAt     *time.Time
 	Quota1hBurnPct     *float64
+	DailyCostUSD       float64
+	DailyLimitUSD      float64
+	DailyBudgetStage   string
 	TopCallersSummary  string
 	QuotaActionSummary string
 }

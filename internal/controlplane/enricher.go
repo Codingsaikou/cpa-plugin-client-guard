@@ -256,6 +256,35 @@ func (e *AppUserEnricher) ExpandDecisionKeys(canonicalCallerID string) []string 
 	return keys
 }
 
+// ExportMultiKeyAliases returns wire caller_id -> canonical user:<id> mappings for users
+// who own 2 or more API tokens, so thin CPA agents merge per-caller rate limits per person.
+func (e *AppUserEnricher) ExportMultiKeyAliases() map[string]string {
+	if e == nil {
+		return nil
+	}
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+
+	var out map[string]string
+	for uid, fps := range e.fpsByUserID {
+		if uid <= 0 || len(fps) < 2 {
+			continue
+		}
+		canonical := fmt.Sprintf("user:%d", uid)
+		if out == nil {
+			out = make(map[string]string, len(fps)*2)
+		}
+		for _, fp := range fps {
+			if fp == "" {
+				continue
+			}
+			out[fp] = canonical
+			out["hdr:"+fp] = canonical
+		}
+	}
+	return out
+}
+
 // Status returns diagnostics for the System Integration settings page.
 func (e *AppUserEnricher) Status() (enabled bool, mappedTokens int, mappedUsers int, lastSync time.Time, lastErr string) {
 	if e == nil {

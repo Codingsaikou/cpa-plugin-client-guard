@@ -76,7 +76,9 @@ export function auditActionBadge(action: string): string {
     case 'degrade':
       return '<span class="badge badge-warn">已禁 OAuth 号</span>';
     case 'channel_auto_paused':
-      return '<span class="badge badge-danger">渠道已自动暂停</span>';
+      return '<span class="badge badge-danger">渠道已自动休眠</span>';
+    case 'channel_dead_paused':
+      return '<span class="badge badge-danger">渠道已熔断停用</span>';
     case 'channel_auto_resumed':
       return '<span class="badge badge-ok">渠道已自动恢复</span>';
     case 'channel_manual_resumed':
@@ -115,15 +117,18 @@ export function decisionSourceLabel(source?: string): string {
 export function renderQuotaBars(h: OAuthAuthHealthView, pol?: PolicyConfig | null): string {
   const has5h = typeof h.quota_5h_pct === 'number';
   const has7d = typeof h.quota_7d_pct === 'number';
-  if (!has5h && !has7d) {
-    return '<span style="color:var(--text-3);font-size:12px;">暂无响应头</span>';
+  const hasDailyLimit = typeof h.daily_limit_usd === 'number' && h.daily_limit_usd > 0;
+  const hasTodaySpend = typeof h.today_cost_usd === 'number' && h.today_cost_usd > 0;
+  if (!has5h && !has7d && !hasDailyLimit && !hasTodaySpend) {
+    return '<span style="color:var(--text-3);font-size:12px;">暂无数据</span>';
   }
   const qCfg = pol?.oauth_quota_guard;
-  const warn5h = qCfg?.warn_5h_percent ?? 70;
-  const prot5h = qCfg?.protect_5h_percent ?? 85;
-  const warn7d = qCfg?.warn_7d_percent ?? 80;
-  const prot7d = qCfg?.protect_7d_percent ?? 90;
-  const warnBurn = qCfg?.warn_1h_burn_percent ?? 35;
+  const nodeOv = qCfg?.node_overrides?.[h.node_id];
+  const warn5h = nodeOv?.warn_5h_percent ?? qCfg?.warn_5h_percent ?? 70;
+  const prot5h = nodeOv?.protect_5h_percent ?? qCfg?.protect_5h_percent ?? 85;
+  const warn7d = nodeOv?.warn_7d_percent ?? qCfg?.warn_7d_percent ?? 80;
+  const prot7d = nodeOv?.protect_7d_percent ?? qCfg?.protect_7d_percent ?? 90;
+  const warnBurn = nodeOv?.warn_1h_burn_percent ?? qCfg?.warn_1h_burn_percent ?? 35;
 
   const toneFor = (pct: number, warn: number, prot: number): string => {
     if (prot > 0 && pct >= prot) return 'q-protect';
@@ -150,8 +155,25 @@ export function renderQuotaBars(h: OAuthAuthHealthView, pol?: PolicyConfig | nul
       <span class="quota-bar-pct" style="color:${tone === 'q-protect' ? 'var(--danger)' : tone === 'q-warn' ? 'var(--warn)' : 'var(--text)'};">${pct.toFixed(0)}%</span>
     </div>`);
   }
+  if (hasDailyLimit) {
+    const spent = h.today_cost_usd || 0;
+    const lim = h.daily_limit_usd!;
+    const rawPct = lim > 0 ? (spent / lim) * 100 : 0;
+    const barPct = Math.max(0, Math.min(100, rawPct));
+    const tone = h.daily_budget_level === 'protect' ? 'q-protect' : h.daily_budget_level === 'warn' ? 'q-warn' : 'q-ok';
+    rows.push(`<div class="quota-bar-row" title="今日官方等效算力：$${spent.toFixed(2)} / $${lim.toFixed(0)}${h.daily_budget_stage_label ? `（${esc(h.daily_budget_stage_label)}）` : ''}">
+      <span class="quota-bar-label">日算</span>
+      <div class="quota-bar-track"><div class="quota-bar-fill ${tone}" style="width:${barPct.toFixed(0)}%;"></div></div>
+      <span class="quota-bar-pct" style="color:${tone === 'q-protect' ? 'var(--danger)' : tone === 'q-warn' ? 'var(--warn)' : 'var(--text)'};">$${spent.toFixed(0)}/$${lim.toFixed(0)}</span>
+    </div>`);
+  }
 
   const metaParts: string[] = [];
+  if (hasDailyLimit && h.daily_budget_stage_label) {
+    metaParts.push(`<span>${esc(h.daily_budget_stage_label)}</span>`);
+  } else if (hasTodaySpend) {
+    metaParts.push(`<span class="mono">今日 $${(h.today_cost_usd || 0).toFixed(2)}</span>`);
+  }
   const rem5h = fmtResetRemain(h.quota_5h_reset_at);
   if (rem5h) metaParts.push(`<span class="mono">${esc(rem5h)}</span>`);
   if (typeof h.quota_1h_burn_pct === 'number' && h.quota_1h_burn_pct > 0) {
@@ -166,7 +188,7 @@ export function renderQuotaBars(h: OAuthAuthHealthView, pol?: PolicyConfig | nul
   if (h.paused_channel_id) {
     const resumeHint = fmtResetRemain(h.paused_resume_at);
     rows.push(
-      `<div style="margin-top:4px;"><span class="badge badge-danger">已暂停 #${h.paused_channel_id}${resumeHint ? ` · ${esc(resumeHint)}恢复` : ''}</span></div>`,
+      `<div style="margin-top:4px;"><span class="badge badge-danger">已休眠 #${h.paused_channel_id}${resumeHint ? ` · ${esc(resumeHint)}恢复` : ''}</span></div>`,
     );
   }
   return `<div class="quota-bars">${rows.join('')}</div>`;
@@ -196,6 +218,11 @@ export function renderHealthSignalPills(h: OAuthAuthHealthView): string {
           ? `7d 预警 ${h.quota_7d_pct.toFixed(0)}%`
           : '官方水位预警';
     pills.push(`<span class="badge badge-warn">${esc(label)}</span>`);
+  }
+  if (h.daily_budget_level === 'protect') {
+    pills.push(`<span class="badge badge-danger">日算力达上限 $${(h.today_cost_usd || 0).toFixed(0)}/$${(h.daily_limit_usd || 0).toFixed(0)}</span>`);
+  } else if (h.daily_budget_level === 'warn') {
+    pills.push(`<span class="badge badge-warn">日算力预警 $${(h.today_cost_usd || 0).toFixed(0)}/$${(h.daily_limit_usd || 0).toFixed(0)}</span>`);
   }
   if (h.rate_limit_429_24h > 0) {
     pills.push(`<span class="badge badge-warn">官方429 ×${h.rate_limit_429_24h}</span>`);

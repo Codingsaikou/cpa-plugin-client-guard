@@ -49,7 +49,7 @@ func BuildPayload(evt alert.Event) ([]byte, error) {
 				config.FallbackText(evt.Reason, "-"),
 				evt.Timestamp.Format(time.RFC3339),
 			)
-		} else if evt.Action == "newapi_channel_paused" || evt.Action == "newapi_channel_resumed" || evt.Action == "newapi_channel_resume_blocked" {
+		} else if evt.Action == "newapi_channel_paused" || evt.Action == "newapi_channel_dead_paused" || evt.Action == "newapi_channel_resumed" || evt.Action == "newapi_channel_resume_blocked" {
 			switch evt.Action {
 			case "newapi_channel_resumed":
 				templateColor = "green"
@@ -57,9 +57,12 @@ func BuildPayload(evt alert.Event) ([]byte, error) {
 			case "newapi_channel_resume_blocked":
 				templateColor = "red"
 				titlePrefix = "New API 渠道取消自动恢复（账号失效）"
+			case "newapi_channel_dead_paused":
+				templateColor = "red"
+				titlePrefix = "New API 渠道已熔断停用（账号失效/凭证归零，需人工换号）"
 			default:
 				templateColor = "red"
-				titlePrefix = "New API 渠道已自动暂停（触及水位保护）"
+				titlePrefix = "New API 渠道已自动暂停（触及额度/算力保护）"
 			}
 			md = fmt.Sprintf(
 				"**New API 渠道**: `%s`\n**关联节点 / 渠道**: `%s` (`%s`)\n**关联 OAuth 凭证**: `%s`\n**触发说明**: %s\n**自动处置**: %s\n**时间 (UTC)**: `%s`",
@@ -69,6 +72,31 @@ func BuildPayload(evt alert.Event) ([]byte, error) {
 				config.FallbackText(evt.TargetAuthID, "-"),
 				config.FallbackText(evt.Reason, "-"),
 				config.FallbackText(evt.QuotaActionSummary, "-"),
+				evt.Timestamp.Format(time.RFC3339),
+			)
+		} else if evt.Action == "upstream_daily_budget_warn" || evt.Action == "upstream_daily_budget_protect" {
+			if evt.Action == "upstream_daily_budget_protect" {
+				templateColor = "red"
+				titlePrefix = "OAuth 账号触及单日等效算力上限"
+			} else {
+				templateColor = "yellow"
+				titlePrefix = "OAuth 账号单日等效算力预警（85%，仅提醒）"
+			}
+			pct := 0.0
+			if evt.DailyLimitUSD > 0 {
+				pct = (evt.DailyCostUSD / evt.DailyLimitUSD) * 100.0
+			}
+			budgetLine := fmt.Sprintf("`$%.2f / $%.0f` (`%.0f%%` · %s)",
+				evt.DailyCostUSD, evt.DailyLimitUSD, pct, config.FallbackText(evt.DailyBudgetStage, "单日限额"))
+			md = fmt.Sprintf(
+				"**节点**: `%s`\n**上游凭证**: `%s` (`%s`)\n**今日等效算力**: %s\n**触发说明**: %s\n**近 1h 活跃 Top 用户**: %s\n**当前处置**: %s\n**时间 (UTC)**: `%s`",
+				config.FallbackText(evt.NodeID, "-"),
+				config.FallbackText(evt.TargetAuthID, "-"),
+				config.FallbackText(evt.TargetProvider, "-"),
+				budgetLine,
+				config.FallbackText(evt.Reason, "-"),
+				config.FallbackText(evt.TopCallersSummary, "暂无近 1h 用户分布"),
+				config.FallbackText(evt.QuotaActionSummary, "仅告警"),
 				evt.Timestamp.Format(time.RFC3339),
 			)
 		} else if evt.Action == "upstream_quota_warn" || evt.Action == "upstream_quota_protect" {

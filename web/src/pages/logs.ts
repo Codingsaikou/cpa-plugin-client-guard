@@ -53,6 +53,9 @@ export function renderLogs(
           <option value="upstream_content_filter"${state.logFilterAction === 'upstream_content_filter' ? ' selected' : ''}>内容安全审查</option>
           <option value="upstream_content_filter_banned"${state.logFilterAction === 'upstream_content_filter_banned' ? ' selected' : ''}>内容安全·已自动封禁</option>
           <option value="upstream_error"${state.logFilterAction === 'upstream_error' ? ' selected' : ''}>上游 / 代理故障</option>
+          <option value="channel_auto_paused"${state.logFilterAction === 'channel_auto_paused' ? ' selected' : ''}>渠道自动休眠</option>
+          <option value="channel_dead_paused"${state.logFilterAction === 'channel_dead_paused' ? ' selected' : ''}>渠道熔断停用</option>
+          <option value="channel_auto_resumed"${state.logFilterAction === 'channel_auto_resumed' ? ' selected' : ''}>渠道自动恢复</option>
         </select>
         <input id="logQueryInp" type="text" placeholder="搜索用户名 / IP / 原因 / 凭证..." value="${esc(state.logFilterQuery)}" style="min-width:230px;" />
         <button type="button" class="btn btn-sm btn-primary" id="logSearchBtn" ${busy ? 'disabled' : ''}>${busy ? '查询中...' : '查询'}</button>

@@ -92,10 +92,26 @@ func (s *Service) maybePauseChannelOnQuota(ctx context.Context, pol protocol.Pol
 	var pausedSummaries []string
 	for _, b := range matched {
 		s.mu.RLock()
-		_, alreadyPaused := s.channelPauses[b.ChannelID]
+		existingPause, alreadyPaused := s.channelPauses[b.ChannelID]
 		lastResumed := s.channelLastResumed[b.ChannelID]
 		s.mu.RUnlock()
 		if alreadyPaused {
+			// If a longer pause (e.g. CST daily budget until 00:01) overlaps an earlier shorter 5h pause,
+			// extend the scheduled auto-resume timestamp instead of waking the channel prematurely.
+			if resumeAt.After(existingPause.ResumeAt) {
+				existingPause.ResumeAt = resumeAt
+				if strings.TrimSpace(sig.Reason) != "" && !strings.Contains(existingPause.Reason, sig.Reason) {
+					existingPause.Reason = existingPause.Reason + "；" + sig.Reason
+				}
+				s.mu.Lock()
+				s.channelPauses[b.ChannelID] = existingPause
+				s.mu.Unlock()
+				_ = s.store.UpsertChannelPause(ctx, existingPause)
+				chName := nonEmpty(existingPause.ChannelName, b.ChannelName, fmt.Sprintf("Channel #%d", b.ChannelID))
+				log.Printf("INFO client-guard extended NewAPI channel #%d (%s) pause resume_at=%s",
+					b.ChannelID, chName, resumeAt.Format(time.RFC3339))
+				pausedSummaries = append(pausedSummaries, fmt.Sprintf("已顺延 New API 渠道 #%d (%s) 休眠至 %s 自动恢复", b.ChannelID, chName, formatCSTTime(resumeAt)))
+			}
 			continue
 		}
 		// Ignore stale in-flight telemetry that originated before the channel was just resumed.
@@ -177,16 +193,176 @@ func (s *Service) maybePauseChannelOnQuota(ctx context.Context, pol protocol.Pol
 	return strings.Join(pausedSummaries, "；")
 }
 
+// maybePauseChannelOnAuthDead permanently disables any enabled New API channel bound to (nodeID, provider)
+// when an OAuth credential suffers 401 revocation / account_on_hold or the node reports zero available credentials.
+// Unlike quota/daily-budget pauses, dead-auth pauses NEVER schedule auto-resume and cancel any pending auto-resume.
+func (s *Service) maybePauseChannelOnAuthDead(
+	ctx context.Context,
+	pol protocol.PolicyConfig,
+	nodeID, provider, authID, reason string,
+	fromHeartbeat bool,
+	emitStandaloneAlert bool,
+) string {
+	if !pol.NewAPIChannelSync.Enabled || !pol.NewAPIChannelSync.EffectivePauseOnAuthDead() || !s.newapi.Configured() {
+		return ""
+	}
+	if pol.EffectiveModeForNode(nodeID) != config.GlobalModeEnforce {
+		return ""
+	}
+	nodeID = strings.TrimSpace(nodeID)
+	provider = strings.ToLower(strings.TrimSpace(provider))
+	if nodeID == "" || provider == "" {
+		return ""
+	}
+
+	var matched []protocol.NewAPIChannelBinding
+	for _, b := range pol.NewAPIChannelSync.Bindings {
+		if b.Enabled && b.ChannelID > 0 && b.NodeID == nodeID && strings.EqualFold(b.Provider, provider) {
+			matched = append(matched, b)
+		}
+	}
+	if len(matched) == 0 {
+		return ""
+	}
+
+	now := s.nowFunc().UTC()
+	if !fromHeartbeat && s.hasHealthyBackupForDeadAuth(nodeID, provider, authID, now) {
+		return ""
+	}
+
+	var pausedSummaries []string
+	for _, b := range matched {
+		s.mu.Lock()
+		if s.deadPauseInFlight[b.ChannelID] {
+			s.mu.Unlock()
+			continue
+		}
+		s.deadPauseInFlight[b.ChannelID] = true
+		s.mu.Unlock()
+
+		func() {
+			defer func() {
+				s.mu.Lock()
+				delete(s.deadPauseInFlight, b.ChannelID)
+				s.mu.Unlock()
+			}()
+
+			curStatus, liveName, errGet := s.newapi.GetChannelStatus(ctx, b.ChannelID)
+			if errGet != nil {
+				log.Printf("WARN client-guard dead-auth sync get status failed channel=%d node=%s err=%v", b.ChannelID, nodeID, errGet)
+				return
+			}
+			// Always cancel any pending quota auto-resume on a dead channel even if already disabled.
+			s.mu.Lock()
+			prevPause, hadPause := s.channelPauses[b.ChannelID]
+			if hadPause {
+				delete(s.channelPauses, b.ChannelID)
+			}
+			s.mu.Unlock()
+			if hadPause {
+				prevPause.Active = false
+				_ = s.store.UpsertChannelPause(ctx, prevPause)
+			}
+			if curStatus != NewAPIChannelStatusEnabled {
+				return
+			}
+
+			if errSet := s.newapi.SetChannelStatus(ctx, b.ChannelID, NewAPIChannelStatusManuallyDisabled); errSet != nil {
+				log.Printf("WARN client-guard dead-auth sync pause failed channel=%d node=%s err=%v", b.ChannelID, nodeID, errSet)
+				return
+			}
+
+			chName := nonEmpty(liveName, b.ChannelName, fmt.Sprintf("Channel #%d", b.ChannelID))
+			log.Printf("WARN client-guard circuit-broke dead NewAPI channel #%d (%s) node=%s provider=%s auth=%s reason=%s",
+				b.ChannelID, chName, nodeID, provider, authID, reason)
+
+			summary := fmt.Sprintf("已秒级熔断停用 New API 渠道 #%d (%s)（不自动恢复，请人工换号后手动启用）", b.ChannelID, chName)
+			pausedSummaries = append(pausedSummaries, summary)
+
+			_ = s.store.SaveAuditEvents(ctx, []protocol.TelemetryEvent{{
+				Kind:            protocol.EventKindCompletion,
+				NodeID:          nodeID,
+				Timestamp:       now,
+				CallerID:        "system:channel-sync",
+				CallerDisplay:   fmt.Sprintf("NewAPI #%d %s", b.ChannelID, chName),
+				TargetProvider:  provider,
+				TargetAuthID:    authID,
+				TargetAuthType:  "oauth",
+				EffectiveAction: "channel_dead_paused",
+				Reason:          fmt.Sprintf("%s（原因：%s）", summary, reason),
+			}})
+
+			if emitStandaloneAlert {
+				s.alerts.Enqueue(pol.Alerting, alert.Event{
+					Timestamp:          now,
+					PluginID:           config.PluginDisplayName,
+					NodeID:             nodeID,
+					CallerID:           fmt.Sprintf("channel:%d", b.ChannelID),
+					CallerDisplay:      fmt.Sprintf("#%d %s", b.ChannelID, chName),
+					RiskLevel:          config.RiskLevelBlock,
+					Action:             "newapi_channel_dead_paused",
+					TargetProvider:     provider,
+					TargetAuthID:       authID,
+					TargetAuthType:     "oauth",
+					Reason:             reason,
+					QuotaActionSummary: summary,
+				})
+			}
+		}()
+	}
+	return strings.Join(pausedSummaries, "；")
+}
+
+// hasHealthyBackupForDeadAuth checks fresh heartbeat inventory and 24h analyzer state to ensure
+// multi-account nodes are not disabled when another enabled OAuth credential remains healthy.
+func (s *Service) hasHealthyBackupForDeadAuth(nodeID, provider, deadAuthID string, now time.Time) bool {
+	s.mu.RLock()
+	nodeSt, hasNode := s.nodes[nodeID]
+	s.mu.RUnlock()
+	if hasNode && now.Sub(nodeSt.LastSeen) <= 45*time.Second && len(nodeSt.ProviderAuths) > 0 {
+		if sum, ok := nodeSt.ProviderAuths[strings.ToLower(provider)]; ok {
+			if sum.Enabled == 0 {
+				return false
+			}
+			// If CPA has >=2 enabled auths (or 1 enabled auth after the dead one was disabled),
+			// defer to analyzer check when Enabled == 1 to distinguish single-account not-yet-disabled.
+			if sum.Enabled >= 2 {
+				return true
+			}
+			if sum.Disabled > 0 && sum.Enabled >= 1 {
+				return true
+			}
+		}
+	}
+	return s.analyzer.HasOtherHealthyAuth(nodeID, provider, deadAuthID, now)
+}
+
 // checkChannelAutoResumes inspects all persisted automated channel pauses and re-enables
 // channels whose official quota reset window (plus buffer) has elapsed.
 func (s *Service) checkChannelAutoResumes(ctx context.Context) {
+	now := s.nowFunc().UTC()
+
+	// Refresh runtime snapshot automatically when CST daily-budget pauses expire after midnight.
+	s.mu.Lock()
+	expiredDailySnap := false
+	for _, until := range s.cachedSnap.DailyBudgetPausedAuths {
+		if !until.After(now) {
+			expiredDailySnap = true
+			break
+		}
+	}
+	if expiredDailySnap {
+		s.rebuildSnapshotLocked()
+	}
+	s.mu.Unlock()
+
 	if !s.newapi.Configured() {
 		return
 	}
-	now := s.nowFunc().UTC()
 
 	s.mu.RLock()
 	polAlert := s.policy.Alerting
+	polQuota := s.policy.OAuthQuotaGuard
 	var due []ChannelPauseEntry
 	for _, p := range s.channelPauses {
 		if p.Active && !now.Before(p.ResumeAt) {
@@ -219,6 +395,21 @@ func (s *Service) checkChannelAutoResumes(ctx context.Context) {
 				Reason:             fmt.Sprintf("渠道 #%d (%s) 已到达额度重置时间，但该账号近 24h 存在 401/403 失效/封停记录，已取消自动恢复，请人工核查换号", p.ChannelID, p.ChannelName),
 				QuotaActionSummary: "已取消自动恢复（账号失效保护）",
 			})
+			continue
+		}
+		// Safety guard: if a 5h quota window reset while today's CST daily budget is still exhausted,
+		// defer auto-resume until next CST 00:01 instead of waking the channel prematurely.
+		if s.analyzer.IsAuthDailyBudgetProtected(p.NodeID, p.Provider, p.AuthID, polQuota, now) {
+			nextResume := protocol.NextCSTDayResumeAt(now)
+			if nextResume.After(p.ResumeAt) {
+				p.ResumeAt = nextResume
+				s.mu.Lock()
+				s.channelPauses[p.ChannelID] = p
+				s.mu.Unlock()
+				_ = s.store.UpsertChannelPause(ctx, p)
+				log.Printf("INFO client-guard deferred auto-resume for channel #%d (%s) until %s: daily budget still exhausted",
+					p.ChannelID, p.ChannelName, nextResume.Format(time.RFC3339))
+			}
 			continue
 		}
 
@@ -302,6 +493,10 @@ func (s *Service) ManualResumeChannel(ctx context.Context, channelID int64, acto
 		p.Active = false
 		_ = s.store.UpsertChannelPause(ctx, p)
 		s.analyzer.ClearAuthQuotaAfterResume(p.NodeID, p.Provider, p.AuthID, now)
+		s.analyzer.MarkDailyBudgetManualBypass(p.NodeID, p.Provider, p.AuthID, now)
+		s.mu.Lock()
+		s.rebuildSnapshotLocked()
+		s.mu.Unlock()
 	}
 	_ = s.store.SaveAuditEvents(ctx, []protocol.TelemetryEvent{{
 		Kind:            protocol.EventKindCompletion,

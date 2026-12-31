@@ -214,6 +214,22 @@ func (s *Store) initSchema(ctx context.Context) error {
 				resume_at BIGINT NOT NULL,
 				active BOOLEAN NOT NULL DEFAULT TRUE
 			)`,
+			`CREATE TABLE IF NOT EXISTS cg_auth_daily_usage (
+				day_cst VARCHAR(10) NOT NULL,
+				node_id VARCHAR(64) NOT NULL,
+				auth_id VARCHAR(128) NOT NULL,
+				provider VARCHAR(64) NOT NULL DEFAULT '',
+				cost_usd DOUBLE PRECISION NOT NULL DEFAULT 0,
+				input_tokens BIGINT NOT NULL DEFAULT 0,
+				output_tokens BIGINT NOT NULL DEFAULT 0,
+				cache_read_tokens BIGINT NOT NULL DEFAULT 0,
+				cache_create_tokens BIGINT NOT NULL DEFAULT 0,
+				req_count BIGINT NOT NULL DEFAULT 0,
+				first_seen_ms BIGINT NOT NULL DEFAULT 0,
+				updated_at BIGINT NOT NULL DEFAULT 0,
+				PRIMARY KEY (day_cst, node_id, auth_id)
+			)`,
+			`CREATE INDEX IF NOT EXISTS idx_cg_auth_daily_day ON cg_auth_daily_usage (day_cst DESC)`,
 		}
 	} else {
 		stmts = []string{
@@ -288,6 +304,22 @@ func (s *Store) initSchema(ctx context.Context) error {
 				resume_at INTEGER NOT NULL,
 				active INTEGER NOT NULL DEFAULT 1
 			)`,
+			`CREATE TABLE IF NOT EXISTS cg_auth_daily_usage (
+				day_cst TEXT NOT NULL,
+				node_id TEXT NOT NULL,
+				auth_id TEXT NOT NULL,
+				provider TEXT NOT NULL DEFAULT '',
+				cost_usd REAL NOT NULL DEFAULT 0,
+				input_tokens INTEGER NOT NULL DEFAULT 0,
+				output_tokens INTEGER NOT NULL DEFAULT 0,
+				cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+				cache_create_tokens INTEGER NOT NULL DEFAULT 0,
+				req_count INTEGER NOT NULL DEFAULT 0,
+				first_seen_ms INTEGER NOT NULL DEFAULT 0,
+				updated_at INTEGER NOT NULL DEFAULT 0,
+				PRIMARY KEY (day_cst, node_id, auth_id)
+			)`,
+			`CREATE INDEX IF NOT EXISTS idx_cg_auth_daily_day ON cg_auth_daily_usage (day_cst DESC)`,
 		}
 	}
 	for _, stmt := range stmts {
@@ -843,7 +875,97 @@ func (s *Store) ListChannelPauses(ctx context.Context, activeOnly bool) ([]Chann
 	return out, nil
 }
 
-// PruneOldData deletes expired audit events and incidents older than retentionDays.
+// AuthDailyUsageRow persists one CST natural day's accumulated official API-equivalent spend
+// and token counters per (node_id, auth_id) so control-plane restarts preserve daily caps and ramp-up history.
+type AuthDailyUsageRow struct {
+	DayCST            string  `json:"day_cst"`
+	NodeID            string  `json:"node_id"`
+	AuthID            string  `json:"auth_id"`
+	Provider          string  `json:"provider"`
+	CostUSD           float64 `json:"cost_usd"`
+	InputTokens       int64   `json:"input_tokens"`
+	OutputTokens      int64   `json:"output_tokens"`
+	CacheReadTokens   int64   `json:"cache_read_tokens"`
+	CacheCreateTokens int64   `json:"cache_create_tokens"`
+	ReqCount          int64   `json:"req_count"`
+	FirstSeenMs       int64   `json:"first_seen_ms"`
+	UpdatedAtMs       int64   `json:"updated_at"`
+}
+
+// UpsertAuthDailyUsage persists one daily spend rollup row into cg_auth_daily_usage.
+func (s *Store) UpsertAuthDailyUsage(ctx context.Context, r AuthDailyUsageRow) error {
+	if s == nil || s.db == nil || strings.TrimSpace(r.DayCST) == "" || strings.TrimSpace(r.NodeID) == "" || strings.TrimSpace(r.AuthID) == "" {
+		return nil
+	}
+	updatedAt := r.UpdatedAtMs
+	if updatedAt <= 0 {
+		updatedAt = time.Now().UnixMilli()
+	}
+	q := s.rebind(`INSERT INTO cg_auth_daily_usage
+		(day_cst, node_id, auth_id, provider, cost_usd, input_tokens, output_tokens, cache_read_tokens, cache_create_tokens, req_count, first_seen_ms, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT (day_cst, node_id, auth_id) DO UPDATE SET
+			provider = EXCLUDED.provider,
+			cost_usd = EXCLUDED.cost_usd,
+			input_tokens = EXCLUDED.input_tokens,
+			output_tokens = EXCLUDED.output_tokens,
+			cache_read_tokens = EXCLUDED.cache_read_tokens,
+			cache_create_tokens = EXCLUDED.cache_create_tokens,
+			req_count = EXCLUDED.req_count,
+			first_seen_ms = CASE
+				WHEN cg_auth_daily_usage.first_seen_ms > 0 AND EXCLUDED.first_seen_ms > 0 THEN
+					CASE WHEN cg_auth_daily_usage.first_seen_ms < EXCLUDED.first_seen_ms THEN cg_auth_daily_usage.first_seen_ms ELSE EXCLUDED.first_seen_ms END
+				WHEN cg_auth_daily_usage.first_seen_ms > 0 THEN cg_auth_daily_usage.first_seen_ms
+				ELSE EXCLUDED.first_seen_ms
+			END,
+			updated_at = EXCLUDED.updated_at`)
+	_, err := s.db.ExecContext(ctx, q,
+		r.DayCST, r.NodeID, r.AuthID, r.Provider, r.CostUSD,
+		r.InputTokens, r.OutputTokens, r.CacheReadTokens, r.CacheCreateTokens,
+		r.ReqCount, r.FirstSeenMs, updatedAt,
+	)
+	return err
+}
+
+// ListAuthDailyUsageSince loads persisted daily spend rollups from sinceDayCST (YYYY-MM-DD) onward.
+func (s *Store) ListAuthDailyUsageSince(ctx context.Context, sinceDayCST string) ([]AuthDailyUsageRow, error) {
+	if s == nil || s.db == nil {
+		return nil, nil
+	}
+	q := s.rebind(`SELECT day_cst, node_id, auth_id, provider, cost_usd, input_tokens, output_tokens, cache_read_tokens, cache_create_tokens, req_count, first_seen_ms, updated_at
+		FROM cg_auth_daily_usage WHERE day_cst >= ? ORDER BY day_cst ASC`)
+	rows, errQuery := s.db.QueryContext(ctx, q, strings.TrimSpace(sinceDayCST))
+	if errQuery != nil {
+		return nil, errQuery
+	}
+	defer func() { _ = rows.Close() }()
+
+	out := make([]AuthDailyUsageRow, 0, 64)
+	for rows.Next() {
+		var r AuthDailyUsageRow
+		if errScan := rows.Scan(
+			&r.DayCST, &r.NodeID, &r.AuthID, &r.Provider, &r.CostUSD,
+			&r.InputTokens, &r.OutputTokens, &r.CacheReadTokens, &r.CacheCreateTokens,
+			&r.ReqCount, &r.FirstSeenMs, &r.UpdatedAtMs,
+		); errScan != nil {
+			continue
+		}
+		out = append(out, r)
+	}
+	return out, nil
+}
+
+// DeleteAuthDailyUsage removes daily spend rows for a retired OAuth credential.
+func (s *Store) DeleteAuthDailyUsage(ctx context.Context, nodeID, authID string) error {
+	if s == nil || s.db == nil || strings.TrimSpace(nodeID) == "" || strings.TrimSpace(authID) == "" {
+		return nil
+	}
+	_, err := s.db.ExecContext(ctx, s.rebind(`DELETE FROM cg_auth_daily_usage WHERE node_id = ? AND auth_id = ?`),
+		strings.TrimSpace(nodeID), strings.TrimSpace(authID))
+	return err
+}
+
+// PruneOldData deletes expired audit events, incidents, and aged daily usage rollups.
 func (s *Store) PruneOldData(ctx context.Context, retentionDays int) error {
 	if retentionDays <= 0 {
 		return nil
@@ -853,6 +975,14 @@ func (s *Store) PruneOldData(ctx context.Context, retentionDays int) error {
 		return err
 	}
 	if _, err := s.db.ExecContext(ctx, s.rebind(`DELETE FROM cg_upstream_incidents WHERE ts < ?`), cutoff); err != nil {
+		return err
+	}
+	dailyRetention := retentionDays
+	if dailyRetention < 30 {
+		dailyRetention = 30
+	}
+	cutoffDay := protocol.DayKeyCST(time.Now().AddDate(0, 0, -dailyRetention))
+	if _, err := s.db.ExecContext(ctx, s.rebind(`DELETE FROM cg_auth_daily_usage WHERE day_cst < ?`), cutoffDay); err != nil {
 		return err
 	}
 	return nil

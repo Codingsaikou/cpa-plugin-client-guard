@@ -65,6 +65,15 @@ type OAuthAuthHealthView struct {
 	QuotaLevel       string     `json:"quota_level,omitempty"` // normal | warn | protect
 	QuotaAlertReason string     `json:"quota_alert_reason,omitempty"`
 
+	// Passive daily official API-equivalent spend & optional ramp-up state (CST natural day).
+	TodayCostUSD          float64 `json:"today_cost_usd,omitempty"`
+	DailyLimitUSD         float64 `json:"daily_limit_usd,omitempty"`
+	DailyBudgetStage      string  `json:"daily_budget_stage,omitempty"`
+	DailyBudgetStageLabel string  `json:"daily_budget_stage_label,omitempty"`
+	DailyBudgetLevel      string  `json:"daily_budget_level,omitempty"` // normal | warn | protect
+	AuthAgeDays           int     `json:"auth_age_days,omitempty"`
+	TodayReqCount         int64   `json:"today_req_count,omitempty"`
+
 	// Active automated New API channel pause state (populated when channel sync paused this channel).
 	PausedChannelID   int64      `json:"paused_channel_id,omitempty"`
 	PausedChannelName string     `json:"paused_channel_name,omitempty"`
@@ -613,7 +622,9 @@ func (a *Analyzer) ListAuthHealthViews() []OAuthAuthHealthView {
 		}
 		sort.Strings(callerNames)
 
-		if len(st.reqTimes) == 0 && len(st.rateLimit429) == 0 && len(st.error5xx) == 0 && len(st.poisonHits) == 0 && len(st.contentFilter) == 0 && st.quotaUpdatedAt.IsZero() {
+		dailyEval := evaluateDailyBudgetLocked(a.authDaily[key], qCfg, now)
+
+		if len(st.reqTimes) == 0 && len(st.rateLimit429) == 0 && len(st.error5xx) == 0 && len(st.poisonHits) == 0 && len(st.contentFilter) == 0 && st.quotaUpdatedAt.IsZero() && dailyEval.todayReqs == 0 && dailyEval.todayUSD <= 0 {
 			if now.Sub(st.lastSeen) > 24*time.Hour {
 				delete(a.authHealth, key)
 				continue
@@ -632,10 +643,10 @@ func (a *Analyzer) ListAuthHealthViews() []OAuthAuthHealthView {
 			status = AuthHealthPoisoned
 		case len(st.rateLimit429) > 0 || len(st.error5xx) >= 3 || len(st.contentFilter) > 0 ||
 			len(st.capHits) >= 5 || (len(callerNames) >= 3 && reqs24h >= 500) ||
-			qEval.level == protocol.QuotaLevelProtect:
+			qEval.level == protocol.QuotaLevelProtect || dailyEval.level == protocol.QuotaLevelProtect:
 			status = AuthHealthOverloaded
 		case len(callerNames) >= 3 || reqs1h >= 120 || len(st.capHits) > 0 ||
-			qEval.level == protocol.QuotaLevelWarn:
+			qEval.level == protocol.QuotaLevelWarn || dailyEval.level == protocol.QuotaLevelWarn:
 			status = AuthHealthCrowded
 		}
 
@@ -655,35 +666,42 @@ func (a *Analyzer) ListAuthHealthViews() []OAuthAuthHealthView {
 		}
 
 		views = append(views, OAuthAuthHealthView{
-			NodeID:           st.nodeID,
-			Provider:         st.provider,
-			AuthID:           st.authID,
-			HealthStatus:     status,
-			Reqs1m:           reqs1m,
-			Reqs1h:           reqs1h,
-			Reqs24h:          reqs24h,
-			ActiveCallers24h: len(callerNames),
-			CallerNames:      callerNames,
-			TopCallers1h:     computeTopCallers1h(st.callers, now, 5),
-			CapHits24h:       len(st.capHits),
-			RateLimit42924h:  len(st.rateLimit429),
-			Error5xx24h:      len(st.error5xx),
-			ContentFilter24h: len(st.contentFilter),
-			PoisonCount24h:   len(st.poisonHits),
-			LastError:        lastErr,
-			LastErrorAt:      errAtPtr,
-			LastSeen:         st.lastSeen,
-			QuotaSource:      st.quotaSource,
-			Quota5hPct:       qEval.pct5h,
-			Quota5hResetAt:   qEval.reset5h,
-			Quota5hStatus:    st.quota5hStatus,
-			Quota7dPct:       qEval.pct7d,
-			Quota7dResetAt:   qEval.reset7d,
-			Quota7dStatus:    st.quota7dStatus,
-			Quota1hBurnPct:   qEval.burn1h,
-			QuotaUpdatedAt:   quotaUpdPtr,
-			QuotaLevel:       qEval.level,
-			QuotaAlertReason: qEval.reason,
+			NodeID:                st.nodeID,
+			Provider:              st.provider,
+			AuthID:                st.authID,
+			HealthStatus:          status,
+			Reqs1m:                reqs1m,
+			Reqs1h:                reqs1h,
+			Reqs24h:               reqs24h,
+			ActiveCallers24h:      len(callerNames),
+			CallerNames:           callerNames,
+			TopCallers1h:          computeTopCallers1h(st.callers, now, 5),
+			CapHits24h:            len(st.capHits),
+			RateLimit42924h:       len(st.rateLimit429),
+			Error5xx24h:           len(st.error5xx),
+			ContentFilter24h:      len(st.contentFilter),
+			PoisonCount24h:        len(st.poisonHits),
+			LastError:             lastErr,
+			LastErrorAt:           errAtPtr,
+			LastSeen:              st.lastSeen,
+			QuotaSource:           st.quotaSource,
+			Quota5hPct:            qEval.pct5h,
+			Quota5hResetAt:        qEval.reset5h,
+			Quota5hStatus:         st.quota5hStatus,
+			Quota7dPct:            qEval.pct7d,
+			Quota7dResetAt:        qEval.reset7d,
+			Quota7dStatus:         st.quota7dStatus,
+			Quota1hBurnPct:        qEval.burn1h,
+			QuotaUpdatedAt:        quotaUpdPtr,
+			QuotaLevel:            qEval.level,
+			QuotaAlertReason:      qEval.reason,
+			TodayCostUSD:          math.Round(dailyEval.todayUSD*100) / 100,
+			DailyLimitUSD:         dailyEval.limitUSD,
+			DailyBudgetStage:      dailyEval.stage,
+			DailyBudgetStageLabel: dailyEval.stageLabel,
+			DailyBudgetLevel:      dailyEval.level,
+			AuthAgeDays:           dailyEval.ageDays,
+			TodayReqCount:         dailyEval.todayReqs,
 		})
 	}
 
@@ -734,10 +752,37 @@ func (a *Analyzer) AllActiveAuthsProtected(nodeID, provider, triggeredAuthID str
 		if evaluateAuthQuota(st, nodeQCfg, now).level == protocol.QuotaLevelProtect {
 			continue
 		}
+		if evaluateDailyBudgetLocked(a.authDaily[st.nodeID+"|"+st.authID], qCfg, now).level == protocol.QuotaLevelProtect {
+			continue
+		}
 		// At least one healthy backup credential exists on this (node, provider).
 		return false
 	}
 	return true
+}
+
+// HasOtherHealthyAuth reports whether another non-poisoned OAuth credential for (nodeID, provider)
+// was active in the last 24h besides excludeAuthID.
+func (a *Analyzer) HasOtherHealthyAuth(nodeID, provider, excludeAuthID string, now time.Time) bool {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	cutoff := now.Add(-24 * time.Hour)
+	for _, st := range a.authHealth {
+		if st.nodeID != nodeID || !strings.EqualFold(st.provider, provider) {
+			continue
+		}
+		if st.lastSeen.Before(cutoff) {
+			continue
+		}
+		if excludeAuthID != "" && st.authID == excludeAuthID {
+			continue
+		}
+		if countTimestampsWithin(st.poisonHits, now, 24*time.Hour) > 0 {
+			continue
+		}
+		return true
+	}
+	return false
 }
 
 // LatestQuotaResetForAuth returns the most relevant upcoming official reset time cached for an auth.

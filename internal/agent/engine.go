@@ -225,22 +225,31 @@ func (e *Engine) handleIngestAck(revision int64, batchSentAt time.Time) {
 func (e *Engine) buildHeartbeat() protocol.NodeHeartbeat {
 	cfg := e.CurrentConfig()
 	snap := e.CurrentSnapshot()
+	now := e.nowFunc()
 	var dropped int64
 	if sh := e.ShipperRef(); sh != nil {
 		dropped = sh.DroppedCount()
 	}
+	uptimeSec := int64(now.Sub(e.startedAt).Seconds())
+	if uptimeSec < 0 {
+		uptimeSec = 0
+	}
+	provAuths, invReported := e.buildProviderAuthSummary(now)
 	return protocol.NodeHeartbeat{
-		NodeID:           cfg.NodeID,
-		AgentVersion:     config.PluginVersion,
-		SnapshotRevision: snap.Raw.Revision,
-		GlobalMode:       snap.EffectiveMode(cfg.NodeID),
-		InFlightOAuth:    e.leases.InFlightTotal(),
-		DroppedEvents:    dropped,
-		TotalRequests:    e.totalRequests.Load(),
-		TotalBlocked:     e.totalBlocked.Load(),
-		TotalFallbacks:   e.totalFallbacks.Load(),
-		TotalAudited:     e.totalAudited.Load(),
-		Timestamp:        e.nowFunc().UTC(),
+		NodeID:                cfg.NodeID,
+		AgentVersion:          config.PluginVersion,
+		SnapshotRevision:      snap.Raw.Revision,
+		GlobalMode:            snap.EffectiveMode(cfg.NodeID),
+		InFlightOAuth:         e.leases.InFlightTotal(),
+		DroppedEvents:         dropped,
+		TotalRequests:         e.totalRequests.Load(),
+		TotalBlocked:          e.totalBlocked.Load(),
+		TotalFallbacks:        e.totalFallbacks.Load(),
+		TotalAudited:          e.totalAudited.Load(),
+		UptimeSeconds:         uptimeSec,
+		AuthInventoryReported: invReported,
+		ProviderAuths:         provAuths,
+		Timestamp:             now.UTC(),
 	}
 }
 
@@ -434,15 +443,36 @@ func (e *Engine) EvaluateAfterAuth(req InterceptRequest) InterceptOutcome {
 		}
 	}
 
-	// 2.5. Account-level passive official OAuth quota protection (5h / 7d), respecting per-node overrides.
+	// 2.5. Account-level passive official OAuth quota protection (5h / 7d) and CST daily spend cap.
 	// Warnings are strictly alert-only on control-plane and never alter traffic.
 	// Protection switches to a healthy backup credential on multi-account nodes; on single-account
 	// nodes (no healthy backup), BlockSingleOnProtect explicitly controls alert-only vs 429 pause.
 	effectiveQG := snap.Raw.OAuthQuotaGuard.EffectiveForNode(cfg.NodeID)
-	if isOAuth && authID != "" && effectiveQG.Enabled {
-		qDec := e.quotaTracker.CheckProtection(authID, effectiveQG, now)
+	if isOAuth && authID != "" {
+		var qDec QuotaProtectDecision
+		if effectiveQG.Enabled {
+			qDec = e.quotaTracker.CheckProtection(authID, effectiveQG, now)
+		}
+		if !qDec.Protected {
+			if resumeAt, dailyPaused := snap.LookupDailyBudgetPause(authID, now); dailyPaused {
+				retrySec := int(resumeAt.Sub(now).Seconds())
+				if retrySec < 60 {
+					retrySec = 60
+				}
+				if retrySec > 86400 {
+					retrySec = 86400
+				}
+				qDec = QuotaProtectDecision{
+					Protected:         true,
+					Window:            "daily_budget",
+					ResetAt:           &resumeAt,
+					RetryAfterSeconds: retrySec,
+					Reason:            fmt.Sprintf("OAuth account %s reached CST daily equivalent USD cap", authID),
+				}
+			}
+		}
 		if qDec.Protected {
-			hasBackup := e.hasHealthyBackupAuth(provider, authID, effectiveQG, now)
+			hasBackup := e.hasHealthyBackupAuth(provider, authID, effectiveQG, snap, now)
 			if mode == config.GlobalModeEnforce {
 				if hasBackup {
 					reason := fmt.Sprintf("%s; switching to backup credential", qDec.Reason)
@@ -489,8 +519,9 @@ func (e *Engine) EvaluateAfterAuth(req InterceptRequest) InterceptOutcome {
 		modelName = strings.TrimSpace(st.requestedModel)
 	}
 	if len(snap.Raw.ModelRateLimits) > 0 && modelName != "" {
+		rateLimitCallerID := snap.ResolveCallerAlias(st.callerID)
 		mDec := e.modelLimiter.EvaluateAndAcquire(
-			req.RequestID, modelName, st.callerID, authID, cfg.NodeID,
+			req.RequestID, modelName, rateLimitCallerID, authID, cfg.NodeID,
 			isOAuth, st.whitelisted, snap.Raw.ModelRateLimits, ttl,
 			mode == config.GlobalModeEnforce,
 		)
@@ -614,7 +645,13 @@ func (e *Engine) HandleRequestComplete(req CompletionRequest) {
 		UpstreamModel:  req.Model,
 		RequestedModel: req.RequestedModel,
 	}
-	urgent := req.StatusCode == http.StatusUnauthorized || req.StatusCode == http.StatusForbidden
+	urgent := req.StatusCode == http.StatusUnauthorized || req.StatusCode == http.StatusForbidden || isDeadAuthStatusMessage(req.Error)
+	if urgent {
+		// Invalidate cached host auth inventory so the next heartbeat reflects freshly disabled credentials immediately.
+		e.authListMu.Lock()
+		e.authListExp = time.Time{}
+		e.authListMu.Unlock()
+	}
 	if st != nil {
 		ev.CallerID = st.callerID
 		ev.CallerDisplay = st.callerDisplay
@@ -677,7 +714,15 @@ func (e *Engine) HandleUsageRecord(rec pluginapi.UsageRecord) {
 		cacheRead = rec.Detail.CachedTokens
 		cacheInclusive = true
 	}
-	hasTokens := rec.Detail.InputTokens > 0 || rec.Detail.OutputTokens > 0 || cacheRead > 0
+	var cacheCreate5m, cacheCreate1h int64
+	if rec.Detail.CacheCreation5mTokens != nil && *rec.Detail.CacheCreation5mTokens > 0 {
+		cacheCreate5m = *rec.Detail.CacheCreation5mTokens
+	}
+	if rec.Detail.CacheCreation1hTokens != nil && *rec.Detail.CacheCreation1hTokens > 0 {
+		cacheCreate1h = *rec.Detail.CacheCreation1hTokens
+	}
+	hasTokens := rec.Detail.InputTokens > 0 || rec.Detail.OutputTokens > 0 || cacheRead > 0 ||
+		rec.Detail.CacheCreationTokens > 0 || cacheCreate5m > 0 || cacheCreate1h > 0
 	if !hasTokens && obs == nil {
 		return
 	}
@@ -685,6 +730,10 @@ func (e *Engine) HandleUsageRecord(rec pluginapi.UsageRecord) {
 	provider := config.CanonicalProviderKey(rec.Provider)
 	authID := strings.TrimSpace(rec.AuthID)
 	authType := normalizeAuthType(rec.AuthType, "")
+	usageModel := strings.TrimSpace(rec.Model)
+	if usageModel == "" {
+		usageModel = strings.TrimSpace(rec.ResponseModel)
+	}
 	if st := e.getPending(rec.RequestID); st != nil {
 		if provider == "" {
 			provider = st.targetProvider
@@ -694,6 +743,12 @@ func (e *Engine) HandleUsageRecord(rec pluginapi.UsageRecord) {
 		}
 		if strings.TrimSpace(rec.AuthType) == "" && st.targetAuthType != "" {
 			authType = st.targetAuthType
+		}
+		if usageModel == "" {
+			usageModel = strings.TrimSpace(st.upstreamModel)
+		}
+		if usageModel == "" {
+			usageModel = strings.TrimSpace(st.requestedModel)
 		}
 	}
 	if authID != "" && strings.TrimSpace(rec.AuthType) == "" {
@@ -712,21 +767,24 @@ func (e *Engine) HandleUsageRecord(rec pluginapi.UsageRecord) {
 
 	cfg := e.CurrentConfig()
 	e.enqueueEvent(protocol.TelemetryEvent{
-		Kind:           protocol.EventKindUsage,
-		NodeID:         cfg.NodeID,
-		Timestamp:      now.UTC(),
-		RequestID:      rec.RequestID,
-		TraceID:        rec.TraceID,
-		TargetProvider: provider,
-		TargetAuthID:   authID,
-		TargetAuthType: authType,
-		UpstreamModel:  rec.Model,
-		InputTokens:    rec.Detail.InputTokens,
-		OutputTokens:   rec.Detail.OutputTokens,
-		CacheRead:      cacheRead,
-		CacheCreation:  rec.Detail.CacheCreationTokens,
-		CacheInclusive: cacheInclusive,
-		Quota:          obs,
+		Kind:            protocol.EventKindUsage,
+		NodeID:          cfg.NodeID,
+		Timestamp:       now.UTC(),
+		RequestID:       rec.RequestID,
+		TraceID:         rec.TraceID,
+		TargetProvider:  provider,
+		TargetAuthID:    authID,
+		TargetAuthType:  authType,
+		UpstreamModel:   usageModel,
+		InputTokens:     rec.Detail.InputTokens,
+		OutputTokens:    rec.Detail.OutputTokens,
+		CacheRead:       cacheRead,
+		CacheCreation:   rec.Detail.CacheCreationTokens,
+		CacheCreation5m: cacheCreate5m,
+		CacheCreation1h: cacheCreate1h,
+		CacheInclusive:  cacheInclusive,
+		AuthCreatedAtMs: e.lookupAuthCreatedAtMs(authID, now),
+		Quota:           obs,
 	})
 }
 
@@ -1021,9 +1079,9 @@ func jsonHeaders() http.Header {
 	return h
 }
 
-func (e *Engine) listCachedAuthFiles(now time.Time) []pluginapi.HostAuthFileEntry {
+func (e *Engine) readCachedAuthFiles(now time.Time) ([]pluginapi.HostAuthFileEntry, bool) {
 	if e.host == nil {
-		return nil
+		return nil, false
 	}
 	e.authListMu.RLock()
 	files := e.authList
@@ -1033,7 +1091,7 @@ func (e *Engine) listCachedAuthFiles(now time.Time) []pluginapi.HostAuthFileEntr
 	if !fresh {
 		listed, errList := e.host.ListAuthFiles()
 		if errList != nil {
-			return nil
+			return nil, false
 		}
 		e.authListMu.Lock()
 		e.authList = listed
@@ -1041,6 +1099,11 @@ func (e *Engine) listCachedAuthFiles(now time.Time) []pluginapi.HostAuthFileEntr
 		e.authListMu.Unlock()
 		files = listed
 	}
+	return files, true
+}
+
+func (e *Engine) listCachedAuthFiles(now time.Time) []pluginapi.HostAuthFileEntry {
+	files, _ := e.readCachedAuthFiles(now)
 	return files
 }
 
@@ -1070,7 +1133,7 @@ func (e *Engine) hasOtherEnabledAuth(provider, excludeAuthID string, now time.Ti
 	return false
 }
 
-func (e *Engine) hasHealthyBackupAuth(provider, excludeAuthID string, cfg protocol.OAuthQuotaGuardConfig, now time.Time) bool {
+func (e *Engine) hasHealthyBackupAuth(provider, excludeAuthID string, cfg protocol.OAuthQuotaGuardConfig, snap *CompiledSnapshot, now time.Time) bool {
 	if e.host == nil || provider == "" {
 		return false
 	}
@@ -1092,7 +1155,97 @@ func (e *Engine) hasHealthyBackupAuth(provider, excludeAuthID string, cfg protoc
 		if cid == "" || cid == excludeAuthID {
 			continue
 		}
+		if snap != nil {
+			if _, dailyPaused := snap.LookupDailyBudgetPause(cid, now); dailyPaused {
+				continue
+			}
+		}
 		if !e.quotaTracker.IsProtected(cid, cfg, now) {
+			return true
+		}
+	}
+	return false
+}
+
+func (e *Engine) buildProviderAuthSummary(now time.Time) (map[string]protocol.ProviderAuthSummary, bool) {
+	files, ok := e.readCachedAuthFiles(now)
+	if !ok {
+		return nil, false
+	}
+	out := make(map[string]protocol.ProviderAuthSummary, 4)
+	for _, f := range files {
+		p := config.CanonicalProviderKey(f.Provider)
+		if p == "" {
+			p = config.CanonicalProviderKey(f.Type)
+		}
+		if p == "" {
+			continue
+		}
+		sum := out[p]
+		sum.Total++
+		if f.Disabled || strings.EqualFold(strings.TrimSpace(f.Status), "disabled") {
+			sum.Disabled++
+		} else if f.Unavailable {
+			sum.Unavailable++
+		} else {
+			sum.Enabled++
+		}
+		if sum.DeadReason == "" && isDeadAuthStatusMessage(f.StatusMessage) {
+			sum.DeadReason = strings.TrimSpace(f.StatusMessage)
+		}
+		created := f.CreatedAt
+		if created.IsZero() {
+			created = f.ModTime
+		}
+		if !created.IsZero() {
+			ms := created.UnixMilli()
+			if sum.OldestAuthMs == 0 || ms < sum.OldestAuthMs {
+				sum.OldestAuthMs = ms
+			}
+		}
+		out[p] = sum
+	}
+	return out, true
+}
+
+func (e *Engine) lookupAuthCreatedAtMs(authID string, now time.Time) int64 {
+	if e.host == nil || authID == "" {
+		return 0
+	}
+	for _, f := range e.listCachedAuthFiles(now) {
+		cid := strings.TrimSpace(f.ID)
+		if cid == "" {
+			cid = strings.TrimSpace(f.Name)
+		}
+		if cid == authID {
+			if !f.CreatedAt.IsZero() {
+				return f.CreatedAt.UnixMilli()
+			}
+			if !f.ModTime.IsZero() {
+				return f.ModTime.UnixMilli()
+			}
+			return 0
+		}
+	}
+	return 0
+}
+
+func isDeadAuthStatusMessage(msg string) bool {
+	s := strings.ToLower(strings.TrimSpace(msg))
+	if s == "" {
+		return false
+	}
+	for _, kw := range []string{
+		"account_on_hold",
+		"on_hold",
+		"revoked",
+		"invalid_grant",
+		"account_disabled",
+		"organization_disabled",
+		"unauthorized_client",
+		"banned",
+	} {
+		if strings.Contains(s, kw) {
 			return true
 		}
 	}

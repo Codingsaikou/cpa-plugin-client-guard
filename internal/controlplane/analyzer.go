@@ -116,6 +116,7 @@ type Analyzer struct {
 	nowFunc         func() time.Time
 	profiles        map[string]*clusterProfile
 	authHealth      map[string]*oauthAuthHealthState
+	authDaily       map[string]*authDailyHistory
 	reqToCaller     map[string]string // req_id/trace_id -> canonical callerID
 	transientErrWin map[string][]time.Time
 	byClient        map[string]int64
@@ -139,6 +140,7 @@ func NewAnalyzer(nowFunc func() time.Time) *Analyzer {
 		nowFunc:         nowFunc,
 		profiles:        make(map[string]*clusterProfile),
 		authHealth:      make(map[string]*oauthAuthHealthState),
+		authDaily:       make(map[string]*authDailyHistory),
 		reqToCaller:     make(map[string]string),
 		transientErrWin: make(map[string][]time.Time),
 		byClient:        make(map[string]int64),
@@ -171,14 +173,17 @@ func (a *Analyzer) RefreshPolicy(pol protocol.PolicyConfig) {
 
 // IngestOutcome summarizes side effects triggered by processing one telemetry event.
 type IngestOutcome struct {
-	AuditEvent              *protocol.TelemetryEvent
-	NewDecision             *protocol.DecisionEntry
-	AutoDisableNewAPIUserID int64
-	Incident                *upstream.Incident
-	AlertEvent              *alert.Event
-	QuotaAlertEvent         *alert.Event
-	QuotaProtect            *QuotaProtectSignal
-	ChangedCallerID         string
+	AuditEvent               *protocol.TelemetryEvent
+	NewDecision              *protocol.DecisionEntry
+	AutoDisableNewAPIUserID  int64
+	Incident                 *upstream.Incident
+	AlertEvent               *alert.Event
+	QuotaAlertEvent          *alert.Event
+	QuotaProtect             *QuotaProtectSignal
+	DailyBudgetAlertEvent    *alert.Event
+	DailyBudgetProtect       *QuotaProtectSignal
+	DailyBudgetSnapshotDirty bool
+	ChangedCallerID          string
 }
 
 // ProcessEvent ingests one telemetry event from any CPA node and returns triggered decisions/alerts/incidents.
@@ -265,8 +270,9 @@ func (a *Analyzer) ProcessEvent(ev protocol.TelemetryEvent, pol protocol.PolicyC
 		if ev.Quota != nil {
 			out.QuotaAlertEvent, out.QuotaProtect = a.recordAuthHealthQuotaLocked(ev, pol, now)
 		}
+		out.DailyBudgetAlertEvent, out.DailyBudgetProtect, out.DailyBudgetSnapshotDirty = a.recordAuthDailyUsageLocked(ev, pol, now)
 
-		hasTokens := ev.InputTokens > 0 || ev.OutputTokens > 0 || ev.CacheRead > 0
+		hasTokens := ev.InputTokens > 0 || ev.OutputTokens > 0 || ev.CacheRead > 0 || ev.CacheCreation > 0 || ev.CacheCreation5m > 0 || ev.CacheCreation1h > 0
 		if hasTokens && canonicalID != "anonymous" && !isWhitelisted {
 			p := a.getOrCreateProfileLocked(canonicalID, ev, meta, enriched, now)
 			// CPA v8.0.80 populates both CachedTokens and CacheReadTokens for Codex/Gemini,

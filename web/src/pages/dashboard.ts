@@ -64,7 +64,8 @@ export function renderDashboard(container: HTMLElement, nav: NavActions): void {
         <span>飞书告警 <strong style="color:${alertOn ? 'var(--ok)' : 'var(--text-3)'};">${alertOn ? '已开启' : '未开启'}</strong></span>
       </div>
       <div style="display:flex;gap:6px;">
-        <button type="button" class="btn btn-sm" id="summaryGoPolicy">调整护栏 →</button>
+        <button type="button" class="btn btn-sm" id="summaryGoQuota">凭证保护 →</button>
+        <button type="button" class="btn btn-sm btn-ghost" id="summaryGoPolicy">流量限流</button>
         <button type="button" class="btn btn-sm btn-ghost" id="summaryGoSettings">告警设置</button>
       </div>
     </div>
@@ -218,6 +219,7 @@ export function renderDashboard(container: HTMLElement, nav: NavActions): void {
     </div>
   `;
 
+  (container.querySelector('#summaryGoQuota') as HTMLButtonElement).onclick = () => nav.goPage('policy_quota');
   (container.querySelector('#summaryGoPolicy') as HTMLButtonElement).onclick = () => nav.goPage('policy_traffic');
   (container.querySelector('#summaryGoSettings') as HTMLButtonElement).onclick = () => nav.goPage('settings');
 

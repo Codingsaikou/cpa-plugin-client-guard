@@ -66,9 +66,13 @@
 
         <div class="nav-group">
           <div class="nav-group-label">风控策略</div>
-          <button class="nav-item" data-page="policy_traffic" title="流量护栏与准入">
+          <button class="nav-item" data-page="policy_quota" title="凭证保护与联动">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="m9 12 2 2 4-4"/></svg>
-            <span>流量护栏与准入</span>
+            <span>凭证保护与联动</span>
+          </button>
+          <button class="nav-item" data-page="policy_traffic" title="流量限流与准入">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="22 3 2 3 10 12.46 10 19 14 21 14 12.46 22 3"/></svg>
+            <span>流量限流与准入</span>
           </button>
           <button class="nav-item" data-page="policy_risk" title="红线封禁与巡检">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/><line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/><line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/><line x1="1" y1="14" x2="7" y2="14"/><line x1="9" y1="8" x2="15" y2="8"/><line x1="17" y1="16" x2="23" y2="16"/></svg>
@@ -112,7 +116,7 @@
             </select>
             <span id="lastRefreshText" class="refresh-ts">--:--:--</span>
           </div>
-          <button id="topModePill" type="button" class="mode-pill mp-audit" title="点击前往「流量护栏与准入」调整生效模式">
+          <button id="topModePill" type="button" class="mode-pill mp-audit" title="点击前往「流量限流与准入」调整生效模式">
             <span class="mode-dot"></span>
             <span id="topModeText">仅观察</span>
           </button>

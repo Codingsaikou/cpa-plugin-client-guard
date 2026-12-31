@@ -35,6 +35,8 @@ type Service struct {
 	nodeOfflineAlerted map[string]bool
 	channelPauses      map[int64]ChannelPauseEntry
 	channelLastResumed map[int64]time.Time
+	zeroAuthStreak     map[string]int
+	deadPauseInFlight  map[int64]bool
 	nowFunc            func() time.Time
 	snapshotRev        int64
 	cachedSnap         protocol.RuntimeSnapshot
@@ -63,6 +65,8 @@ func NewService(cfg ServerConfig) (*Service, error) {
 		nodeOfflineAlerted: make(map[string]bool),
 		channelPauses:      make(map[int64]ChannelPauseEntry),
 		channelLastResumed: make(map[int64]time.Time),
+		zeroAuthStreak:     make(map[string]int),
+		deadPauseInFlight:  make(map[int64]bool),
 		nowFunc:            time.Now,
 		snapNotifyCh:       make(chan struct{}),
 		stopCh:             make(chan struct{}),
@@ -127,6 +131,12 @@ func NewService(cfg ServerConfig) (*Service, error) {
 		s.analyzer.HydrateProfiles(states)
 	}
 
+	// Hydrate persisted 16-day OAuth daily spend rollups so restarts preserve today's cap and ramp-up age/dormancy.
+	sinceDay := protocol.DayKeyCST(time.Now().AddDate(0, 0, -dailyUsageHistoryKeepDays))
+	if dailyRows, errDaily := st.ListAuthDailyUsageSince(ctx, sinceDay); errDaily == nil && len(dailyRows) > 0 {
+		s.analyzer.HydrateDailyUsage(dailyRows)
+	}
+
 	s.rebuildSnapshotLocked()
 	s.startBackgroundLoops()
 	return s, nil
@@ -144,6 +154,7 @@ func (s *Service) Close() {
 	s.wg.Wait()
 	flushCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	s.flushDirtyProfiles(flushCtx)
+	s.flushDirtyDailyUsage(flushCtx)
 	cancel()
 	s.alerts.Shutdown()
 	_ = s.enricher.Close()
@@ -154,6 +165,13 @@ func (s *Service) flushDirtyProfiles(ctx context.Context) {
 	dirty := s.analyzer.ExportDirtyProfiles()
 	for _, st := range dirty {
 		_ = s.store.SaveCallerProfileState(ctx, st)
+	}
+}
+
+func (s *Service) flushDirtyDailyUsage(ctx context.Context) {
+	dirty := s.analyzer.ExportDirtyDailyUsage()
+	for _, row := range dirty {
+		_ = s.store.UpsertAuthDailyUsage(ctx, row)
 	}
 }
 
@@ -177,6 +195,7 @@ func (s *Service) startBackgroundLoops() {
 				s.checkNodeLiveness()
 			case <-profileFlushTicker.C:
 				s.flushDirtyProfiles(context.Background())
+				s.flushDirtyDailyUsage(context.Background())
 				s.checkChannelAutoResumes(context.Background())
 			case <-enrichTicker.C:
 				prevVer := s.enricher.MappingVersion()
@@ -204,7 +223,7 @@ func (s *Service) expireDecisionsAndRebuild(mappingChanged bool) {
 			changed = true
 		}
 	}
-	if changed || (mappingChanged && (len(s.decisions) > 0 || len(s.policy.WhitelistCallers) > 0)) {
+	if changed || (mappingChanged && (len(s.decisions) > 0 || len(s.policy.WhitelistCallers) > 0 || len(s.policy.ModelRateLimits) > 0 || len(s.cachedSnap.CallerAliases) > 0)) {
 		s.rebuildSnapshotLocked()
 	}
 	s.mu.Unlock()
@@ -275,14 +294,16 @@ func (s *Service) rebuildSnapshotLocked() {
 			Keywords:  append([]string(nil), s.policy.UpstreamMonitor.ContentFilterAutoBanKeywords...),
 			Threshold: s.policy.UpstreamMonitor.ContentFilterAutoBanThreshold,
 		},
-		ModelRateLimits:  modelLimits,
-		CallerIDHeaders:  s.policy.CallerIDHeaders,
-		TrustedIPHeaders: s.policy.TrustedIPHeaders,
-		WhitelistCallers: expandedWhitelist,
-		CustomClients:    s.policy.CustomClients,
-		CustomConflicts:  s.policy.CustomConflicts,
-		BannedCallers:    banned,
-		DegradedCallers:  degraded,
+		ModelRateLimits:        modelLimits,
+		CallerIDHeaders:        s.policy.CallerIDHeaders,
+		TrustedIPHeaders:       s.policy.TrustedIPHeaders,
+		WhitelistCallers:       expandedWhitelist,
+		CustomClients:          s.policy.CustomClients,
+		CustomConflicts:        s.policy.CustomConflicts,
+		BannedCallers:          banned,
+		DegradedCallers:        degraded,
+		DailyBudgetPausedAuths: s.analyzer.ActiveDailyBudgetPausedAuths(s.policy.OAuthQuotaGuard, s.nowFunc().UTC()),
+		CallerAliases:          s.enricher.ExportMultiKeyAliases(),
 	}
 	s.cachedSnap = snap
 	if s.snapNotifyCh != nil {
@@ -391,8 +412,39 @@ func (s *Service) IngestEvents(ctx context.Context, events []protocol.TelemetryE
 		if out.Incident != nil {
 			_ = s.store.SaveIncident(ctx, *out.Incident)
 		}
+		var deadChannelSummary string
+		if out.Incident != nil && out.Incident.Category == upstream.CategoryPoison {
+			deadReason := fmt.Sprintf("上游凭证失效/封停 [%s HTTP %d]: %s",
+				out.Incident.Category, out.Incident.StatusCode, trimReasonSummary(out.Incident.ErrorSummary, 160))
+			deadChannelSummary = s.maybePauseChannelOnAuthDead(
+				ctx, pol, out.Incident.NodeID, out.Incident.TargetProvider, out.Incident.TargetAuthID,
+				deadReason, false, out.AlertEvent == nil,
+			)
+			if deadChannelSummary != "" && out.AlertEvent != nil {
+				if strings.TrimSpace(out.AlertEvent.AutoBanStatus) != "" {
+					out.AlertEvent.AutoBanStatus += " · " + deadChannelSummary
+				} else {
+					out.AlertEvent.AutoBanStatus = deadChannelSummary
+				}
+			}
+		}
 		if out.AlertEvent != nil {
-			s.alerts.Enqueue(pol.Alerting, *out.AlertEvent)
+			if !s.alerts.Enqueue(pol.Alerting, *out.AlertEvent) && deadChannelSummary != "" && out.Incident != nil {
+				s.alerts.Enqueue(pol.Alerting, alert.Event{
+					Timestamp:          out.Incident.Timestamp,
+					PluginID:           config.PluginDisplayName,
+					NodeID:             out.Incident.NodeID,
+					CallerID:           "node:" + out.Incident.NodeID + ":" + out.Incident.TargetProvider,
+					CallerDisplay:      out.Incident.NodeID + " (" + out.Incident.TargetProvider + ")",
+					RiskLevel:          config.RiskLevelBlock,
+					Action:             "newapi_channel_dead_paused",
+					TargetProvider:     out.Incident.TargetProvider,
+					TargetAuthID:       out.Incident.TargetAuthID,
+					TargetAuthType:     "oauth",
+					Reason:             trimReasonSummary(out.Incident.ErrorSummary, 180),
+					QuotaActionSummary: deadChannelSummary,
+				})
+			}
 		}
 		var channelPausedSummary string
 		if out.QuotaProtect != nil {
@@ -435,6 +487,35 @@ func (s *Service) IngestEvents(ctx context.Context, events []protocol.TelemetryE
 					QuotaActionSummary: channelPausedSummary,
 				})
 			}
+		}
+		var dailyPausedSummary string
+		if out.DailyBudgetProtect != nil {
+			dailyPausedSummary = s.maybePauseChannelOnQuota(ctx, pol, *out.DailyBudgetProtect, out.DailyBudgetAlertEvent == nil)
+			if dailyPausedSummary != "" && out.DailyBudgetAlertEvent != nil {
+				out.DailyBudgetAlertEvent.QuotaActionSummary = dailyPausedSummary + "；" + out.DailyBudgetAlertEvent.QuotaActionSummary
+			}
+		}
+		if out.DailyBudgetAlertEvent != nil {
+			if !s.alerts.Enqueue(pol.Alerting, *out.DailyBudgetAlertEvent) && dailyPausedSummary != "" && out.DailyBudgetProtect != nil {
+				s.alerts.Enqueue(pol.Alerting, alert.Event{
+					Timestamp:          out.DailyBudgetAlertEvent.Timestamp,
+					PluginID:           config.PluginDisplayName,
+					NodeID:             out.DailyBudgetProtect.NodeID,
+					CallerID:           "node:" + out.DailyBudgetProtect.NodeID + ":" + out.DailyBudgetProtect.Provider,
+					CallerDisplay:      out.DailyBudgetProtect.NodeID + " (" + out.DailyBudgetProtect.Provider + ")",
+					RiskLevel:          config.RiskLevelBlock,
+					Action:             "newapi_channel_paused",
+					TargetProvider:     out.DailyBudgetProtect.Provider,
+					TargetAuthID:       out.DailyBudgetProtect.AuthID,
+					TargetAuthType:     "oauth",
+					Reason:             out.DailyBudgetProtect.Reason,
+					QuotaActionSummary: dailyPausedSummary,
+				})
+			}
+		}
+		if out.DailyBudgetSnapshotDirty {
+			decisionChanged = true
+			s.flushDirtyDailyUsage(ctx)
 		}
 	}
 
@@ -484,9 +565,65 @@ func (s *Service) RecordHeartbeat(hb protocol.NodeHeartbeat) {
 		LastSeen:      now,
 		Online:        true,
 	}
+	pol := s.policy
+	type deadTrigger struct {
+		provider string
+		reason   string
+	}
+	var deadTriggers []deadTrigger
+	if (hb.AuthInventoryReported || len(hb.ProviderAuths) > 0) && hb.UptimeSeconds >= 30 && pol.NewAPIChannelSync.Enabled && pol.NewAPIChannelSync.EffectivePauseOnAuthDead() && pol.EffectiveModeForNode(nid) == config.GlobalModeEnforce {
+		seenProv := make(map[string]struct{})
+		for _, b := range pol.NewAPIChannelSync.Bindings {
+			if !b.Enabled || b.ChannelID <= 0 || b.NodeID != nid {
+				continue
+			}
+			prov := strings.ToLower(strings.TrimSpace(b.Provider))
+			if prov == "" {
+				continue
+			}
+			if _, dup := seenProv[prov]; dup {
+				continue
+			}
+			seenProv[prov] = struct{}{}
+
+			sum, ok := hb.ProviderAuths[prov]
+			streakKey := nid + "|" + prov
+			if ok && sum.Enabled > 0 {
+				delete(s.zeroAuthStreak, streakKey)
+				continue
+			}
+			isEmpty := !ok || sum.Total == 0
+			isAllDisabled := ok && sum.Total > 0 && sum.Enabled == 0 && (sum.Disabled >= sum.Total || strings.TrimSpace(sum.DeadReason) != "")
+			if !isEmpty && !isAllDisabled {
+				// Transient cooldown-only unavailability: do not increment dead-auth streak.
+				delete(s.zeroAuthStreak, streakKey)
+				continue
+			}
+			s.zeroAuthStreak[streakKey]++
+			streak := s.zeroAuthStreak[streakKey]
+			hasDeadReason := strings.TrimSpace(sum.DeadReason) != ""
+			// Fire immediately on explicit dead reason (streak 1), on 2nd consecutive empty/disabled heartbeat (streak 2),
+			// and periodically every ~5m (20 heartbeats) thereafter to avoid hammering New API every 15s on empty slots.
+			if (streak == 1 && hasDeadReason) || streak == 2 || (streak > 2 && streak%20 == 0) {
+				reason := fmt.Sprintf("CPA 节点 %s 的 %s 可用凭证已归零（总计 %d / 已禁用 %d）", nid, prov, sum.Total, sum.Disabled)
+				if hasDeadReason {
+					reason += "：" + trimReasonSummary(sum.DeadReason, 140)
+				}
+				deadTriggers = append(deadTriggers, deadTrigger{provider: prov, reason: reason})
+			}
+		}
+	}
 	s.mu.Unlock()
 	if recoveredAlert != nil {
 		s.alerts.Enqueue(polAlert, *recoveredAlert)
+	}
+	for _, dt := range deadTriggers {
+		dt := dt
+		go func() {
+			bgCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			s.maybePauseChannelOnAuthDead(bgCtx, pol, nid, dt.provider, "", dt.reason, true, true)
+		}()
 	}
 }
 
@@ -843,7 +980,7 @@ func (s *Service) ListAuthHealth() []OAuthAuthHealthView {
 	return views
 }
 
-// DismissAuthHealth removes a retired/replaced OAuth credential from the 24h health view and clears its cached incidents.
+// DismissAuthHealth removes a retired/replaced OAuth credential from the 24h health view and clears its cached incidents and daily usage.
 func (s *Service) DismissAuthHealth(ctx context.Context, nodeID, authID string) error {
 	nodeID = strings.TrimSpace(nodeID)
 	authID = strings.TrimSpace(authID)
@@ -851,6 +988,11 @@ func (s *Service) DismissAuthHealth(ctx context.Context, nodeID, authID string) 
 		return fmt.Errorf("node_id and auth_id are required")
 	}
 	s.analyzer.DismissAuthHealth(nodeID, authID)
+	s.analyzer.DismissAuthDailyUsage(nodeID, authID)
+	s.mu.Lock()
+	s.rebuildSnapshotLocked()
+	s.mu.Unlock()
+	_ = s.store.DeleteAuthDailyUsage(ctx, nodeID, authID)
 	return s.store.DeleteIncidentsForAuth(ctx, nodeID, authID)
 }
 
