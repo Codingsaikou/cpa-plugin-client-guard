@@ -3,7 +3,7 @@ import { closeDrawer, openDrawer } from '../components/drawer';
 import { openConfirm } from '../components/modal';
 import { toast } from '../components/toast';
 import { state } from '../store/state';
-import type { NavActions, OAuthAuthHealthView, UpstreamIncident } from '../types/guard';
+import type { AuthDailyUsageRow, NavActions, OAuthAuthHealthView, UpstreamIncident } from '../types/guard';
 import { copyToClipboard, esc, fmtDateTime, fmtResetRemain, formatCallerDisplay } from '../utils/dom';
 import {
   diagnoseAuthHealth,
@@ -18,6 +18,28 @@ function shortAuthName(authId?: string): string {
   const s = (authId || '').trim();
   if (!s) return '—';
   return s.replace(/^claude-[0-9a-f]{8}-/i, 'claude-…-').replace(/^codex-[0-9a-f]{8}-/i, 'codex-…-');
+}
+
+function fmtCompactTokens(n: number): string {
+  if (!n || n <= 0) return '0';
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
+  if (n >= 1_000) return `${(n / 1_000).toFixed(1)}K`;
+  return String(n);
+}
+
+function buildLastNDaysCST(todayCST: string, n: number): string[] {
+  const base = todayCST && /^\d{4}-\d{2}-\d{2}$/.test(todayCST)
+    ? new Date(`${todayCST}T00:00:00Z`)
+    : new Date(Date.now() + 8 * 3600 * 1000);
+  const out: string[] = [];
+  for (let i = n - 1; i >= 0; i--) {
+    const d = new Date(base.getTime() - i * 86400 * 1000);
+    const yyyy = d.getUTCFullYear();
+    const mm = String(d.getUTCMonth() + 1).padStart(2, '0');
+    const dd = String(d.getUTCDate()).padStart(2, '0');
+    out.push(`${yyyy}-${mm}-${dd}`);
+  }
+  return out;
 }
 
 function getFilteredHealth(): OAuthAuthHealthView[] {
@@ -85,6 +107,19 @@ export function renderUpstreamsMonitor(container: HTMLElement, onRefresh: () => 
     <div class="card">
       <div class="card-head">
         <div>
+          <h3 class="card-title">近 7 天单号官方等效算力明细（CST 自然日）</h3>
+          <p class="card-desc">被动按官方标准价折算每张订阅号的每日算力消耗，便于对比单日烧量趋势与评估是否设置单日封顶（悬浮单元格可看请求数与 Token 构成）。</p>
+        </div>
+        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+          <span class="badge badge-neutral" id="dailyUsageTotalBadge">近 7 天合计 $0.00</span>
+        </div>
+      </div>
+      <div id="dailyUsageBox"></div>
+    </div>
+
+    <div class="card">
+      <div class="card-head">
+        <div>
           <h3 class="card-title">上游账号异常与故障溯源（全集群汇总）</h3>
           <p class="card-desc">实时捕获官方封号、内容安全审查、代理断连、429 限流与 5xx 故障。点击任意一条展开完整错误原文、处理建议并一键复制。</p>
         </div>
@@ -110,6 +145,8 @@ export function renderUpstreamsMonitor(container: HTMLElement, onRefresh: () => 
   `;
 
   const healthBox = container.querySelector('#healthTableBox') as HTMLElement;
+  const dailyUsageBox = container.querySelector('#dailyUsageBox') as HTMLElement;
+  const dailyUsageTotalBadge = container.querySelector('#dailyUsageTotalBadge') as HTMLElement;
   const incBox = container.querySelector('#incTableBox') as HTMLElement;
   const healthResetBtn = container.querySelector('#healthResetBtn') as HTMLButtonElement;
   const incResetBtn = container.querySelector('#incResetBtn') as HTMLButtonElement;
@@ -257,7 +294,106 @@ export function renderUpstreamsMonitor(container: HTMLElement, onRefresh: () => 
     });
   };
 
+  const paintDailyUsageTable = (): void => {
+    const rawRows = state.dailyUsageRows || [];
+    const hQuery = state.healthFilterSearch.toLowerCase();
+    const filteredRows = hQuery
+      ? rawRows.filter((r) => `${r.node_id} ${r.provider} ${r.auth_id}`.toLowerCase().includes(hQuery))
+      : rawRows;
+
+    const grandTotal = filteredRows.reduce((acc, r) => acc + (r.cost_usd || 0), 0);
+    dailyUsageTotalBadge.textContent = `近 7 天合计 $${grandTotal.toFixed(2)}`;
+
+    if (filteredRows.length === 0) {
+      dailyUsageBox.innerHTML = '<div class="empty-state">近 7 天暂无 OAuth 算力消耗记录（有流量后自动按北京时间自然日累计）</div>';
+      return;
+    }
+
+    const days = buildLastNDaysCST(state.dailyUsageTodayCST, 7);
+    const todayKey = days[days.length - 1];
+
+    interface AuthGroup {
+      node_id: string;
+      auth_id: string;
+      provider: string;
+      total_usd: number;
+      total_reqs: number;
+      byDay: Record<string, AuthDailyUsageRow>;
+    }
+    const groupMap = new Map<string, AuthGroup>();
+    for (const r of filteredRows) {
+      const k = `${r.node_id}|${r.auth_id}`;
+      let g = groupMap.get(k);
+      if (!g) {
+        g = {
+          node_id: r.node_id,
+          auth_id: r.auth_id,
+          provider: r.provider,
+          total_usd: 0,
+          total_reqs: 0,
+          byDay: {},
+        };
+        groupMap.set(k, g);
+      }
+      g.total_usd += r.cost_usd || 0;
+      g.total_reqs += r.req_count || 0;
+      g.byDay[r.day_cst] = r;
+    }
+    const groups = Array.from(groupMap.values()).sort((a, b) => b.total_usd - a.total_usd);
+
+    dailyUsageBox.innerHTML = `<div class="table-wrap"><table>
+      <thead>
+        <tr>
+          <th>节点</th>
+          <th>OAuth 订阅账号</th>
+          ${days
+            .map((d) => `<th style="text-align:right;white-space:nowrap;">${esc(d.slice(5))}${d === todayKey ? ' <span class="badge badge-info" style="font-size:10px;padding:1px 4px;">今日</span>' : ''}</th>`)
+            .join('')}
+          <th style="text-align:right;white-space:nowrap;">7 日合计</th>
+        </tr>
+      </thead>
+      <tbody>
+        ${groups
+          .map((g) => {
+            const cells = days
+              .map((d) => {
+                const row = g.byDay[d];
+                if (!row || (row.cost_usd <= 0 && row.req_count <= 0)) {
+                  return '<td class="mono" style="text-align:right;color:var(--text-3);">—</td>';
+                }
+                const color =
+                  row.cost_usd >= 200
+                    ? 'var(--danger)'
+                    : row.cost_usd >= 100
+                      ? 'var(--warn)'
+                      : 'var(--text)';
+                const tip = `${d} CST\n等效算力：$${row.cost_usd.toFixed(2)}\n请求数：${row.req_count}\n输出 Token：${fmtCompactTokens(row.output_tokens)}\n缓存读取：${fmtCompactTokens(row.cache_read_tokens)}\n缓存写入：${fmtCompactTokens(row.cache_create_tokens)}`;
+                return `<td class="mono" style="text-align:right;white-space:nowrap;" title="${esc(tip)}">
+                  <div style="font-weight:${row.cost_usd >= 50 ? '700' : '600'};color:${color};">$${row.cost_usd.toFixed(2)}</div>
+                  <div style="font-size:11px;color:var(--text-3);">${row.req_count} 次</div>
+                </td>`;
+              })
+              .join('');
+            return `<tr>
+              <td class="mono" style="white-space:nowrap;"><strong>${esc(g.node_id)}</strong></td>
+              <td>
+                <div class="mono" style="font-size:12px;font-weight:600;max-width:220px;word-break:break-all;">${esc(shortAuthName(g.auth_id))}</div>
+                ${g.provider ? `<div class="caller-sub">${esc(g.provider)}</div>` : ''}
+              </td>
+              ${cells}
+              <td class="mono" style="text-align:right;white-space:nowrap;">
+                <div style="font-weight:700;color:var(--text);">$${g.total_usd.toFixed(2)}</div>
+                <div style="font-size:11px;color:var(--text-3);">${g.total_reqs} 次</div>
+              </td>
+            </tr>`;
+          })
+          .join('')}
+      </tbody>
+    </table></div>`;
+  };
+
   paintHealthTable();
+  paintDailyUsageTable();
   paintIncidentsTable();
 
   (container.querySelector('#goQuotaPolicyBtn') as HTMLButtonElement).onclick = () => nav.goPage('policy_quota');
@@ -273,6 +409,7 @@ export function renderUpstreamsMonitor(container: HTMLElement, onRefresh: () => 
   healthSearchInp.oninput = () => {
     state.healthFilterSearch = healthSearchInp.value.trim();
     paintHealthTable();
+    paintDailyUsageTable();
   };
   healthResetBtn.onclick = () => {
     state.healthFilterStatus = '';
@@ -280,6 +417,7 @@ export function renderUpstreamsMonitor(container: HTMLElement, onRefresh: () => 
     healthStatusSel.value = '';
     healthSearchInp.value = '';
     paintHealthTable();
+    paintDailyUsageTable();
   };
 
   const incCatSel = container.querySelector('#incCatSel') as HTMLSelectElement;

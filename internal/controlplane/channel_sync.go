@@ -10,6 +10,7 @@ import (
 
 	"github.com/Codingsaikou/cpa-plugin-client-guard/internal/domain/alert"
 	"github.com/Codingsaikou/cpa-plugin-client-guard/internal/domain/config"
+	"github.com/Codingsaikou/cpa-plugin-client-guard/internal/domain/upstream"
 	"github.com/Codingsaikou/cpa-plugin-client-guard/internal/protocol"
 )
 
@@ -573,6 +574,151 @@ func suggestCPANodeForChannel(ch NewAPIChannelInfo, nodeIDs []string) string {
 		}
 	}
 	return ""
+}
+
+// isDeadAuthIncident distinguishes true OAuth revocation/suspension/grant failures from client-side
+// HTTP 400 payload poison (e.g. malformed thinking blocks or invalid thinking signature) so a bad
+// client payload never permanently disables a healthy New API channel.
+func isDeadAuthIncident(inc upstream.Incident) bool {
+	if inc.Category != upstream.CategoryPoison {
+		return false
+	}
+	if strings.EqualFold(strings.TrimSpace(inc.TargetAuthType), "oauth") && (inc.StatusCode == 401 || inc.StatusCode == 403) {
+		return true
+	}
+	s := strings.ToLower(strings.TrimSpace(inc.ErrorSummary))
+	if s == "" {
+		return inc.StatusCode == 401 || inc.StatusCode == 403
+	}
+	for _, kw := range []string{
+		"revoked",
+		"on_hold",
+		"account_disabled",
+		"organization_disabled",
+		"invalid_grant",
+		"unauthorized_client",
+		"banned",
+		"authentication_error",
+		"account_suspended",
+		"account has been disabled",
+		"token has been expired",
+		"invalid_token",
+	} {
+		if strings.Contains(s, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+// UnboundNewAPIChannel describes an enabled New API channel pointing to a known CPA node
+// that is not yet tracked in Guard's NewAPIChannelSync bindings.
+type UnboundNewAPIChannel struct {
+	ChannelID   int64  `json:"channel_id"`
+	ChannelName string `json:"channel_name"`
+	Provider    string `json:"provider"`
+	SuggestNode string `json:"suggest_node"`
+	Group       string `json:"group,omitempty"`
+}
+
+// RefreshUnboundChannels compares live enabled New API channels against configured Guard bindings
+// and caches any newly added CPA-backed channels missing from NewAPIChannelSync.Bindings.
+func (s *Service) RefreshUnboundChannels(ctx context.Context) {
+	s.mu.RLock()
+	pol := s.policy
+	nodesSnap := make(map[string]protocol.NodeStatus, len(s.nodes))
+	for k, v := range s.nodes {
+		nodesSnap[k] = v
+	}
+	s.mu.RUnlock()
+
+	if !pol.NewAPIChannelSync.Enabled || !s.newapi.Configured() {
+		s.mu.Lock()
+		s.unboundChannels = nil
+		s.mu.Unlock()
+		return
+	}
+
+	channels, err := s.DiscoverNewAPIChannels(ctx)
+	if err != nil {
+		return
+	}
+
+	boundIDs := make(map[int64]struct{}, len(pol.NewAPIChannelSync.Bindings))
+	for _, b := range pol.NewAPIChannelSync.Bindings {
+		if b.ChannelID > 0 {
+			boundIDs[b.ChannelID] = struct{}{}
+		}
+	}
+
+	var unbound []UnboundNewAPIChannel
+	for _, ch := range channels {
+		if ch.Status != NewAPIChannelStatusEnabled || ch.ID <= 0 || ch.SuggestNode == "" {
+			continue
+		}
+		if _, tracked := boundIDs[ch.ID]; tracked {
+			continue
+		}
+		// Skip pure openai-compatibility fallback nodes (e.g. cpa-z / hu-z) which have no native OAuth quotas.
+		if st, ok := nodesSnap[ch.SuggestNode]; ok && isPureCompatNode(st) {
+			continue
+		}
+		unbound = append(unbound, UnboundNewAPIChannel{
+			ChannelID:   ch.ID,
+			ChannelName: nonEmpty(ch.Name, fmt.Sprintf("Channel #%d", ch.ID)),
+			Provider:    ch.Provider,
+			SuggestNode: ch.SuggestNode,
+			Group:       ch.Group,
+		})
+	}
+
+	s.mu.Lock()
+	s.unboundChannels = unbound
+	s.mu.Unlock()
+}
+
+func isPureCompatNode(st protocol.NodeStatus) bool {
+	if len(st.ProviderAuths) == 0 {
+		return false
+	}
+	hasCompat := false
+	hasNative := false
+	for pk, ps := range st.ProviderAuths {
+		lower := strings.ToLower(pk)
+		if ps.Enabled > 0 && strings.Contains(lower, "compat") {
+			hasCompat = true
+		} else if ps.Total > 0 {
+			hasNative = true
+		}
+	}
+	return hasCompat && !hasNative
+}
+
+func (s *Service) filterUnboundAgainstBindingsLocked() {
+	if len(s.unboundChannels) == 0 {
+		return
+	}
+	if !s.policy.NewAPIChannelSync.Enabled {
+		s.unboundChannels = nil
+		return
+	}
+	boundIDs := make(map[int64]struct{}, len(s.policy.NewAPIChannelSync.Bindings))
+	for _, b := range s.policy.NewAPIChannelSync.Bindings {
+		if b.ChannelID > 0 {
+			boundIDs[b.ChannelID] = struct{}{}
+		}
+	}
+	kept := s.unboundChannels[:0]
+	for _, u := range s.unboundChannels {
+		if _, tracked := boundIDs[u.ChannelID]; !tracked {
+			kept = append(kept, u)
+		}
+	}
+	if len(kept) == 0 {
+		s.unboundChannels = nil
+	} else {
+		s.unboundChannels = kept
+	}
 }
 
 func formatCSTTime(t time.Time) string {

@@ -1,6 +1,7 @@
 import { deepClone } from '../utils/dom';
 import type {
   AuditEventPage,
+  AuthDailyUsageRow,
   CallerProfileView,
   OAuthAuthHealthView,
   OverviewPayload,
@@ -22,6 +23,8 @@ export interface AppState {
   callers: CallerProfileView[];
   incidents: UpstreamIncident[];
   authHealth: OAuthAuthHealthView[];
+  dailyUsageRows: AuthDailyUsageRow[];
+  dailyUsageTodayCST: string;
   eventsPage: AuditEventPage;
   riskFilterLevel: string;
   riskFilterSearch: string;
@@ -52,6 +55,8 @@ export const state: AppState = {
   callers: [],
   incidents: [],
   authHealth: [],
+  dailyUsageRows: [],
+  dailyUsageTodayCST: '',
   eventsPage: { events: [], total: 0, limit: 50, offset: 0 },
   riskFilterLevel: '',
   riskFilterSearch: '',

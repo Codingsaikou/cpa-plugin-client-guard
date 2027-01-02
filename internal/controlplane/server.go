@@ -80,6 +80,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("/api/v1/admin/channel-pauses", s.withAdminAuth(withGzip(s.handleChannelPauses)))
 	s.mux.HandleFunc("/api/v1/admin/incidents", s.withAdminAuth(withGzip(s.handleIncidents)))
 	s.mux.HandleFunc("/api/v1/admin/auth-health", s.withAdminAuth(withGzip(s.handleAuthHealth)))
+	s.mux.HandleFunc("/api/v1/admin/auth-daily-usage", s.withAdminAuth(withGzip(s.handleAuthDailyUsage)))
 	s.mux.HandleFunc("/api/v1/admin/policy", s.withAdminAuth(withGzip(s.handlePolicy)))
 	s.mux.HandleFunc("/api/v1/admin/events", s.withAdminAuth(withGzip(s.handleEvents)))
 	s.mux.HandleFunc("/api/v1/admin/events/export", s.withAdminAuth(withGzip(s.handleEventsExport)))
@@ -322,6 +323,30 @@ func (s *Server) handleAuthHealth(w http.ResponseWriter, r *http.Request) {
 	default:
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
 	}
+}
+
+func (s *Server) handleAuthDailyUsage(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		return
+	}
+	days, _ := strconv.Atoi(strings.TrimSpace(r.URL.Query().Get("days")))
+	if days <= 0 {
+		days = 7
+	}
+	if days > 30 {
+		days = 30
+	}
+	rows, err := s.svc.ListAuthDailyUsage(r.Context(), days)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"days":      days,
+		"today_cst": protocol.DayKeyCST(s.svc.nowFunc()),
+		"rows":      rows,
+	})
 }
 
 func (s *Server) handleCallers(w http.ResponseWriter, r *http.Request) {

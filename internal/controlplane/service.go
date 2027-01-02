@@ -35,6 +35,7 @@ type Service struct {
 	nodeOfflineAlerted map[string]bool
 	channelPauses      map[int64]ChannelPauseEntry
 	channelLastResumed map[int64]time.Time
+	unboundChannels    []UnboundNewAPIChannel
 	zeroAuthStreak     map[string]int
 	deadPauseInFlight  map[int64]bool
 	nowFunc            func() time.Time
@@ -182,10 +183,14 @@ func (s *Service) startBackgroundLoops() {
 		enrichTicker := time.NewTicker(60 * time.Second)
 		livenessTicker := time.NewTicker(15 * time.Second)
 		profileFlushTicker := time.NewTicker(30 * time.Second)
+		driftTicker := time.NewTicker(5 * time.Minute)
+		initDriftTimer := time.NewTimer(20 * time.Second)
 		pruneTicker := time.NewTicker(10 * time.Minute)
 		defer enrichTicker.Stop()
 		defer livenessTicker.Stop()
 		defer profileFlushTicker.Stop()
+		defer driftTicker.Stop()
+		defer initDriftTimer.Stop()
 		defer pruneTicker.Stop()
 		for {
 			select {
@@ -197,6 +202,10 @@ func (s *Service) startBackgroundLoops() {
 				s.flushDirtyProfiles(context.Background())
 				s.flushDirtyDailyUsage(context.Background())
 				s.checkChannelAutoResumes(context.Background())
+			case <-initDriftTimer.C:
+				s.RefreshUnboundChannels(context.Background())
+			case <-driftTicker.C:
+				s.RefreshUnboundChannels(context.Background())
 			case <-enrichTicker.C:
 				prevVer := s.enricher.MappingVersion()
 				_ = s.enricher.Refresh(context.Background())
@@ -413,7 +422,7 @@ func (s *Service) IngestEvents(ctx context.Context, events []protocol.TelemetryE
 			_ = s.store.SaveIncident(ctx, *out.Incident)
 		}
 		var deadChannelSummary string
-		if out.Incident != nil && out.Incident.Category == upstream.CategoryPoison {
+		if out.Incident != nil && isDeadAuthIncident(*out.Incident) {
 			deadReason := fmt.Sprintf("上游凭证失效/封停 [%s HTTP %d]: %s",
 				out.Incident.Category, out.Incident.StatusCode, trimReasonSummary(out.Incident.ErrorSummary, 160))
 			deadChannelSummary = s.maybePauseChannelOnAuthDead(
@@ -790,6 +799,7 @@ func (s *Service) UpdatePolicy(ctx context.Context, next protocol.PolicyConfig, 
 	s.policyUpdatedBy = updatedBy
 	s.policyUpdatedAt = time.Now()
 	s.analyzer.RefreshPolicy(next)
+	s.filterUnboundAgainstBindingsLocked()
 	s.rebuildSnapshotLocked()
 	s.mu.Unlock()
 	return rev, nil
@@ -1012,6 +1022,38 @@ func (s *Service) DismissAuthHealth(ctx context.Context, nodeID, authID string) 
 	return s.store.DeleteIncidentsForAuth(ctx, nodeID, authID)
 }
 
+// ListAuthDailyUsage returns persisted CST daily official-equivalent spend rollups for the last N days.
+func (s *Service) ListAuthDailyUsage(ctx context.Context, days int) ([]AuthDailyUsageRow, error) {
+	if days <= 0 {
+		days = 7
+	}
+	if days > 30 {
+		days = 30
+	}
+	s.flushDirtyDailyUsage(ctx)
+	sinceDay := protocol.DayKeyCST(s.nowFunc().In(protocol.CSTLocation).AddDate(0, 0, -(days - 1)))
+	rows, err := s.store.ListAuthDailyUsageSince(ctx, sinceDay)
+	if err != nil {
+		return nil, err
+	}
+	if rows == nil {
+		rows = []AuthDailyUsageRow{}
+	}
+	sort.Slice(rows, func(i, j int) bool {
+		if rows[i].DayCST != rows[j].DayCST {
+			return rows[i].DayCST > rows[j].DayCST
+		}
+		if rows[i].CostUSD != rows[j].CostUSD {
+			return rows[i].CostUSD > rows[j].CostUSD
+		}
+		if rows[i].NodeID != rows[j].NodeID {
+			return rows[i].NodeID < rows[j].NodeID
+		}
+		return rows[i].AuthID < rows[j].AuthID
+	})
+	return rows, nil
+}
+
 // QueryEvents queries persisted audit events.
 func (s *Service) QueryEvents(ctx context.Context, f AuditEventFilter) (AuditEventPage, error) {
 	return s.store.QueryAuditEvents(ctx, f)
@@ -1025,32 +1067,33 @@ func (s *Service) TestAlert(webhookURL string) error {
 
 // OverviewPayload summarizes cluster health for Page 1 (全集群安全大盘) and Page 5 (系统集成设置).
 type OverviewPayload struct {
-	Version          string                `json:"version"`
-	GlobalMode       string                `json:"global_mode"`
-	PolicyRevision   int64                 `json:"policy_revision"`
-	SnapshotRevision int64                 `json:"snapshot_revision"`
-	StoreDriver      string                `json:"store_driver"`
-	Nodes            []protocol.NodeStatus `json:"nodes"`
-	OnlineNodes      int                   `json:"online_nodes"`
-	TotalRequests    int64                 `json:"total_requests"`
-	TotalBlocked     int64                 `json:"total_blocked"`
-	TotalAudited     int64                 `json:"total_audited"`
-	TotalFallbacks   int64                 `json:"total_fallbacks"`
-	TotalIngested    int64                 `json:"total_ingested"`
-	TrackedCallers   int                   `json:"tracked_callers"`
-	HighRiskCallers  int                   `json:"high_risk_callers"`
-	ActiveBans       int                   `json:"active_bans"`
-	ActiveDegrades   int                   `json:"active_degrades"`
-	UpstreamErrors   int64                 `json:"upstream_errors"`
-	UpstreamPoisons  int64                 `json:"upstream_poisons"`
-	ByClient         map[string]int64      `json:"by_client"`
-	EnricherEnabled  bool                  `json:"enricher_enabled"`
-	MappedTokens     int                   `json:"mapped_tokens"`
-	MappedUsers      int                   `json:"mapped_users"`
-	EnricherLastSync *time.Time            `json:"enricher_last_sync,omitempty"`
-	EnricherError    string                `json:"enricher_error,omitempty"`
-	NewAPIConfigured bool                  `json:"newapi_configured"`
-	TrustProxyAuth   bool                  `json:"trust_proxy_auth"`
+	Version          string                 `json:"version"`
+	GlobalMode       string                 `json:"global_mode"`
+	PolicyRevision   int64                  `json:"policy_revision"`
+	SnapshotRevision int64                  `json:"snapshot_revision"`
+	StoreDriver      string                 `json:"store_driver"`
+	Nodes            []protocol.NodeStatus  `json:"nodes"`
+	OnlineNodes      int                    `json:"online_nodes"`
+	TotalRequests    int64                  `json:"total_requests"`
+	TotalBlocked     int64                  `json:"total_blocked"`
+	TotalAudited     int64                  `json:"total_audited"`
+	TotalFallbacks   int64                  `json:"total_fallbacks"`
+	TotalIngested    int64                  `json:"total_ingested"`
+	TrackedCallers   int                    `json:"tracked_callers"`
+	HighRiskCallers  int                    `json:"high_risk_callers"`
+	ActiveBans       int                    `json:"active_bans"`
+	ActiveDegrades   int                    `json:"active_degrades"`
+	UpstreamErrors   int64                  `json:"upstream_errors"`
+	UpstreamPoisons  int64                  `json:"upstream_poisons"`
+	ByClient         map[string]int64       `json:"by_client"`
+	EnricherEnabled  bool                   `json:"enricher_enabled"`
+	MappedTokens     int                    `json:"mapped_tokens"`
+	MappedUsers      int                    `json:"mapped_users"`
+	EnricherLastSync *time.Time             `json:"enricher_last_sync,omitempty"`
+	EnricherError    string                 `json:"enricher_error,omitempty"`
+	NewAPIConfigured bool                   `json:"newapi_configured"`
+	TrustProxyAuth   bool                   `json:"trust_proxy_auth"`
+	UnboundChannels  []UnboundNewAPIChannel `json:"unbound_channels,omitempty"`
 }
 
 func (s *Service) Overview() OverviewPayload {
@@ -1078,6 +1121,10 @@ func (s *Service) Overview() OverviewPayload {
 		} else if d.Action == protocol.DecisionDegrade {
 			degrades++
 		}
+	}
+	var unboundCopy []UnboundNewAPIChannel
+	if len(s.unboundChannels) > 0 {
+		unboundCopy = append([]UnboundNewAPIChannel(nil), s.unboundChannels...)
 	}
 	s.mu.RUnlock()
 
@@ -1115,6 +1162,7 @@ func (s *Service) Overview() OverviewPayload {
 		EnricherError:    enErr,
 		NewAPIConfigured: s.newapi.Configured(),
 		TrustProxyAuth:   s.cfg.TrustProxyAuth,
+		UnboundChannels:  unboundCopy,
 	}
 }
 

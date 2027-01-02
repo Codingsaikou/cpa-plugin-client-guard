@@ -34,6 +34,11 @@ export function renderDashboard(container: HTMLElement, nav: NavActions): void {
   const cfAutoBanOn = Boolean(pol?.upstream_monitor?.content_filter_auto_ban_enabled);
   const alertOn = Boolean(pol?.alerting?.enabled && pol?.alerting?.webhook_url);
   const overrideCnt = Object.keys(pol?.node_modes || {}).length;
+  const unbound = ov.unbound_channels || [];
+  const unboundPreview = unbound
+    .slice(0, 4)
+    .map((u) => `#${u.channel_id} ${u.channel_name} → ${u.suggest_node}`)
+    .join('、');
 
   const userStatusPill = (c: (typeof topRisk)[number]): string => {
     if (c.decision?.active && c.decision.action === 'block') {
@@ -69,6 +74,18 @@ export function renderDashboard(container: HTMLElement, nav: NavActions): void {
         <button type="button" class="btn btn-sm btn-ghost" id="summaryGoSettings">告警设置</button>
       </div>
     </div>
+
+    ${
+      unbound.length > 0
+        ? `<div class="section-hint-bar" style="background:#fffbeb;border-color:#fde68a;margin-top:-6px;">
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;color:#92400e;">
+              <span class="badge badge-warn">渠道同步提醒</span>
+              <span>检测到 <strong>${unbound.length}</strong> 条 New API 在用渠道尚未加入自动启停联动：<strong>${esc(unboundPreview)}</strong>${unbound.length > 4 ? ` 等 ${unbound.length} 条` : ''}</span>
+            </div>
+            <button type="button" class="btn btn-sm btn-primary" id="dashGoSyncUnbound">去同步纳管 →</button>
+          </div>`
+        : ''
+    }
 
     <div class="kpi-grid">
       <div class="kpi-card" id="kpiNodes">
@@ -220,6 +237,8 @@ export function renderDashboard(container: HTMLElement, nav: NavActions): void {
   `;
 
   (container.querySelector('#summaryGoQuota') as HTMLButtonElement).onclick = () => nav.goPage('policy_quota');
+  const syncUnboundBtn = container.querySelector('#dashGoSyncUnbound') as HTMLButtonElement | null;
+  if (syncUnboundBtn) syncUnboundBtn.onclick = () => nav.goPage('policy_quota');
   (container.querySelector('#summaryGoPolicy') as HTMLButtonElement).onclick = () => nav.goPage('policy_traffic');
   (container.querySelector('#summaryGoSettings') as HTMLButtonElement).onclick = () => nav.goPage('settings');
 

@@ -33,6 +33,35 @@ export interface NodeStatus {
   online: boolean;
 }
 
+export interface UnboundNewAPIChannel {
+  channel_id: number;
+  channel_name: string;
+  provider: string;
+  suggest_node: string;
+  group?: string;
+}
+
+export interface AuthDailyUsageRow {
+  day_cst: string;
+  node_id: string;
+  auth_id: string;
+  provider: string;
+  cost_usd: number;
+  input_tokens: number;
+  output_tokens: number;
+  cache_read_tokens: number;
+  cache_create_tokens: number;
+  req_count: number;
+  first_seen_ms: number;
+  updated_at: number;
+}
+
+export interface AuthDailyUsageResponse {
+  days: number;
+  today_cst: string;
+  rows: AuthDailyUsageRow[];
+}
+
 export interface OverviewPayload {
   version: string;
   global_mode: GlobalMode;
@@ -60,6 +89,7 @@ export interface OverviewPayload {
   enricher_error?: string;
   newapi_configured: boolean;
   trust_proxy_auth: boolean;
+  unbound_channels?: UnboundNewAPIChannel[];
 }
 
 export interface RiskSignalScore {

@@ -20,6 +20,7 @@ import {
 import { clearDirty, discardDraft, registerDirtyListener, setPolicyLoaded, state } from './store/state';
 import type {
   AuditEventPage,
+  AuthDailyUsageResponse,
   CallerProfileView,
   NavActions,
   OAuthAuthHealthView,
@@ -351,6 +352,7 @@ async function refreshAll(silent = false): Promise<void> {
     const needCallers = !silent || page === 'dashboard' || page === 'risk';
     const needIncidents = !silent || page === 'upstreams_monitor';
     const needAuthHealth = !silent || page === 'dashboard' || page === 'upstreams_monitor';
+    const needDailyUsage = !silent || page === 'upstreams_monitor';
     const needLogs = page === 'logs' && state.logOffset === 0;
 
     const tasks: [
@@ -359,6 +361,7 @@ async function refreshAll(silent = false): Promise<void> {
       Promise<{ callers: CallerProfileView[] } | null>,
       Promise<{ incidents: UpstreamIncident[] } | null>,
       Promise<{ auth_health: OAuthAuthHealthView[] } | null>,
+      Promise<AuthDailyUsageResponse | null>,
       Promise<AuditEventPage | null>,
     ] = [
       apiRequest<OverviewPayload>('/api/v1/admin/overview'),
@@ -366,6 +369,7 @@ async function refreshAll(silent = false): Promise<void> {
       needCallers ? apiRequest<{ callers: CallerProfileView[] }>('/api/v1/admin/callers?' + cq.toString()) : Promise.resolve(null),
       needIncidents ? apiRequest<{ incidents: UpstreamIncident[] }>('/api/v1/admin/incidents?limit=100') : Promise.resolve(null),
       needAuthHealth ? apiRequest<{ auth_health: OAuthAuthHealthView[] }>('/api/v1/admin/auth-health') : Promise.resolve(null),
+      needDailyUsage ? apiRequest<AuthDailyUsageResponse>('/api/v1/admin/auth-daily-usage?days=7') : Promise.resolve(null),
       needLogs
         ? (() => {
             const q = new URLSearchParams();
@@ -379,7 +383,7 @@ async function refreshAll(silent = false): Promise<void> {
         : Promise.resolve(null),
     ];
 
-    const [ov, polResp, callersResp, incResp, healthResp, evPage] = await Promise.all(tasks);
+    const [ov, polResp, callersResp, incResp, healthResp, dailyResp, evPage] = await Promise.all(tasks);
 
     // Avoid clobbering active typing, open drawers, or unsaved edits on policy pages.
     if (silent) {
@@ -387,6 +391,10 @@ async function refreshAll(silent = false): Promise<void> {
       if (pauseReason) {
         state.overview = ov;
         if (healthResp) state.authHealth = healthResp.auth_health || [];
+        if (dailyResp) {
+          state.dailyUsageRows = dailyResp.rows || [];
+          state.dailyUsageTodayCST = dailyResp.today_cst || '';
+        }
         updateChrome();
         updateRefreshIndicator(true, pauseReason);
         return;
@@ -400,6 +408,10 @@ async function refreshAll(silent = false): Promise<void> {
     if (callersResp) state.callers = callersResp.callers || [];
     if (incResp) state.incidents = incResp.incidents || [];
     if (healthResp) state.authHealth = healthResp.auth_health || [];
+    if (dailyResp) {
+      state.dailyUsageRows = dailyResp.rows || [];
+      state.dailyUsageTodayCST = dailyResp.today_cst || '';
+    }
     if (evPage) {
       state.eventsPage = evPage;
     }

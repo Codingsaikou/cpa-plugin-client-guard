@@ -132,6 +132,12 @@ func ClassifyFailure(cfg *config.CompiledConfig, statusCode int, authType, errMs
 	if errLower != "" && isContentFilterError(errLower) {
 		return CategoryContentFilter
 	}
+	if errLower != "" && IsModelCooldownEcho(errLower) {
+		return CategoryRateLimit
+	}
+	if errLower != "" && IsModelUnsupportedError(errLower) {
+		return CategoryClient400
+	}
 	if statusCode == 429 {
 		return CategoryRateLimit
 	}
@@ -142,6 +148,35 @@ func ClassifyFailure(cfg *config.CompiledConfig, statusCode int, authType, errMs
 		return CategoryServer5xx
 	}
 	return CategoryOther
+}
+
+// IsModelUnsupportedError reports whether errMsg indicates a client-requested model that is unsupported
+// or missing on the target account/provider (including when wrapped in CPA's 503 auth_unavailable).
+func IsModelUnsupportedError(errMsg string) bool {
+	s := strings.ToLower(strings.TrimSpace(errMsg))
+	if s == "" {
+		return false
+	}
+	for _, kw := range []string{
+		"model_not_found",
+		"model is not supported",
+		"is not supported when using codex",
+		"does not exist or you do not have access",
+		"unsupported model",
+		"unknown model",
+	} {
+		if strings.Contains(s, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+// IsModelCooldownEcho reports whether errMsg is a local CPA model_cooldown rejection emitted after
+// the underlying credential already entered 429 cooldown.
+func IsModelCooldownEcho(errMsg string) bool {
+	s := strings.ToLower(strings.TrimSpace(errMsg))
+	return s != "" && strings.Contains(s, "model_cooldown")
 }
 
 // IsContentFilterError reports whether errMsg matches built-in upstream content-safety refusal patterns.

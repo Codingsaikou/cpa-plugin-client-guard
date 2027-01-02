@@ -102,34 +102,39 @@ type clusterProfile struct {
 }
 
 const (
-	transientAlertWindow   = 5 * time.Minute
-	transientAlertMinCount = 5
-	transientAlertMinSpan  = 90 * time.Second
-	maxTransientAlertKeys  = 2048
-	maxTransientTimestamps = 512
+	transientAlertWindow        = 5 * time.Minute
+	transientAlertMinCount      = 5
+	transientAlertMinSpan       = 90 * time.Second
+	proxyTransientAlertWindow   = 2 * time.Minute
+	proxyTransientAlertMinCount = 3
+	modelCooldownFoldWindow     = 60 * time.Second
+	maxTransientAlertKeys       = 2048
+	maxTransientTimestamps      = 512
 )
 
 // Analyzer aggregates telemetry events across all CPA nodes into unified caller monitoring profiles
 // and upstream OAuth incident attributions.
 type Analyzer struct {
-	mu              sync.RWMutex
-	nowFunc         func() time.Time
-	profiles        map[string]*clusterProfile
-	authHealth      map[string]*oauthAuthHealthState
-	authDaily       map[string]*authDailyHistory
-	reqToCaller     map[string]string // req_id/trace_id -> canonical callerID
-	transientErrWin map[string][]time.Time
-	byClient        map[string]int64
-	totalEvents     int64
-	totalReqs       int64
-	totalBlocked    int64
-	totalAudited    int64
-	totalFallbk     int64
-	dcCIDRs         []*net.IPNet
-	whitelist       map[string]struct{}
-	overlapSeconds  int
-	quotaGuardCfg   protocol.OAuthQuotaGuardConfig
-	upMonitor       *upstream.Monitor
+	mu               sync.RWMutex
+	nowFunc          func() time.Time
+	profiles         map[string]*clusterProfile
+	authHealth       map[string]*oauthAuthHealthState
+	authDaily        map[string]*authDailyHistory
+	reqToCaller      map[string]string // req_id/trace_id -> canonical callerID
+	transientErrWin  map[string][]time.Time
+	proxyErrWin      map[string][]time.Time
+	cooldownEchoSeen map[string]time.Time
+	byClient         map[string]int64
+	totalEvents      int64
+	totalReqs        int64
+	totalBlocked     int64
+	totalAudited     int64
+	totalFallbk      int64
+	dcCIDRs          []*net.IPNet
+	whitelist        map[string]struct{}
+	overlapSeconds   int
+	quotaGuardCfg    protocol.OAuthQuotaGuardConfig
+	upMonitor        *upstream.Monitor
 }
 
 func NewAnalyzer(nowFunc func() time.Time) *Analyzer {
@@ -137,16 +142,18 @@ func NewAnalyzer(nowFunc func() time.Time) *Analyzer {
 		nowFunc = time.Now
 	}
 	return &Analyzer{
-		nowFunc:         nowFunc,
-		profiles:        make(map[string]*clusterProfile),
-		authHealth:      make(map[string]*oauthAuthHealthState),
-		authDaily:       make(map[string]*authDailyHistory),
-		reqToCaller:     make(map[string]string),
-		transientErrWin: make(map[string][]time.Time),
-		byClient:        make(map[string]int64),
-		whitelist:       make(map[string]struct{}),
-		overlapSeconds:  60,
-		upMonitor:       upstream.NewMonitor(nowFunc),
+		nowFunc:          nowFunc,
+		profiles:         make(map[string]*clusterProfile),
+		authHealth:       make(map[string]*oauthAuthHealthState),
+		authDaily:        make(map[string]*authDailyHistory),
+		reqToCaller:      make(map[string]string),
+		transientErrWin:  make(map[string][]time.Time),
+		proxyErrWin:      make(map[string][]time.Time),
+		cooldownEchoSeen: make(map[string]time.Time),
+		byClient:         make(map[string]int64),
+		whitelist:        make(map[string]struct{}),
+		overlapSeconds:   60,
+		upMonitor:        upstream.NewMonitor(nowFunc),
 	}
 }
 
@@ -302,6 +309,11 @@ func (a *Analyzer) ProcessEvent(ev protocol.TelemetryEvent, pol protocol.PolicyC
 
 	case protocol.EventKindCompletion:
 		if !ev.LocalRejected && !isLocalPluginTermination(ev.ErrorSummary) && (ev.StatusCode >= 400 || upstream.IsContentFilterError(ev.ErrorSummary)) && pol.UpstreamMonitor.Enabled {
+			effectiveProvider := inferProviderFromFailure(ev.TargetProvider, ev.ErrorSummary, nonEmpty(ev.UpstreamModel, ev.RequestedModel))
+			isCooldownEcho := upstream.IsModelCooldownEcho(ev.ErrorSummary)
+			if isCooldownEcho && a.shouldFoldCooldownEchoLocked(ev.NodeID, effectiveProvider, nonEmpty(ev.UpstreamModel, ev.RequestedModel), now) {
+				break
+			}
 			compiledMock := &config.CompiledConfig{
 				Raw: config.PluginConfig{
 					GlobalMode:      pol.GlobalMode,
@@ -315,7 +327,7 @@ func (a *Analyzer) ProcessEvent(ev protocol.TelemetryEvent, pol protocol.PolicyC
 				StatusCode:     ev.StatusCode,
 				Outcome:        ev.Outcome,
 				Error:          ev.ErrorSummary,
-				TargetProvider: ev.TargetProvider,
+				TargetProvider: effectiveProvider,
 				TargetAuthID:   ev.TargetAuthID,
 				TargetAuthType: ev.TargetAuthType,
 				UpstreamModel:  ev.UpstreamModel,
@@ -415,6 +427,9 @@ func (a *Analyzer) ProcessEvent(ev protocol.TelemetryEvent, pol protocol.PolicyC
 				inc.Category, inc.ErrorSummary, inc.Timestamp,
 			)
 			evAudit := ev
+			if effectiveProvider != "" && (strings.TrimSpace(evAudit.TargetProvider) == "" || strings.EqualFold(strings.TrimSpace(evAudit.TargetProvider), "unknown")) {
+				evAudit.TargetProvider = effectiveProvider
+			}
 			switch inc.Category {
 			case upstream.CategoryPoison:
 				evAudit.EffectiveAction = "upstream_poison"
@@ -506,7 +521,10 @@ func (a *Analyzer) ProcessEvent(ev protocol.TelemetryEvent, pol protocol.PolicyC
 						TriggerQuery:   inc.TriggerQuery,
 						Reason:         fmt.Sprintf("用户触发上游内容安全/Usage Policy 审查 (%s/%s HTTP %d): %s", inc.TargetProvider, inc.TargetAuthID, inc.StatusCode, inc.ErrorSummary),
 					}
-				} else if isProxyOrTransportFailure(inc.ErrorSummary) {
+				} else if isCooldownEcho || upstream.IsModelUnsupportedError(inc.ErrorSummary) {
+					// Local CPA model_cooldown echoes and client model_not_found errors are recorded cleanly
+					// for diagnostics without spamming Feishu alerts.
+				} else if isHardProxyFailure(inc.ErrorSummary) {
 					out.AlertEvent = &alert.Event{
 						Timestamp:      inc.Timestamp,
 						PluginID:       config.PluginDisplayName,
@@ -526,7 +544,33 @@ func (a *Analyzer) ProcessEvent(ev protocol.TelemetryEvent, pol protocol.PolicyC
 						StatusCode:     inc.StatusCode,
 						UpstreamModel:  inc.UpstreamModel,
 						AutoIsolated:   shouldIsolate,
-						Reason:         fmt.Sprintf("上游渠道 %s/%s (%s) 代理/链路故障 HTTP %d [%s]: %s", inc.TargetProvider, inc.TargetAuthID, inc.TargetAuthType, inc.StatusCode, inc.Category, inc.ErrorSummary),
+						Reason:         fmt.Sprintf("上游渠道 %s/%s (%s) 代理配置/鉴权故障 HTTP %d [%s]: %s", inc.TargetProvider, inc.TargetAuthID, inc.TargetAuthType, inc.StatusCode, inc.Category, inc.ErrorSummary),
+					}
+				} else if isTransientProxyFailure(inc.ErrorSummary) {
+					// Debounce single-request SOCKS/TLS/EOF network hiccups: alert Feishu only when
+					// the same node hits >=3 transport failures within 2 minutes.
+					if sustained, cnt, span := a.recordProxyTransientErrorLocked(ev.NodeID, now); sustained {
+						out.AlertEvent = &alert.Event{
+							Timestamp:      inc.Timestamp,
+							PluginID:       config.PluginDisplayName,
+							NodeID:         ev.NodeID,
+							CallerID:       canonicalID,
+							CallerDisplay:  nonEmpty(meta.Username, ev.CallerDisplay, canonicalID),
+							ClientIP:       ev.ClientIP,
+							DetectedClient: string(ev.DetectedClient),
+							RiskScore:      90,
+							RiskLevel:      config.RiskLevelBlock,
+							RiskTags:       []string{"upstream_" + inc.Category},
+							Action:         "upstream_proxy_error",
+							TargetProvider: inc.TargetProvider,
+							TargetAuthID:   inc.TargetAuthID,
+							TargetAuthType: inc.TargetAuthType,
+							TraceID:        ev.TraceID,
+							StatusCode:     inc.StatusCode,
+							UpstreamModel:  inc.UpstreamModel,
+							AutoIsolated:   shouldIsolate,
+							Reason:         fmt.Sprintf("上游渠道 %s/%s (%s) 代理/链路持续故障（近 2 分钟已失败 %d 次，持续 %ds，最新 HTTP %d）: %s", inc.TargetProvider, nonEmpty(inc.TargetAuthID, "-"), nonEmpty(inc.TargetAuthType, "-"), cnt, int(span.Seconds()), inc.StatusCode, inc.ErrorSummary),
+						}
 					}
 				} else if isTransientUpstreamError(inc) {
 					// Transient upstream hiccups (5xx/408/stream closed/overloaded/short CPA cooldown auth_unavailable)
@@ -1253,15 +1297,95 @@ func pruneWindow(items []time.Time, now time.Time, win time.Duration) []time.Tim
 	return append([]time.Time(nil), items[cut:]...)
 }
 
-func isProxyOrTransportFailure(errSummary string) bool {
+// inferProviderFromFailure resolves a canonical provider ("claude", "codex", "gemini") when CPA
+// failed before selecting an auth (e.g. 503 auth_unavailable) and omitted TargetProvider.
+func inferProviderFromFailure(targetProvider, errSummary, model string) string {
+	p := strings.ToLower(strings.TrimSpace(targetProvider))
+	if p != "" && p != "unknown" {
+		return p
+	}
+	lower := strings.ToLower(strings.TrimSpace(errSummary))
+	if idx := strings.Index(lower, "providers="); idx >= 0 {
+		rest := lower[idx+len("providers="):]
+		end := strings.IndexAny(rest, ";)\r\n\t ")
+		if end >= 0 {
+			rest = rest[:end]
+		}
+		for _, tok := range strings.Split(rest, ",") {
+			tok = strings.TrimSpace(tok)
+			switch tok {
+			case "claude", "anthropic":
+				return "claude"
+			case "codex", "openai":
+				return "codex"
+			case "gemini", "google":
+				return "gemini"
+			}
+		}
+	}
+	m := strings.ToLower(strings.TrimSpace(model))
+	switch {
+	case strings.HasPrefix(m, "claude"):
+		return "claude"
+	case strings.HasPrefix(m, "gpt-"), strings.HasPrefix(m, "o1"), strings.HasPrefix(m, "o3"), strings.HasPrefix(m, "o4"), strings.Contains(m, "codex"):
+		return "codex"
+	case strings.HasPrefix(m, "gemini"):
+		return "gemini"
+	}
+	return p
+}
+
+// shouldFoldCooldownEchoLocked deduplicates CPA local model_cooldown echoes to at most one
+// recorded incident per (node, provider, model) within modelCooldownFoldWindow.
+func (a *Analyzer) shouldFoldCooldownEchoLocked(nodeID, provider, model string, now time.Time) bool {
+	if len(a.cooldownEchoSeen) >= maxTransientAlertKeys {
+		for k, ts := range a.cooldownEchoSeen {
+			if now.Sub(ts) > modelCooldownFoldWindow {
+				delete(a.cooldownEchoSeen, k)
+			}
+		}
+	}
+	key := strings.TrimSpace(nodeID) + "|" + strings.ToLower(strings.TrimSpace(provider)) + "|" + strings.ToLower(strings.TrimSpace(model))
+	if prev, ok := a.cooldownEchoSeen[key]; ok && now.Sub(prev) < modelCooldownFoldWindow {
+		return true
+	}
+	a.cooldownEchoSeen[key] = now
+	return false
+}
+
+// isHardProxyFailure matches non-transient proxy configuration or authentication errors that require immediate attention.
+func isHardProxyFailure(errSummary string) bool {
 	s := strings.ToLower(errSummary)
 	for _, kw := range []string{
-		"socks connect",
 		"proxyconnect",
 		"authentication failed",
-		"dial upstream",
-		"connection refused",
+		"proxy authentication required",
 		"no such host",
+	} {
+		if strings.Contains(s, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+// isTransientProxyFailure matches single-request SOCKS/TLS/TCP transport hiccups that should be debounced per node.
+func isTransientProxyFailure(errSummary string) bool {
+	s := strings.ToLower(strings.TrimSpace(errSummary))
+	if s == "" {
+		return false
+	}
+	if s == "eof" || strings.HasSuffix(s, ": eof") {
+		return true
+	}
+	for _, kw := range []string{
+		"socks connect",
+		"socks5",
+		"dial upstream",
+		"handshake upstream",
+		"connection refused",
+		"connection reset by peer",
+		"broken pipe",
 		"i/o timeout",
 		"tls handshake timeout",
 		"unexpected eof",
@@ -1271,6 +1395,34 @@ func isProxyOrTransportFailure(errSummary string) bool {
 		}
 	}
 	return false
+}
+
+func (a *Analyzer) recordProxyTransientErrorLocked(nodeID string, now time.Time) (sustained bool, count int, span time.Duration) {
+	key := strings.TrimSpace(nodeID)
+	if key == "" {
+		key = "unknown"
+	}
+	if len(a.proxyErrWin) >= maxTransientAlertKeys {
+		for k, times := range a.proxyErrWin {
+			if len(times) == 0 || now.Sub(times[len(times)-1]) > proxyTransientAlertWindow {
+				delete(a.proxyErrWin, k)
+			}
+		}
+	}
+	win := pruneWindow(a.proxyErrWin[key], now, proxyTransientAlertWindow)
+	win = append(win, now)
+	if len(win) > maxTransientTimestamps {
+		compacted := make([]time.Time, 0, maxTransientTimestamps)
+		compacted = append(compacted, win[0])
+		compacted = append(compacted, win[len(win)-(maxTransientTimestamps-1):]...)
+		win = compacted
+	}
+	a.proxyErrWin[key] = win
+	count = len(win)
+	if count >= 2 {
+		span = win[count-1].Sub(win[0])
+	}
+	return count >= proxyTransientAlertMinCount, count, span
 }
 
 // isTransientUpstreamError identifies non-proxy transient upstream hiccups (5xx, 408 timeout,
